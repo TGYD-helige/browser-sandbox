@@ -11,7 +11,7 @@ export class Takeover {
   private actorId = "";
   private leaseId = "";
   private expiresAt = 0;
-  private uncertainReason?: "expired" | "origin" | "stop";
+  private uncertainReason?: "expired" | "stopped" | "stop";
   private origin?: string;
   private targetId?: string;
   private lastRelease?: {
@@ -57,7 +57,7 @@ export class Takeover {
     if (
       this.state === "uncertain" &&
       this.uncertainReason !== "expired" &&
-      this.uncertainReason !== "origin"
+      this.uncertainReason !== "stopped"
     )
       throw Error("browser_stop_uncertain");
     this.epoch = randomUUID();
@@ -86,8 +86,9 @@ export class Takeover {
       let stopped = false;
       try {
         await this.stopAutomation();
-        const page = await this.stopTargets(signal);
+        await this.stopTargets(signal);
         stopped = true;
+        const page = await this.page(signal);
         const url = new URL(request.url);
         if (
           url.protocol !== "https:" ||
@@ -168,11 +169,14 @@ export class Takeover {
       this.actorId = request.actorId;
       this.leaseId = request.leaseId;
       this.epoch = randomUUID();
+      this.expiresAt = 0;
       this.state = "stopping";
+      let stopped = false;
       try {
         await this.stopAutomation();
-        this.targetId = request.targetId ?? this.targetId;
-        const page = await this.stopTargets(signal);
+        await this.stopTargets(signal);
+        stopped = true;
+        const page = await this.page(signal, request.targetId ?? this.targetId);
         signal?.throwIfAborted();
         this.origin = page.origin;
         this.targetId = page.targetId;
@@ -185,9 +189,10 @@ export class Takeover {
           expiresAt: this.expiresAt,
           ...page,
         };
-      } catch {
-        this.uncertainReason = "stop";
+      } catch (error) {
+        this.uncertainReason = stopped ? "stopped" : "stop";
         this.state = "uncertain";
+        if (stopped) throw error;
         throw Error("browser_stop_uncertain");
       }
     }
@@ -228,7 +233,7 @@ export class Takeover {
           request.origin !== page.origin ||
           page.targetId !== this.targetId
         ) {
-          this.uncertainReason ??= "origin";
+          this.uncertainReason ??= "stopped";
           throw Error("browser_origin_mismatch");
         }
         const epoch = this.epoch;
@@ -520,7 +525,6 @@ export class Takeover {
           await cdp.call("Target.detachFromTarget", { sessionId });
         }
       }
-      return await this.page(signal);
     } finally {
       cdp.close();
     }

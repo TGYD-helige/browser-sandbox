@@ -251,6 +251,30 @@ test("host release recovers an expired lease and keeps an unconfirmed stop fence
   assert.equal(failed.state, "uncertain");
 });
 
+test("confirmed stop remains recoverable when there is no HTTP page", async () => {
+  const b = browser();
+  b.navigate("about:blank");
+  const control = new Takeover("ws://unused", async () => {}, b.connect);
+  const acquire = {
+    op: "acquire",
+    actorId: "viewer",
+    leaseId: "viewer",
+    automationStopped: true,
+  };
+  await assert.rejects(control.command(acquire), /browser_page_unavailable/);
+  assert(b.calls.some((call) => call.method === "Page.stopLoading"));
+  assert.equal(control.state, "uncertain");
+  control.releaseFromHost();
+  assert.equal(control.state, "automation");
+  await assert.rejects(
+    control.command({ op: "readback", url: "https://example.com/api/me" }),
+    /browser_page_unavailable/,
+  );
+  assert.equal(control.state, "automation");
+  b.navigate("https://example.com/login");
+  assert.equal((await control.command(acquire)).state, "human");
+});
+
 test("the trusted host can release after a viewer handback rejects a changed origin", async () => {
   const b = browser();
   const control = new Takeover("ws://unused", async () => {}, b.connect);
