@@ -1,33 +1,123 @@
+import type { BrowserAuthPrompt, BrowserAuthResponse } from "../browser-auth.js";
+import type { SessionStatus } from "../session.js";
+
+export type ViewerViewport = "follow" | { width: number; height: number };
+
+export interface ViewerConnection {
+  endpoint: string;
+  token: string;
+  viewport?: ViewerViewport;
+  autoAcquire?: boolean;
+  hideLifecycleControls?: boolean;
+  readonlyAddressBar?: boolean;
+}
+
+export interface ViewerState {
+  connected: boolean;
+  control: "automation" | "stopping" | "human" | "uncertain" | "disconnected";
+  canAcquire?: boolean;
+  leasedByYou?: boolean;
+  leaseExpiresAt?: number;
+  browser?: string;
+  generation?: string;
+}
+
+export interface ViewerResult {
+  type: "result" | "error";
+  requestId?: number;
+  result?: Record<string, unknown>;
+  error?: string;
+}
+
+type ViewerTarget = { targetId: string; title: string; url: string };
+type ViewerFrame = {
+  type: "frame";
+  data: string;
+  targetId: string;
+  generation?: string;
+  sequence?: number;
+  interactive: boolean;
+  documentId?: string;
+  frameRevision?: string;
+  viewportWidth: number;
+  viewportHeight: number;
+};
+type ViewerMessage =
+  | {
+      type: "state";
+      control: Exclude<ViewerState["control"], "disconnected">;
+      browser: SessionStatus;
+      generation?: string;
+      canAcquire: boolean;
+      canResize: boolean;
+      leasedByYou: boolean;
+      leaseExpiresAt?: number;
+      authentication?: BrowserAuthPrompt;
+    }
+  | { type: "targets"; targets: ViewerTarget[] }
+  | ViewerFrame
+  | (ViewerResult & { id?: number });
+
+type ViewerInput =
+  | { op: "text"; text: string }
+  | { op: "key"; key: string; modifiers?: number }
+  | { op: "pointer"; x: number; y: number }
+  | { op: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
+  | { op: "navigate"; url: string }
+  | { op: "reload" };
+
 /** Embeddable viewer. Credentials are supplied by the host, never by remote page content. */
 export class BrowserViewer extends HTMLElement {
-  #socket;
-  #pending;
+  #socket: WebSocket;
+  #pending: {
+    id: number;
+    timer: ReturnType<typeof setTimeout>;
+    type: string;
+    action?: ViewerInput["op"];
+  };
   #request = 0;
-  #frame;
+  #frame: ViewerFrame;
   #human = false;
   #canAcquire = false;
   #autoAcquire = false;
   #hideLifecycleControls = false;
   #readonlyAddressBar = false;
   #connected = false;
-  #generation;
+  #generation: string;
   #composing = false;
-  #elements;
-  #events;
-  #refreshTimer;
-  #queue = [];
-  #documentId;
-  #lastStatus;
+  #elements: {
+    root: HTMLElement;
+    status: Element;
+    tabs: HTMLElement;
+    menu: HTMLDetailsElement;
+    sessionNote: Element;
+    image: HTMLImageElement;
+    empty: HTMLElement;
+    address: Element;
+    viewport: HTMLElement;
+    text: HTMLTextAreaElement;
+    form: HTMLFormElement;
+    keyboard: HTMLTextAreaElement;
+    navigation: HTMLElement;
+    url: HTMLInputElement;
+    notice: Element;
+    auth: HTMLDialogElement;
+  };
+  #events: AbortController;
+  #refreshTimer: ReturnType<typeof setTimeout>;
+  #queue: ViewerInput[] = [];
+  #documentId: string;
+  #lastStatus: string;
   #inputBlocked = false;
-  #targets = [];
+  #targets: ViewerTarget[] = [];
   #selectedTarget = "";
   #canResize = false;
-  #resizeObserver;
-  #resizeTimer;
-  #desiredViewport;
-  #sentViewport;
-  #viewportPolicy = "follow";
-  #authentication;
+  #resizeObserver: ResizeObserver;
+  #resizeTimer: ReturnType<typeof setTimeout>;
+  #desiredViewport: Exclude<ViewerViewport, "follow">;
+  #sentViewport: string;
+  #viewportPolicy: ViewerViewport = "follow";
+  #authentication: BrowserAuthPrompt;
   #authSubmitted = false;
 
   connectedCallback() {
@@ -62,7 +152,7 @@ export class BrowserViewer extends HTMLElement {
       <p class="address visually-hidden" aria-label="Current page address">No page selected</p>
       <p class="notice" role="status" aria-live="polite"></p>
     </section>`;
-    const root = this.querySelector(".browser-viewer");
+    const root = this.querySelector<HTMLElement>(".browser-viewer");
     this.#elements = {
       root,
       status: root.querySelector(".status"),
@@ -92,7 +182,8 @@ export class BrowserViewer extends HTMLElement {
     root.addEventListener(
       "click",
       (event) => {
-        const tab = event.target.closest("button[data-target-id]");
+        if (!(event.target instanceof Element)) return;
+        const tab = event.target.closest<HTMLButtonElement>("button[data-target-id]");
         if (tab && !tab.disabled) {
           this.#queue = [];
           this.#frame = undefined;
@@ -101,7 +192,7 @@ export class BrowserViewer extends HTMLElement {
           this.#markTab();
           return;
         }
-        const button = event.target.closest("button[data-action]");
+        const button = event.target.closest<HTMLButtonElement>("button[data-action]");
         if (button && !button.disabled) this.#elements.menu.open = false;
         if (button?.dataset.action === "tab" && !button.disabled) {
           this.#input({ op: "key", key: "Tab" });
@@ -127,7 +218,7 @@ export class BrowserViewer extends HTMLElement {
     root.addEventListener(
       "pointerdown",
       (event) => {
-        if (!this.#elements.menu.contains(event.target))
+        if (event.target instanceof Node && !this.#elements.menu.contains(event.target))
           this.#elements.menu.open = false;
       },
       options,
@@ -137,7 +228,9 @@ export class BrowserViewer extends HTMLElement {
       (event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         const tabs = [...this.#elements.tabs.querySelectorAll("button")];
-        const current = tabs.indexOf(document.activeElement);
+        const active = document.activeElement;
+        if (!(active instanceof HTMLButtonElement)) return;
+        const current = tabs.indexOf(active);
         if (current < 0 || !tabs.length) return;
         event.preventDefault();
         const index =
@@ -254,7 +347,10 @@ export class BrowserViewer extends HTMLElement {
     this.#elements.navigation.addEventListener(
       "click",
       (event) => {
-        const button = event.target.closest("button[data-navigation]");
+        if (!(event.target instanceof Element)) return;
+        const button = event.target.closest<HTMLButtonElement>(
+          "button[data-navigation]",
+        );
         if (!button || button.disabled) return;
         this.#input(
           button.dataset.navigation === "reload"
@@ -296,7 +392,7 @@ export class BrowserViewer extends HTMLElement {
       },
       options,
     );
-    const respondAuth = (response) => {
+    const respondAuth = (response: BrowserAuthResponse) => {
       if (
         !this.#authentication ||
         this.#authSubmitted ||
@@ -343,7 +439,8 @@ export class BrowserViewer extends HTMLElement {
     this.#elements.auth.querySelector(".auth-options").addEventListener(
       "click",
       (event) => {
-        const button = event.target.closest("button[data-option]");
+        if (!(event.target instanceof Element)) return;
+        const button = event.target.closest<HTMLButtonElement>("button[data-option]");
         if (button)
           respondAuth({ action: "submit", selectedOption: button.dataset.option });
       },
@@ -375,7 +472,7 @@ export class BrowserViewer extends HTMLElement {
     autoAcquire = this.hasAttribute("auto-acquire"),
     hideLifecycleControls = this.hasAttribute("hide-lifecycle-controls"),
     readonlyAddressBar = this.hasAttribute("readonly-address-bar"),
-  }) {
+  }: ViewerConnection) {
     this.disconnect();
     if (!this.#elements) this.connectedCallback();
     const url = new URL(endpoint);
@@ -415,7 +512,7 @@ export class BrowserViewer extends HTMLElement {
       this.#pending = undefined;
       this.#queue = [];
       this.dispatchEvent(
-        new CustomEvent("browser-viewer-state", {
+        new CustomEvent<ViewerState>("browser-viewer-state", {
           detail: { connected: false, control: "disconnected" },
           bubbles: true,
         }),
@@ -455,7 +552,7 @@ export class BrowserViewer extends HTMLElement {
       this.#update();
     }
   }
-  setViewport(viewport = "follow") {
+  setViewport(viewport: ViewerViewport = "follow") {
     if (
       viewport !== "follow" &&
       (!viewport ||
@@ -476,7 +573,7 @@ export class BrowserViewer extends HTMLElement {
     this.#measureViewport(rect.width, rect.height);
     this.#syncViewport();
   }
-  #measureViewport(width, height) {
+  #measureViewport(width: number, height: number) {
     this.#desiredViewport =
       this.#viewportPolicy === "follow"
         ? {
@@ -518,10 +615,10 @@ export class BrowserViewer extends HTMLElement {
       tab.tabIndex = selected ? 0 : -1;
     }
   }
-  #notice(text) {
+  #notice(text: string) {
     this.#elements.notice.textContent = text;
   }
-  #renderAuth(prompt) {
+  #renderAuth(prompt: BrowserAuthPrompt | undefined) {
     const dialog = this.#elements.auth;
     if (!prompt) {
       if (dialog.open) dialog.close();
@@ -539,7 +636,7 @@ export class BrowserViewer extends HTMLElement {
     this.#authentication = prompt;
     this.#notice("");
     dialog.querySelector(".auth-origin").textContent = prompt.origin;
-    dialog.querySelector(".auth-submit").hidden = !!prompt.options;
+    dialog.querySelector<HTMLButtonElement>(".auth-submit").hidden = !!prompt.options;
     dialog.querySelector(".auth-fields").replaceChildren(
       ...prompt.fields.map((field) => {
         const label = document.createElement("label");
@@ -574,20 +671,26 @@ export class BrowserViewer extends HTMLElement {
   }
   #update() {
     const ready = this.#connected && !this.#pending && !this.#queue.length;
-    for (const element of this.#elements.auth.querySelectorAll("input,button"))
+    for (const element of this.#elements.auth.querySelectorAll<
+      HTMLInputElement | HTMLButtonElement
+    >("input,button"))
       element.disabled =
         !ready || this.#authSubmitted || this.#authentication?.phase === "submitting";
     this.#elements.root.dataset.connected = String(this.#connected);
     for (const tab of this.#elements.tabs.querySelectorAll("button"))
       tab.disabled = !ready;
     this.#elements.root.dataset.control = this.#human ? "human" : "automation";
-    this.querySelector('[data-action="acquire"]').hidden = this.#human;
+    this.querySelector<HTMLButtonElement>('[data-action="acquire"]').hidden =
+      this.#human;
     for (const action of ["release", "renew"])
-      this.querySelector(`[data-action="${action}"]`).hidden =
+      this.querySelector<HTMLButtonElement>(`[data-action="${action}"]`).hidden =
         !this.#human || this.#hideLifecycleControls;
     for (const action of ["refresh", "tab"])
-      this.querySelector(`[data-action="${action}"]`).hidden = !this.#human;
-    for (const button of this.querySelectorAll("button[data-action]"))
+      this.querySelector<HTMLButtonElement>(`[data-action="${action}"]`).hidden =
+        !this.#human;
+    for (const button of this.querySelectorAll<HTMLButtonElement>(
+      "button[data-action]",
+    ))
       button.disabled =
         !ready ||
         (button.dataset.action === "acquire"
@@ -597,7 +700,7 @@ export class BrowserViewer extends HTMLElement {
     this.#elements.keyboard.disabled =
       !this.#connected || !this.#human || this.#inputBlocked;
     this.#elements.url.readOnly = this.#readonlyAddressBar || !ready || !this.#human;
-    for (const button of this.#elements.navigation.querySelectorAll(
+    for (const button of this.#elements.navigation.querySelectorAll<HTMLButtonElement>(
       "button[data-navigation], .address-form button",
     ))
       button.disabled =
@@ -610,7 +713,10 @@ export class BrowserViewer extends HTMLElement {
       !ready || !this.#human || !this.#frame?.frameRevision;
     this.#elements.viewport.setAttribute("aria-busy", String(!!this.#pending));
   }
-  #send(type, payload = {}) {
+  #send(
+    type: string,
+    payload: Record<string, unknown> & { action?: ViewerInput } = {},
+  ) {
     if (!this.#connected || this.#pending) return;
     const id = ++this.#request;
     const timer = setTimeout(() => {
@@ -627,7 +733,7 @@ export class BrowserViewer extends HTMLElement {
     this.#socket.send(JSON.stringify({ type, id, ...payload }));
     this.#update();
   }
-  #input(action) {
+  #input(action: ViewerInput) {
     if (!this.#human || !this.#connected || this.#inputBlocked) return;
     const last = this.#queue.at(-1);
     if (
@@ -671,7 +777,7 @@ export class BrowserViewer extends HTMLElement {
       frameRevision: frame.frameRevision,
     });
   }
-  #point(event) {
+  #point(event: MouseEvent) {
     if (!this.#human || !this.#frame || this.#pending) return;
     const image = this.#elements.image;
     const rect = image.getBoundingClientRect();
@@ -698,8 +804,8 @@ export class BrowserViewer extends HTMLElement {
     };
   }
 
-  #receive(raw) {
-    let message;
+  #receive(raw: string) {
+    let message: ViewerMessage;
     try {
       message = JSON.parse(raw);
     } catch {
@@ -730,11 +836,11 @@ export class BrowserViewer extends HTMLElement {
         leaseExpiresAt: message.leaseExpiresAt,
         browser: message.browser.state,
         generation: message.generation,
-      });
+      } satisfies ViewerState);
       if (status !== this.#lastStatus) {
         this.#lastStatus = status;
         this.dispatchEvent(
-          new CustomEvent("browser-viewer-state", {
+          new CustomEvent<ViewerState>("browser-viewer-state", {
             detail: JSON.parse(status),
             bubbles: true,
           }),
@@ -871,7 +977,7 @@ export class BrowserViewer extends HTMLElement {
         this.#notice("");
       }
       this.dispatchEvent(
-        new CustomEvent("browser-viewer-result", {
+        new CustomEvent<ViewerResult>("browser-viewer-result", {
           bubbles: true,
           detail: {
             type: message.type,
@@ -900,3 +1006,13 @@ export class BrowserViewer extends HTMLElement {
   }
 }
 customElements.define("browser-viewer", BrowserViewer);
+
+declare global {
+  interface HTMLElementTagNameMap {
+    "browser-viewer": BrowserViewer;
+  }
+  interface HTMLElementEventMap {
+    "browser-viewer-state": CustomEvent<ViewerState>;
+    "browser-viewer-result": CustomEvent<ViewerResult>;
+  }
+}
