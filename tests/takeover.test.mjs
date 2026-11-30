@@ -251,6 +251,30 @@ test("host release recovers an expired lease and keeps an unconfirmed stop fence
   assert.equal(failed.state, "uncertain");
 });
 
+test("the trusted host can release after a viewer handback rejects a changed origin", async () => {
+  const b = browser();
+  const control = new Takeover("ws://unused", async () => {}, b.connect);
+  const grant = { actorId: "viewer", leaseId: "viewer" };
+  const lease = await control.command({
+    op: "acquire",
+    ...grant,
+    automationStopped: true,
+  });
+  const identity = { ...grant, epoch: lease.epoch };
+  b.navigate("https://other.example/login");
+  await assert.rejects(
+    control.command({ op: "release", ...identity, origin: "https://other.example" }),
+    /browser_origin_mismatch/,
+  );
+  assert.equal(control.state, "uncertain");
+  control.releaseFromHost();
+  assert.equal(control.state, "automation");
+  await assert.rejects(
+    control.command({ op: "renew", ...identity }),
+    /browser_control_stale/,
+  );
+});
+
 test("human input consumes one fresh frame and rejects navigation and out-of-bounds pointers", async () => {
   const b = browser();
   const control = new Takeover("ws://unused", async () => {}, b.connect);

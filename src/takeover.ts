@@ -11,7 +11,7 @@ export class Takeover {
   private actorId = "";
   private leaseId = "";
   private expiresAt = 0;
-  private uncertainReason?: "expired" | "stop";
+  private uncertainReason?: "expired" | "origin" | "stop";
   private origin?: string;
   private targetId?: string;
   private lastRelease?: {
@@ -54,7 +54,11 @@ export class Takeover {
     this.expireLease();
     if (this.state === "automation") return;
     if (this.state === "stopping") throw Error("browser_control_busy");
-    if (this.state === "uncertain" && this.uncertainReason !== "expired")
+    if (
+      this.state === "uncertain" &&
+      this.uncertainReason !== "expired" &&
+      this.uncertainReason !== "origin"
+    )
       throw Error("browser_stop_uncertain");
     this.epoch = randomUUID();
     this.state = "automation";
@@ -223,8 +227,10 @@ export class Takeover {
           page.origin !== this.origin ||
           request.origin !== page.origin ||
           page.targetId !== this.targetId
-        )
+        ) {
+          this.uncertainReason ??= "origin";
           throw Error("browser_origin_mismatch");
+        }
         const epoch = this.epoch;
         this.epoch = randomUUID();
         this.state = "automation";
