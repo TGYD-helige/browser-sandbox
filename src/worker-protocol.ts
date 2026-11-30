@@ -9,6 +9,8 @@ export interface WorkerStatus {
   session: SessionStatus;
   takeover: ControlState;
   pendingAuth: number;
+  viewerReplacementSupported?: true;
+  viewerReleasePending?: true;
 }
 
 export type IdleProtection = "unknown" | "auth" | "takeover" | "clients" | "retention";

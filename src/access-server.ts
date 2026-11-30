@@ -326,7 +326,7 @@ export async function createAccessServer({
       if (!pendingViewerToken || viewerToken !== pendingViewerToken)
         throw Error("browser_access_request_invalid");
     }
-    if (releasingViewers.has(entry)) throw Error("browser_control_busy");
+    if (releasingViewers.has(entry)) throw Error("browser_viewer_release_in_progress");
     releasingViewers.add(entry);
     try {
       // Release after queued input. A rejected transition leaves the current viewers intact.
@@ -358,6 +358,10 @@ export async function createAccessServer({
         if (stopFailure) throw stopFailure;
         return result;
       });
+    } catch (error) {
+      if (worker && errorCode(error) === "browser_control_busy")
+        throw Error("browser_viewer_release_rejected_busy");
+      throw error;
     } finally {
       releasingViewers.delete(entry);
     }

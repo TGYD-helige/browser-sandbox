@@ -167,7 +167,10 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
                   releaseError = undefined;
                   throw error;
                 }
-                return gateway.workerCommand(request, signal);
+                const result = await gateway.workerCommand(request, signal);
+                if (legacyWorker && ["register", "worker_status"].includes(request.op))
+                  delete result.viewerReplacementSupported;
+                return result;
               },
             },
           };
@@ -1464,6 +1467,76 @@ test("managed host release preserves access on a worker without the release oper
   await fresh.wait((message) => message.type === "state");
 });
 
+test("a worker without replacement support keeps the one-connection limit across controller restart", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  f.useLegacyWorker();
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  await f.host({
+    op: "session",
+    executionId: f.executionId,
+    action: "retain",
+    durationMs: 15_000,
+  });
+  for (let restart = 0; restart < 2; restart++) {
+    const current = await f.viewer(access.viewerUrl);
+    await current.wait((message) => message.type === "state");
+    const duplicate = await f.viewer(access.viewerUrl);
+    const [code] = await once(duplicate.client, "close", {
+      signal: AbortSignal.timeout(700),
+    });
+    assert.equal(code, 1008);
+    assert.equal(current.client.readyState, WebSocket.OPEN);
+    if (!restart) await f.restartController();
+  }
+});
+
+test("a host retry keeps the prepared reference while legacy recovery is releasing", {
+  timeout: 8000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  await f.host({
+    op: "access_confirm_stopped",
+    executionId: f.executionId,
+    automationStopped: true,
+  });
+  assert.equal((await view.command("acquire")).result.state, "human");
+  const originalToken = f.workerViewerToken();
+  const release = { op: "takeover_release", executionId: f.executionId };
+  f.failNextViewerRelease();
+  await assert.rejects(f.host(release), /browser_control_disconnected/);
+  const preparedToken = f.workerViewerToken();
+  const blocked = f.blockTargetReads();
+  view.client.send(JSON.stringify({ id: 100, type: "refresh" }));
+  let legacy;
+  try {
+    await blocked.entered;
+    legacy = await f.legacyViewer();
+    const parallel = await f.legacyViewer();
+    const [code] = await once(parallel.client, "close", {
+      signal: AbortSignal.timeout(1000),
+    });
+    assert.equal(code, 1008);
+    await assert.rejects(f.host(release), /browser_viewer_release_in_progress/);
+    assert.equal(f.workerViewerToken() === preparedToken, true);
+    assert.equal(f.workerViewerToken() === originalToken, false);
+  } finally {
+    blocked.release();
+  }
+  await legacy.wait(
+    (message) => message.type === "state" && message.control === "automation",
+  );
+  const fresh = await f.viewer((await f.issue()).viewerUrl);
+  await fresh.wait((message) => message.type === "state");
+  assert.equal(legacy.client.readyState, WebSocket.OPEN);
+});
+
 test("the persisted worker viewer reference supports a legacy handshake after host release", {
   timeout: 5000,
 }, async (t) => {
@@ -1632,13 +1705,19 @@ test("a busy release retry after controller recovery restores the original viewe
   const f = await fixture(t, {}, {}, true);
   const { cdpUrl, viewerUrl } = await f.issue();
   await f.agent(cdpUrl);
+  await f.host({
+    op: "session",
+    executionId: f.executionId,
+    action: "retain",
+    durationMs: 15_000,
+  });
   const viewer = await f.viewer(viewerUrl);
   await viewer.wait((message) => message.type === "state");
   const release = { op: "takeover_release", executionId: f.executionId };
   f.failNextViewerRelease();
   await assert.rejects(f.host(release), /browser_control_disconnected/);
   await f.restartController();
-  f.failNextViewerRelease("browser_control_busy");
+  f.failNextViewerRelease("browser_viewer_release_rejected_busy");
   await assert.rejects(f.host(release), /browser_control_busy/);
   const restored = await f.viewer(viewerUrl);
   await restored.wait((message) => message.type === "state");

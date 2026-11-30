@@ -145,12 +145,19 @@ export async function createGateway({
         false,
       );
       if (request.op === "register")
-        return { ...result, ...remote.bindWorker(executions.get(workerExecutionId)) };
-      if (
-        request.op === "worker_status" &&
-        remote?.hasPreparedViewerRelease(request.releaseViewerToken)
-      )
-        return { ...result, viewerReleasePending: true };
+        return {
+          ...result,
+          ...remote.bindWorker(executions.get(workerExecutionId)),
+          viewerReplacementSupported: true,
+        };
+      if (request.op === "worker_status" && remote)
+        return {
+          ...result,
+          viewerReplacementSupported: true,
+          ...(remote.hasPreparedViewerRelease(request.releaseViewerToken)
+            ? { viewerReleasePending: true }
+            : {}),
+        };
       return request.op === "finalize"
         ? { ...result, profileFinalizeMs: performance.now() - commandStartedAt }
         : result;

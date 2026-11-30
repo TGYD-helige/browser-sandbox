@@ -42,6 +42,7 @@ import { createWorkerAdmission, type WorkerSlot } from "./worker-admission.js";
 import {
   LEGACY_WORKER_PROTOCOL,
   WORKER_PROTOCOL,
+  type WorkerStatus,
   workerIdleProtection,
 } from "./worker-protocol.js";
 
@@ -81,6 +82,7 @@ export interface ExecutionBinding {
   recovered?: boolean;
   generation?: string;
   workerProtocol?: string;
+  viewerReplacementSupported?: boolean;
   viewerReleasePending?: true;
   viewerReleasePreviousToken?: string;
   cleanupUnconfirmed?: boolean;
@@ -802,7 +804,7 @@ export async function createController(options: ControllerOptions) {
     signal?: AbortSignal,
     releaseViewerToken?: string,
   ) =>
-    worker.runtime.request<any>(
+    worker.runtime.request<WorkerStatus>(
       { op: "worker_status", executionId: worker.executionId, releaseViewerToken },
       { signal, timeoutMs: 10000 },
     );
@@ -915,6 +917,7 @@ export async function createController(options: ControllerOptions) {
           const result = await worker.runtime.request<{
             cdpUrl: string;
             viewerToken: string;
+            viewerReplacementSupported?: boolean;
           }>(
             {
               op: "register",
@@ -929,7 +932,9 @@ export async function createController(options: ControllerOptions) {
           await attachWorkerStorage(binding, creationSignal);
           creationSignal.throwIfAborted();
           binding.slot.ready();
-          binding.endpoint = result;
+          const { viewerReplacementSupported, ...endpoint } = result;
+          binding.endpoint = endpoint;
+          binding.viewerReplacementSupported = viewerReplacementSupported === true;
         } catch (operation) {
           let failure = operation;
           binding.cleanupUnconfirmed =
@@ -1023,17 +1028,18 @@ export async function createController(options: ControllerOptions) {
     } catch (error) {
       if (
         error instanceof Error &&
-        error.message === "browser_control_busy" &&
-        viewerReleasePreviousToken
+        error.message === "browser_viewer_release_rejected_busy"
       ) {
-        // A busy worker made no changes. Restore the current reference and its grants.
-        binding.endpoint = {
-          ...binding.endpoint,
-          viewerToken: viewerReleasePreviousToken,
-        };
-        binding.viewerReleasePending = undefined;
-        binding.viewerReleasePreviousToken = undefined;
-        await persist(binding);
+        if (viewerReleasePreviousToken) {
+          binding.endpoint = {
+            ...binding.endpoint,
+            viewerToken: viewerReleasePreviousToken,
+          };
+          binding.viewerReleasePending = undefined;
+          binding.viewerReleasePreviousToken = undefined;
+          await persist(binding);
+        }
+        throw Error("browser_control_busy");
       } else if (error instanceof Error && error.message === "browser_stop_uncertain") {
         revokeViewerGrants(binding);
         binding.viewerReleasePending = undefined;
@@ -1685,6 +1691,7 @@ export async function createController(options: ControllerOptions) {
               // A replacement may overlap an authenticated control tunnel, not a startup.
               const replacing =
                 control &&
+                grant.binding.viewerReplacementSupported &&
                 connections.size === 1 &&
                 connections.values().next().value?.viewerReady;
               if (!replacing && connections.size >= (control || resize ? 1 : 4))
@@ -1858,6 +1865,8 @@ export async function createController(options: ControllerOptions) {
             undefined,
             binding.endpoint?.viewerToken,
           );
+          binding.viewerReplacementSupported =
+            status.viewerReplacementSupported === true;
           if (status.viewerReleasePending === true) binding.viewerReleasePending = true;
           if (!supportedProtocol(status.protocol))
             throw Error("browser_worker_protocol_unsupported");
