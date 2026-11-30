@@ -4,11 +4,15 @@ export interface ViewerConnection {
   endpoint: string;
   token: string;
   viewport?: ViewerViewport;
+  autoAcquire?: boolean;
+  hideLifecycleControls?: boolean;
+  readonlyAddressBar?: boolean;
 }
 
 export interface ViewerState {
   connected: boolean;
   control: "automation" | "stopping" | "human" | "uncertain" | "disconnected";
+  canAcquire?: boolean;
   leasedByYou?: boolean;
   leaseExpiresAt?: number;
   browser?: string;
@@ -24,6 +28,7 @@ export interface ViewerResult {
 
 export class BrowserViewer extends HTMLElement {
   connect(connection: ViewerConnection): void;
+  acquire(): void;
   disconnect(): void;
   setViewport(viewport?: ViewerViewport): void;
 }

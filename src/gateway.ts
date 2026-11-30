@@ -102,18 +102,20 @@ export async function createGateway({
     await executions.stop();
     throw error;
   }
+  const accessOperation = (op: string) =>
+    op.startsWith("access_") || op === "takeover_release";
   const command = (
     request,
     host = false,
     fromSocket = false,
     signal: AbortSignal = undefined,
   ) => {
-    if (typeof request.op === "string" && request.op.startsWith("access_")) {
+    if (typeof request.op === "string" && accessOperation(request.op)) {
       if (!host) return Promise.reject(Error("browser_host_authority_required"));
       if (!remote) return Promise.reject(Error("browser_access_disabled"));
       return Promise.resolve().then(() => {
         signal?.throwIfAborted();
-        return remote.command(request);
+        return remote.command(request, signal);
       });
     }
     return executions.command(request, host, fromSocket, signal);
@@ -124,7 +126,7 @@ export async function createGateway({
     controlTimeoutMs,
     profileFinalizeTimeoutMs,
     dispatch: (request, signal) =>
-      request.op.startsWith("access_")
+      accessOperation(request.op)
         ? command(request, true, true, signal)
         : executions.dispatch(request, signal),
   });
@@ -135,7 +137,7 @@ export async function createGateway({
         throw Error("browser_identity_mismatch");
       if (request.op === "worker_metrics") return { preparation };
       const commandStartedAt = performance.now();
-      if (request.op === "access_confirm_stopped") return remote.command(request);
+      if (accessOperation(request.op)) return remote.command(request, signal);
       const result = await executions.dispatch(
         { ...request, executorUid: WORKER_UID },
         signal,

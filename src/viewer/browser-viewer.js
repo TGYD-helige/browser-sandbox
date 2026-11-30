@@ -6,6 +6,9 @@ export class BrowserViewer extends HTMLElement {
   #frame;
   #human = false;
   #canAcquire = false;
+  #autoAcquire = false;
+  #hideLifecycleControls = false;
+  #readonlyAddressBar = false;
   #connected = false;
   #generation;
   #composing = false;
@@ -102,6 +105,10 @@ export class BrowserViewer extends HTMLElement {
         if (button && !button.disabled) this.#elements.menu.open = false;
         if (button?.dataset.action === "tab" && !button.disabled) {
           this.#input({ op: "key", key: "Tab" });
+          return;
+        }
+        if (button?.dataset.action === "acquire" && !button.disabled) {
+          this.acquire();
           return;
         }
         if (button && !button.disabled)
@@ -261,7 +268,8 @@ export class BrowserViewer extends HTMLElement {
       "submit",
       (event) => {
         event.preventDefault();
-        this.#input({ op: "navigate", url: this.#elements.url.value });
+        if (!this.#readonlyAddressBar)
+          this.#input({ op: "navigate", url: this.#elements.url.value });
       },
       options,
     );
@@ -360,7 +368,14 @@ export class BrowserViewer extends HTMLElement {
     this.#elements = undefined;
   }
 
-  connect({ endpoint, token, viewport = "follow" }) {
+  connect({
+    endpoint,
+    token,
+    viewport = "follow",
+    autoAcquire = this.hasAttribute("auto-acquire"),
+    hideLifecycleControls = this.hasAttribute("hide-lifecycle-controls"),
+    readonlyAddressBar = this.hasAttribute("readonly-address-bar"),
+  }) {
     this.disconnect();
     if (!this.#elements) this.connectedCallback();
     const url = new URL(endpoint);
@@ -376,6 +391,10 @@ export class BrowserViewer extends HTMLElement {
       url.pathname = `/execution/${executionId}/view/socket`;
       token = capability;
     }
+    this.#autoAcquire = autoAcquire;
+    this.#hideLifecycleControls = hideLifecycleControls;
+    this.#readonlyAddressBar = readonlyAddressBar;
+    this.#update();
     this.setViewport(viewport);
     const socket = (this.#socket = new WebSocket(url));
     this.#elements.status.textContent = "Connecting…";
@@ -409,6 +428,9 @@ export class BrowserViewer extends HTMLElement {
     });
     socket.addEventListener("error", () => socket.close());
   }
+  acquire() {
+    if (this.#canAcquire && !this.#human) this.#send("acquire");
+  }
   disconnect() {
     clearTimeout(this.#refreshTimer);
     if (this.#elements) this.#elements.image.onload = null;
@@ -422,6 +444,9 @@ export class BrowserViewer extends HTMLElement {
     this.#queue = [];
     this.#documentId = undefined;
     this.#lastStatus = undefined;
+    this.#canAcquire = false;
+    this.#targets = [];
+    this.#selectedTarget = "";
     this.#sentViewport = undefined;
     this.#canResize = false;
     this.#inputBlocked = false;
@@ -557,7 +582,10 @@ export class BrowserViewer extends HTMLElement {
       tab.disabled = !ready;
     this.#elements.root.dataset.control = this.#human ? "human" : "automation";
     this.querySelector('[data-action="acquire"]').hidden = this.#human;
-    for (const action of ["release", "renew", "refresh", "tab"])
+    for (const action of ["release", "renew"])
+      this.querySelector(`[data-action="${action}"]`).hidden =
+        !this.#human || this.#hideLifecycleControls;
+    for (const action of ["refresh", "tab"])
       this.querySelector(`[data-action="${action}"]`).hidden = !this.#human;
     for (const button of this.querySelectorAll("button[data-action]"))
       button.disabled =
@@ -568,11 +596,15 @@ export class BrowserViewer extends HTMLElement {
             (button.dataset.action === "release" && !this.#frame?.frameRevision));
     this.#elements.keyboard.disabled =
       !this.#connected || !this.#human || this.#inputBlocked;
-    this.#elements.url.readOnly = !ready || !this.#human;
+    this.#elements.url.readOnly = this.#readonlyAddressBar || !ready || !this.#human;
     for (const button of this.#elements.navigation.querySelectorAll(
       "button[data-navigation], .address-form button",
     ))
-      button.disabled = !ready || !this.#human || !this.#frame?.frameRevision;
+      button.disabled =
+        !ready ||
+        !this.#human ||
+        !this.#frame?.frameRevision ||
+        (this.#readonlyAddressBar && button.type === "submit");
     this.#elements.text.disabled = !ready || !this.#human;
     this.#elements.form.querySelector("button").disabled =
       !ready || !this.#human || !this.#frame?.frameRevision;
@@ -677,15 +709,23 @@ export class BrowserViewer extends HTMLElement {
       this.#connected = true;
       if (this.#generation !== message.generation) {
         this.#frame = undefined;
+        this.#targets = [];
+        this.#selectedTarget = "";
         this.#generation = message.generation;
       }
       this.#renderAuth(message.authentication);
       this.#canResize = message.canResize === true;
       this.#human = message.leasedByYou;
       if (!this.#human) this.#queue = [];
+      this.#canAcquire =
+        message.canAcquire &&
+        ["automation", "uncertain"].includes(message.control) &&
+        ["live", "retained"].includes(message.browser.state);
+      if (this.#human) this.#autoAcquire = false;
       const status = JSON.stringify({
         connected: true,
         control: message.control,
+        canAcquire: this.#canAcquire,
         leasedByYou: message.leasedByYou,
         leaseExpiresAt: message.leaseExpiresAt,
         browser: message.browser.state,
@@ -700,8 +740,6 @@ export class BrowserViewer extends HTMLElement {
           }),
         );
       }
-      this.#canAcquire =
-        message.canAcquire && ["automation", "uncertain"].includes(message.control);
       this.#elements.status.textContent = this.#human
         ? "You have control"
         : message.control === "automation"
@@ -843,6 +881,18 @@ export class BrowserViewer extends HTMLElement {
           },
         }),
       );
+    }
+    if (
+      this.#autoAcquire &&
+      this.#canAcquire &&
+      !this.#pending &&
+      this.#targets.some(
+        ({ targetId, url }) =>
+          targetId === this.#selectedTarget && /^https?:/.test(url),
+      )
+    ) {
+      this.#autoAcquire = false;
+      this.acquire();
     }
     this.#update();
     this.#flush();

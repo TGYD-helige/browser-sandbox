@@ -11,6 +11,7 @@ export class Takeover {
   private actorId = "";
   private leaseId = "";
   private expiresAt = 0;
+  private uncertainReason?: "expired" | "stop";
   private origin?: string;
   private targetId?: string;
   private lastRelease?: {
@@ -36,9 +37,36 @@ export class Takeover {
     this.frame = undefined;
   }
 
-  heldBy(actorId: string, leaseId: string, epoch?: string) {
-    if (this.state === "human" && Date.now() >= this.expiresAt)
+  private expireLease() {
+    if (this.state === "human" && Date.now() >= this.expiresAt) {
       this.state = "uncertain";
+      this.uncertainReason = "expired";
+    }
+  }
+
+  resumeViewer(actorId: string) {
+    this.expireLease();
+    if (this.state === "human" && actorId === this.actorId && actorId === this.leaseId)
+      return { epoch: this.epoch, targetId: this.targetId };
+  }
+
+  releaseFromHost() {
+    this.expireLease();
+    if (this.state === "automation") return;
+    if (this.state === "stopping") throw Error("browser_control_busy");
+    if (this.state === "uncertain" && this.uncertainReason !== "expired")
+      throw Error("browser_stop_uncertain");
+    this.epoch = randomUUID();
+    this.state = "automation";
+    this.expiresAt = 0;
+    this.uncertainReason = undefined;
+    this.frame = undefined;
+    this.targetId = undefined;
+    this.origin = undefined;
+  }
+
+  heldBy(actorId: string, leaseId: string, epoch?: string) {
+    this.expireLease();
     return (
       this.state === "human" &&
       this.actorId === actorId &&
@@ -83,12 +111,18 @@ export class Takeover {
           cdp.close();
         }
       } finally {
+        this.uncertainReason = stopped ? undefined : "stop";
         this.state = stopped ? "automation" : "uncertain";
       }
     }
     if (request.op === "status") {
-      if (this.state === "human" && Date.now() >= this.expiresAt)
-        this.state = "uncertain";
+      this.expireLease();
+      const targetId = request.targetId;
+      if (
+        targetId !== undefined &&
+        (typeof targetId !== "string" || !targetId || targetId.length > 128)
+      )
+        throw Error("browser_page_unavailable");
       return {
         state: this.state,
         expiresAt: this.expiresAt || undefined,
@@ -96,9 +130,10 @@ export class Takeover {
         ...(request.actorId === this.actorId
           ? { epoch: this.epoch, leaseId: this.leaseId }
           : {}),
-        ...(await this.page(signal)),
+        ...(await this.page(signal, targetId)),
       };
     }
+    if (this.uncertainReason === "stop") throw Error("browser_stop_uncertain");
     if (request.op === "acquire") {
       if (
         typeof request.actorId !== "string" ||
@@ -125,6 +160,7 @@ export class Takeover {
         )
       )
         throw Error("browser_control_busy");
+      this.uncertainReason = undefined;
       this.actorId = request.actorId;
       this.leaseId = request.leaseId;
       this.epoch = randomUUID();
@@ -146,6 +182,7 @@ export class Takeover {
           ...page,
         };
       } catch {
+        this.uncertainReason = "stop";
         this.state = "uncertain";
         throw Error("browser_stop_uncertain");
       }
@@ -178,6 +215,7 @@ export class Takeover {
       return { state: this.state };
     }
     if (request.op === "release") {
+      this.uncertainReason = undefined;
       this.state = "stopping";
       try {
         const page = await this.page(signal);
@@ -205,7 +243,7 @@ export class Takeover {
       }
     }
     if (Date.now() >= this.expiresAt) {
-      this.state = "uncertain";
+      this.expireLease();
       throw Error("browser_control_expired");
     }
     if (request.op === "renew") {
@@ -442,14 +480,14 @@ export class Takeover {
       cdp.close();
     }
   }
-  private async page(signal?: AbortSignal) {
+  private async page(signal?: AbortSignal, targetId = this.targetId) {
     const cdp = await this.connect(this.endpoint, signal);
     try {
       const { targetInfos } = await cdp.call("Target.getTargets");
       const target = targetInfos.find(
         (item: any) =>
           item.type === "page" &&
-          (!this.targetId || item.targetId === this.targetId) &&
+          (!targetId || item.targetId === targetId) &&
           /^https?:/.test(item.url),
       );
       if (!target || !/^https?:/.test(target.url))

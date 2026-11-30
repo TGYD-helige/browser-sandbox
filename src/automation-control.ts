@@ -42,6 +42,7 @@ export function createAutomationControl(automation?: AutomationCoordinator) {
     confirm(entry: Execution) {
       confirmations.set(entry, generation(entry));
     },
+    clearConfirmation: (entry: Execution) => confirmations.delete(entry),
     canPause: (entry: Execution) =>
       !transitions.has(entry) && (available(entry) || confirmed(entry)),
     async pause(entry: Execution, signal: AbortSignal) {

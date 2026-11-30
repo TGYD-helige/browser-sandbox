@@ -208,6 +208,39 @@ test("lease expiry fences input and replacement requires another confirmed autom
   await assert.rejects(control.command({ ...identity, op: "renew" }), /control_stale/);
 });
 
+test("host release recovers an expired lease and keeps an unconfirmed stop fenced", async (t) => {
+  const b = browser();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const grant = {
+    op: "acquire",
+    actorId: "viewer",
+    leaseId: "viewer",
+    automationStopped: true,
+  };
+  const control = new Takeover("ws://unused", async () => {}, b.connect);
+  const lease = await control.command(grant);
+  now = lease.expiresAt;
+  assert.equal(control.resumeViewer("viewer"), undefined);
+  assert.equal(control.state, "uncertain");
+  control.releaseFromHost();
+  assert.equal(control.state, "automation");
+  assert.equal(control.leaseExpiresAt, undefined);
+
+  const failed = new Takeover(
+    "ws://unused",
+    async () => {
+      throw Error("unconfirmed stop");
+    },
+    b.connect,
+  );
+  await assert.rejects(failed.command(grant), /browser_stop_uncertain/);
+  now += 600_000;
+  assert.throws(() => failed.releaseFromHost(), /browser_stop_uncertain/);
+  await assert.rejects(failed.command(grant), /browser_stop_uncertain/);
+  assert.equal(failed.state, "uncertain");
+});
+
 test("human input consumes one fresh frame and rejects navigation and out-of-bounds pointers", async () => {
   const b = browser();
   const control = new Takeover("ws://unused", async () => {}, b.connect);

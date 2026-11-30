@@ -11,11 +11,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import WebSocket, { WebSocketServer } from "ws";
 import { browserAuthRequest } from "../dist/browser-auth.js";
 import { attachCdpProxy } from "../dist/cdp-proxy.js";
+import { createController } from "../dist/controller.js";
 import { createGateway } from "../dist/gateway.js";
 import { hostRequest } from "../dist/host-client.js";
+import { createControllerRuntime } from "../dist/network-control.js";
 import { sessionRequest } from "../dist/session.js";
 
-async function fixture(t, access = {}, gatewayOptions = {}) {
+async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
+  const executionId = randomUUID();
   const root = await mkdtemp(join(tmpdir(), "browser-view-"));
   const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(upstream, "listening");
@@ -108,6 +111,7 @@ async function fixture(t, access = {}, gatewayOptions = {}) {
       throw Error("remote requests must use their own authorization");
     },
     access: { port: 0, ...access },
+    workerExecutionId: managed ? executionId : undefined,
     ...gatewayOptions,
     async launch() {
       launches++;
@@ -122,23 +126,57 @@ async function fixture(t, access = {}, gatewayOptions = {}) {
       };
     },
   });
-  const origin = `http://127.0.0.1:${gateway.accessPort}`;
+  const workerOrigin = `http://127.0.0.1:${gateway.accessPort}`;
+  let controller, runtime, worker;
   const clients = [];
   t.after(async () => {
     for (const client of clients) client.terminate();
+    runtime?.close();
+    await controller?.stop();
     await gateway.stop();
     for (const client of upstream.clients) client.terminate();
     await new Promise((resolve) => upstream.close(resolve));
     await rm(root, { recursive: true, force: true });
   });
-  const executionId = randomUUID();
-  const registration = await gateway.command({
+  async function startController(port = 0) {
+    controller = await createController({
+      port,
+      stateDirectory: join(root, "controller"),
+      installationId: "viewer-test",
+      backend: {
+        async create(placement) {
+          worker = {
+            ...placement,
+            id: "test-worker",
+            origin: workerOrigin,
+            runtime: {
+              request: (request, { signal } = {}) =>
+                gateway.workerCommand(request, signal),
+            },
+          };
+          return worker;
+        },
+        async list() {
+          return worker ? [worker] : [];
+        },
+        async remove() {
+          worker = undefined;
+        },
+      },
+    });
+    runtime = createControllerRuntime(controller.controlOrigin);
+  }
+  if (managed) await startController();
+  const origin = controller?.origin ?? workerOrigin;
+  const host = (request) =>
+    runtime ? runtime.request(request) : hostRequest(socketPath, request);
+  const registration = await (runtime ? host : gateway.command)({
     op: "register",
     executionId,
     executorUid: 100001,
   });
   async function issue(options = {}) {
-    return hostRequest(socketPath, { op: "access_create", executionId, ...options });
+    return host({ op: "access_create", executionId, ...options });
   }
   async function agent(url) {
     const client = new WebSocket(url);
@@ -150,7 +188,7 @@ async function fixture(t, access = {}, gatewayOptions = {}) {
     await reply;
     return client;
   }
-  async function viewer(url) {
+  async function viewer(url, auth = {}) {
     const client = new WebSocket(origin.replace(/^http/, "ws") + "/view/socket", {
       origin,
     });
@@ -160,7 +198,11 @@ async function fixture(t, access = {}, gatewayOptions = {}) {
     client.on("message", (raw) => messages.push(JSON.parse(String(raw))));
     await once(client, "open");
     client.send(
-      JSON.stringify({ type: "authenticate", token: new URL(url).hash.slice(1) }),
+      JSON.stringify({
+        ...auth,
+        type: "authenticate",
+        token: new URL(url).hash.slice(1),
+      }),
     );
     let id = 0;
     async function wait(predicate, timeout = 5000) {
@@ -185,6 +227,12 @@ async function fixture(t, access = {}, gatewayOptions = {}) {
   }
   return {
     gateway,
+    host,
+    async restartController() {
+      runtime.close();
+      await controller.stop();
+      await startController(Number(new URL(origin).port));
+    },
     privateEndpoint: registration.wsEndpoint,
     socketPath,
     origin,
@@ -756,6 +804,18 @@ test("takeover retains the viewer's selected tab and exposes its control deadlin
   assert.equal(takeover.result.targetId, "second");
   const state = await view.wait((message) => message.leasedByYou === true);
   assert.equal(state.leaseExpiresAt, takeover.result.expiresAt);
+  const closed = once(view.client, "close");
+  view.client.close();
+  await closed;
+  const reconnected = await f.viewer(access.viewerUrl);
+  assert.equal(
+    (await reconnected.wait((message) => message.type === "state")).leasedByYou,
+    true,
+  );
+  assert.equal(
+    (await reconnected.wait((message) => message.interactive)).targetId,
+    "second",
+  );
 });
 
 test("authentication parses UTF-8 metadata across HTTP chunks", async (t) => {
@@ -1222,3 +1282,84 @@ for (const transport of ["CDP", "viewer"]) {
     await assert.rejects(f.agent(access.cdpUrl), /403/);
   });
 }
+
+test("managed viewers resume the original lease and the host releases it without revoking CDP", {
+  timeout: 8000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  const host = (op, fields = {}) =>
+    f.host({ op, executionId: f.executionId, ...fields });
+  await assert.rejects(f.issue({ actorId: "\n" }), /browser_access_request_invalid/);
+  const access = await f.issue({ control: true, actorId: "handoff-1" });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/login?code=hidden#private",
+  });
+  const agent = await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (await view.command("selectTarget", { targetId: "second" })).type,
+    "result",
+  );
+  await host("access_confirm_stopped", { automationStopped: true });
+  const agentClosed = once(agent, "close");
+  const lease = (await view.command("acquire")).result;
+  assert.equal(lease.state, "human");
+  await agentClosed;
+  const viewClosed = once(view.client, "close");
+  view.client.close();
+  await viewClosed;
+  await f.restartController();
+  const sameLink = await f.viewer(access.viewerUrl);
+  const sameState = await sameLink.wait((message) => message.type === "state");
+  assert.equal(sameState.leasedByYou, true);
+  assert.equal(sameState.leaseExpiresAt, lease.expiresAt);
+  const sameClosed = once(sameLink.client, "close");
+  sameLink.client.close();
+  await sameClosed;
+
+  const replacement = await f.issue({ control: true, actorId: "handoff-1" });
+  const reconnected = await f.viewer(replacement.viewerUrl);
+  const freshFrame = await reconnected.wait((message) => message.interactive);
+  assert.equal(freshFrame.targetId, "second");
+  const status = (targetId) => host("takeover", { action: { op: "status", targetId } });
+  assert.equal((await status()).origin, "https://second.example");
+  assert.deepEqual(await status("page"), {
+    state: "human",
+    expiresAt: lease.expiresAt,
+    leasedByYou: false,
+    targetId: "page",
+    origin: "https://example.com",
+  });
+  await assert.rejects(status("internal"), /browser_page_unavailable/);
+  const spectator = await f.viewer(
+    (await f.issue({ actorId: "handoff-1" })).viewerUrl,
+    { actorId: "handoff-1", control: true },
+  );
+  assert.equal(
+    (await spectator.wait((message) => message.type === "state")).leasedByYou,
+    false,
+  );
+  assert.equal(
+    (await reconnected.command("takeover_release")).error,
+    "browser_human_operation_invalid",
+  );
+  assert.equal((await status()).state, "human");
+  const closed = [once(reconnected.client, "close"), once(spectator.client, "close")];
+  assert.equal((await host("takeover_release")).state, "automation");
+  await Promise.all(closed);
+  await f.restartController();
+  const stale = await f.viewer(replacement.viewerUrl);
+  assert.equal((await once(stale.client, "close"))[0], 1008);
+  await f.agent(access.cdpUrl);
+  const next = await f.viewer(
+    (await f.issue({ control: true, actorId: "handoff-1" })).viewerUrl,
+  );
+  assert.equal(
+    (await next.wait((message) => message.type === "state")).leasedByYou,
+    false,
+  );
+});

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -23,7 +23,7 @@ interface Grant {
   control: boolean;
   resize: boolean;
   actorId: string;
-  leaseId: string;
+  ownerId: string;
   epoch?: string;
   browser?: Promise<unknown>;
   browserSignal?: AbortSignal;
@@ -34,6 +34,29 @@ interface Grant {
   cleanup(): void;
   browserEnded(): void;
 }
+export function validViewerActor(actorId: unknown): boolean {
+  return (
+    typeof actorId === "string" &&
+    actorId.length >= 1 &&
+    actorId.length <= 128 &&
+    !/[^!-~]/.test(actorId)
+  );
+}
+
+export function validViewerEpoch(epoch: unknown): boolean {
+  return (
+    typeof epoch === "string" &&
+    epoch.length === 36 &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(epoch)
+  );
+}
+
+export function viewerIdentity(token: string, actorId?: string): string {
+  return createHash("sha256")
+    .update(actorId === undefined ? `grant:${token}` : `actor:${actorId}`)
+    .digest("hex");
+}
+
 const errorCode = (error: any) =>
   /^browser_[a-z_]+$/.test(error?.message)
     ? error.message
@@ -60,6 +83,8 @@ export async function createAccessServer({
   // Private worker transport carries execution references and trusted viewer context, never grants.
   const worker = options.workerExecutionId as string | undefined;
   let workerEntry: any;
+  let viewerEpoch: string;
+  const releasingViewers = new WeakSet<object>();
   const references = new Map<string, Grant>();
   const grants = new Map<string, Grant>();
   const viewportOwners = new Map<any, Grant>();
@@ -151,13 +176,15 @@ export async function createAccessServer({
     control: boolean,
     expiresAt: number,
     resize = false,
+    actorId?: string,
+    workerIdentity?: string,
   ) {
     const token = randomBytes(32).toString("hex");
     const life = new AbortController();
     const revoke = (browserEnded = false) => {
       if (viewportOwners.get(entry) === grant) {
         viewportOwners.delete(entry);
-        executions.releaseViewport(entry, grant.actorId);
+        executions.releaseViewport(entry, grant.ownerId);
       }
       life.abort();
       grant.browserSignal?.removeEventListener("abort", grant.browserEnded);
@@ -176,8 +203,8 @@ export async function createAccessServer({
       kind,
       control,
       resize,
-      actorId: randomUUID(),
-      leaseId: randomUUID(),
+      actorId: workerIdentity ?? viewerIdentity(token, actorId),
+      ownerId: randomUUID(),
       expiresAt,
       life,
       connections: new Map(),
@@ -317,6 +344,13 @@ export async function createAccessServer({
           const auth = JSON.parse(String(raw));
           grant = auth.type === "authenticate" && resolve(auth.token, "view");
           if (worker && grant) {
+            if (
+              (viewerEpoch !== undefined && viewerEpoch !== auth.viewerEpoch) ||
+              (auth.viewerId !== undefined &&
+                (typeof auth.viewerId !== "string" ||
+                  !/^[a-f0-9]{64}$/.test(auth.viewerId)))
+            )
+              throw Error("browser_access_denied");
             if (auth.resize === true && viewportOwners.has(workerEntry))
               throw Error("browser_viewport_busy");
             grant = issue(
@@ -325,6 +359,8 @@ export async function createAccessServer({
               auth.control === true,
               Number.MAX_SAFE_INTEGER,
               auth.resize === true,
+              undefined,
+              auth.viewerId,
             );
             grant.token = auth.token;
             if (grant.resize) {
@@ -334,10 +370,25 @@ export async function createAccessServer({
           }
           if (
             !grant ||
+            releasingViewers.has(grant.entry) ||
             grant.connections.size >= (grant.control || grant.resize ? 1 : 4)
           )
             throw Error();
         } catch {
+          client.close(1008, "browser_access_denied");
+          return;
+        }
+        if (
+          grant.control &&
+          [...grants.values()].some(
+            (other) =>
+              other !== grant &&
+              other.entry === grant.entry &&
+              other.actorId === grant.actorId &&
+              other.control &&
+              other.connections.size,
+          )
+        ) {
           client.close(1008, "browser_access_denied");
           return;
         }
@@ -351,7 +402,11 @@ export async function createAccessServer({
     const life = new AbortController();
     const signal = AbortSignal.any([life.signal, grant.life.signal]);
     let stream: AbortController;
-    let selected: string;
+    const resumed = grant.control
+      ? grant.entry.takeover?.resumeViewer(grant.actorId)
+      : undefined;
+    grant.epoch = resumed?.epoch;
+    let selected: string = resumed?.targetId;
     let generation: string = grant.entry.session.status(
       grant.entry.peers.size,
     ).generation;
@@ -373,7 +428,7 @@ export async function createAccessServer({
     };
     const identity = () => ({
       actorId: grant.actorId,
-      leaseId: grant.leaseId,
+      leaseId: grant.actorId,
       epoch: grant.epoch,
     });
     const control = async (action: any, opSignal = signal) => {
@@ -390,7 +445,7 @@ export async function createAccessServer({
       return result;
     };
     const human = () =>
-      grant.entry.takeover?.heldBy(grant.actorId, grant.leaseId, grant.epoch) === true;
+      grant.entry.takeover?.heldBy(grant.actorId, grant.actorId, grant.epoch) === true;
     const frame = async (opSignal = signal) => {
       interaction = await control({ op: "frame", targetId: selected }, opSignal);
       send({ type: "frame", generation, ...interaction, interactive: true });
@@ -552,7 +607,7 @@ export async function createAccessServer({
           result = await executions.dispatch(
             {
               op: "viewport",
-              ownerId: grant.actorId,
+              ownerId: grant.ownerId,
               executionId: grant.entry.executionId,
               targetId: selected,
               width: message.width,
@@ -701,20 +756,25 @@ export async function createAccessServer({
       for (const grant of grants.values())
         if (grant.entry === entry) bindBrowser(grant);
     },
-    command(request: any) {
-      if (worker && request.op !== "access_confirm_stopped")
+    async command(request: any, signal = AbortSignal.timeout(30_000)) {
+      if (
+        worker &&
+        !["access_confirm_stopped", "takeover_release"].includes(request.op)
+      )
         throw Error("browser_host_operation_invalid");
       const entry = executions.get(request.executionId);
       if (!entry || entry.revoked || executions.closing)
         throw Error("browser_execution_revoked");
       if (request.op === "access_create") {
+        if (releasingViewers.has(entry)) throw Error("browser_control_busy");
         const durationMs = request.durationMs ?? 600_000;
         if (
           !Number.isInteger(durationMs) ||
           durationMs < 1 ||
           durationMs > 1_800_000 ||
           (request.control !== undefined && typeof request.control !== "boolean") ||
-          (request.resize !== undefined && typeof request.resize !== "boolean")
+          (request.resize !== undefined && typeof request.resize !== "boolean") ||
+          (request.actorId !== undefined && !validViewerActor(request.actorId))
         )
           throw Error("browser_access_request_invalid");
         if (request.resize && viewportOwners.has(entry))
@@ -728,6 +788,7 @@ export async function createAccessServer({
           request.control === true,
           expiresAt,
           request.resize === true,
+          request.actorId,
         );
         if (viewer.resize) viewportOwners.set(entry, viewer);
         return {
@@ -736,6 +797,33 @@ export async function createAccessServer({
           viewerUrl: `${origin}/view#${viewer.token}`,
           expiresAt,
         };
+      }
+      if (request.op === "takeover_release") {
+        signal.throwIfAborted();
+        if (worker && !validViewerEpoch(request.viewerEpoch))
+          throw Error("browser_access_request_invalid");
+        if (releasingViewers.has(entry)) throw Error("browser_control_busy");
+        releasingViewers.add(entry);
+        if (worker) viewerEpoch = request.viewerEpoch;
+        automationControl.clearConfirmation(entry);
+        for (const grant of grants.values())
+          if (
+            grant.entry === entry &&
+            grant.kind === "view" &&
+            grant !== references.get("view")
+          )
+            grant.cleanup();
+        // Dispatch behind any admitted input while the viewer and transition fences are held.
+        try {
+          return await automationControl.run(entry, signal, () =>
+            executions.dispatch(
+              { op: "takeover_release", executionId: request.executionId },
+              signal,
+            ),
+          );
+        } finally {
+          releasingViewers.delete(entry);
+        }
       }
       if (request.op === "access_revoke") {
         for (const grant of grants.values()) if (grant.entry === entry) grant.cleanup();

@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { pipeline, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import WebSocket, { createWebSocketStream, WebSocketServer } from "ws";
+import { validViewerActor, validViewerEpoch, viewerIdentity } from "./access-server.js";
 import { waitForControl } from "./automation-control.js";
 import {
   createHostForwarding,
@@ -76,6 +77,7 @@ export interface ExecutionBinding {
   recovered?: boolean;
   generation?: string;
   workerProtocol?: string;
+  viewerEpoch?: string;
   cleanupUnconfirmed?: boolean;
   infrastructureOnly?: boolean;
   checkedAt?: number;
@@ -89,6 +91,7 @@ interface Access {
   kind: "cdp" | "view";
   control: boolean;
   resize: boolean;
+  actorId?: string;
   expiresAt?: number;
   life: AbortController;
   timer?: ReturnType<typeof setTimeout>;
@@ -285,6 +288,7 @@ export async function createController(options: ControllerOptions) {
       confirmedCommit: binding.confirmedCommit,
       generation: binding.generation,
       workerProtocol: binding.workerProtocol ?? WORKER_PROTOCOL,
+      viewerEpoch: binding.viewerEpoch,
       cleanupUnconfirmed: binding.cleanupUnconfirmed,
       recoveryAttempts: binding.recoveryAttempts,
       recoveryError: binding.recoveryError,
@@ -298,6 +302,7 @@ export async function createController(options: ControllerOptions) {
           kind: grant.kind,
           control: grant.control,
           resize: grant.resize,
+          actorId: grant.actorId,
           expiresAt: grant.expiresAt,
         })),
     };
@@ -534,6 +539,7 @@ export async function createController(options: ControllerOptions) {
     durationMs?: number,
     control = false,
     resize = false,
+    actorId?: string,
     restored?: { token: string; expiresAt?: number },
   ) {
     if (grants.size >= 2000) throw Error("browser_access_capacity_exceeded");
@@ -544,6 +550,7 @@ export async function createController(options: ControllerOptions) {
       kind,
       control,
       resize,
+      actorId,
       life: new AbortController(),
       connections: new Set(),
       expiresAt:
@@ -1294,16 +1301,18 @@ export async function createController(options: ControllerOptions) {
       return result;
     }
     if (request.op === "access_create") {
-      if (binding.worker && binding.generation) await checkGeneration(binding, signal);
       const durationMs = request.durationMs ?? 600000;
       if (
         !Number.isInteger(durationMs) ||
         durationMs < 1 ||
         durationMs > 1800000 ||
         (request.control !== undefined && typeof request.control !== "boolean") ||
-        (request.resize !== undefined && typeof request.resize !== "boolean")
+        (request.resize !== undefined && typeof request.resize !== "boolean") ||
+        (request.actorId !== undefined && !validViewerActor(request.actorId))
       )
         throw Error("browser_access_request_invalid");
+      if (binding.worker && binding.generation) await checkGeneration(binding, signal);
+      if (grants.size >= 1999) throw Error("browser_access_capacity_exceeded");
       const agent = issue(binding, "cdp", durationMs);
       const viewer = issue(
         binding,
@@ -1311,6 +1320,7 @@ export async function createController(options: ControllerOptions) {
         durationMs,
         request.control === true,
         request.resize === true,
+        request.actorId,
       );
       await persist(binding);
       return {
@@ -1319,6 +1329,19 @@ export async function createController(options: ControllerOptions) {
         viewerUrl: `${origin}/view#${scopedCapability(id, viewer.token, ".")}`,
         expiresAt: agent.expiresAt,
       };
+    }
+    if (request.op === "takeover_release") {
+      // Persist revoked grants and the new viewer fence before releasing worker control.
+      binding.viewerEpoch = randomUUID();
+      for (const grant of grants.values())
+        if (grant.binding === binding && grant.kind === "view") revoke(grant);
+      await persist(binding);
+      if (!binding.starting) return { state: "automation", revoked: true };
+      const worker = await waitForControl(binding.starting, signal);
+      return worker.runtime.request(
+        { op: "takeover_release", executionId: id, viewerEpoch: binding.viewerEpoch },
+        { signal },
+      );
     }
     if (request.op === "access_revoke") {
       for (const grant of [...grants.values()])
@@ -1570,6 +1593,8 @@ export async function createController(options: ControllerOptions) {
                   token: grant.binding.endpoint.viewerToken,
                   control: grant.control,
                   resize: grant.resize,
+                  viewerId: viewerIdentity(grant.token, grant.actorId),
+                  viewerEpoch: grant.binding.viewerEpoch,
                 },
               );
               client.resume();
@@ -1650,6 +1675,7 @@ export async function createController(options: ControllerOptions) {
       revision: record.revision,
       recovered: true,
       endpoint: data.endpoint,
+      viewerEpoch: data.viewerEpoch,
       life: new AbortController(),
       revoked: false,
       stopConfirmed: data.stopConfirmed,
@@ -1754,6 +1780,7 @@ export async function createController(options: ControllerOptions) {
           grant.expiresAt ? grant.expiresAt - Date.now() : undefined,
           grant.control,
           grant.resize,
+          grant.actorId,
           grant,
         );
     }
@@ -2623,6 +2650,7 @@ export function validateControllerRecord(data: any) {
     )
       invalid();
   }
+  if (data.viewerEpoch !== undefined && !validViewerEpoch(data.viewerEpoch)) invalid();
   if (data.endpoint !== undefined) {
     if (
       !data.endpoint ||
@@ -2654,6 +2682,7 @@ export function validateControllerRecord(data: any) {
       !["cdp", "view"].includes(grant.kind) ||
       typeof grant.control !== "boolean" ||
       typeof grant.resize !== "boolean" ||
+      (grant.actorId !== undefined && !validViewerActor(grant.actorId)) ||
       (grant.expiresAt !== undefined &&
         (!Number.isSafeInteger(grant.expiresAt) || grant.expiresAt < 1))
     )

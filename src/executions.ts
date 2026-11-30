@@ -394,6 +394,15 @@ export async function createExecutions({
         AbortSignal.any([entry.abort.signal, ...(signal ? [signal] : [])]),
       );
     }
+    if (request.op === "takeover_release") {
+      if (!host) fail("browser_host_authority_required");
+      const entry = executions.get(request.executionId);
+      if (!entry || entry.revoked) fail("browser_execution_revoked");
+      if (entry.authPending) fail("browser_control_busy");
+      entry.takeover?.releaseFromHost();
+      disconnected(entry);
+      return { state: "automation", revoked: true };
+    }
     if (request.op === "takeover") {
       if (!host) fail("browser_host_authority_required");
       const entry = executions.get(request.executionId);

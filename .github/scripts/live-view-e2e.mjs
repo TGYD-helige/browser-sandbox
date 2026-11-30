@@ -463,6 +463,50 @@ try {
     });
     realSites.push({ url, title, status, error });
   }
+  const managedAccess = await gateway.command(
+    { op: "access_create", executionId, control: true },
+    true,
+  );
+  const panel = await viewerBrowser.newPage();
+  await panel.goto(new URL("/view", managedAccess.viewerUrl).href);
+  await panel.evaluate(({ viewerUrl }) => {
+    const element = document.createElement("browser-viewer");
+    element.setAttribute("hide-lifecycle-controls", "");
+    document.querySelector("browser-viewer").replaceWith(element);
+    const url = new URL(viewerUrl);
+    element.connect({
+      endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
+      token: url.hash.slice(1),
+      autoAcquire: true,
+      readonlyAddressBar: true,
+    });
+  }, managedAccess);
+  await agent.close();
+  agent = undefined;
+  await gateway.command(
+    { op: "access_confirm_stopped", executionId, automationStopped: true },
+    true,
+  );
+  await panel.getByText("You have control", { exact: true }).waitFor();
+  const address = panel.getByRole("textbox", { name: "Page address" });
+  await panel.waitForFunction(() =>
+    document.querySelector(".url").value.startsWith("http"),
+  );
+  assert.equal(await address.isEditable(), false);
+  for (const action of ["release", "renew"])
+    assert.equal(
+      await panel.locator(`[data-action="${action}"]`).getAttribute("hidden"),
+      "",
+    );
+  assert.equal(
+    (await gateway.command({ op: "takeover_release", executionId }, true)).state,
+    "automation",
+  );
+  await panel.getByText("Disconnected", { exact: true }).waitFor();
+  await viewer.getByText("Disconnected", { exact: true }).waitFor();
+  agent = await chromium.connectOverCDP(access.cdpUrl);
+  assert.equal(agent.contexts()[0].pages().length > 0, true);
+  await panel.close();
   await gateway.command({ op: "access_revoke", executionId }, true);
   await viewer.getByText("Disconnected", { exact: true }).waitFor();
   assert.equal(await viewer.locator("form.input button").isEnabled(), false);
@@ -481,7 +525,8 @@ try {
         "real frames",
         "desktop/mobile layout",
         "fixed viewport and runtime follow switch",
-        "confirmed takeover",
+        "confirmed takeover and embedded auto-acquire",
+        "host release disconnects viewers and preserves CDP access",
         "direct Chinese text and queued typing",
         "remote Tab key",
         "handback",
