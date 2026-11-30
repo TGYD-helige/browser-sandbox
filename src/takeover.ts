@@ -215,7 +215,7 @@ export class Takeover {
       return { state: this.state };
     }
     if (request.op === "release") {
-      this.uncertainReason = undefined;
+      this.expireLease();
       this.state = "stopping";
       try {
         const page = await this.page(signal);
@@ -228,6 +228,7 @@ export class Takeover {
         const epoch = this.epoch;
         this.epoch = randomUUID();
         this.state = "automation";
+        this.uncertainReason = undefined;
         this.frame = undefined;
         const result = { state: this.state, epoch: this.epoch, ...page };
         this.lastRelease = {

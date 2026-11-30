@@ -223,6 +223,16 @@ test("host release recovers an expired lease and keeps an unconfirmed stop fence
   now = lease.expiresAt;
   assert.equal(control.resumeViewer("viewer"), undefined);
   assert.equal(control.state, "uncertain");
+  b.navigate("https://other.example/login");
+  await assert.rejects(
+    control.command({
+      ...grant,
+      op: "release",
+      epoch: lease.epoch,
+      origin: "https://other.example",
+    }),
+    /browser_origin_mismatch/,
+  );
   control.releaseFromHost();
   assert.equal(control.state, "automation");
   assert.equal(control.leaseExpiresAt, undefined);

@@ -507,9 +507,17 @@ try {
   agent = await chromium.connectOverCDP(access.cdpUrl);
   assert.equal(agent.contexts()[0].pages().length > 0, true);
   await panel.close();
+  const revokeAccess = await gateway.command(
+    { op: "access_create", executionId },
+    true,
+  );
+  const revokedViewer = await viewerBrowser.newPage();
+  await revokedViewer.goto(revokeAccess.viewerUrl);
+  await revokedViewer.getByText("Viewing", { exact: true }).waitFor();
   await gateway.command({ op: "access_revoke", executionId }, true);
-  await viewer.getByText("Disconnected", { exact: true }).waitFor();
-  assert.equal(await viewer.locator("form.input button").isEnabled(), false);
+  await revokedViewer.getByText("Disconnected", { exact: true }).waitFor();
+  assert.equal(await revokedViewer.locator("form.input button").isEnabled(), false);
+  await revokedViewer.close();
   assert.deepEqual(errors, []);
   const stopAccess = await gateway.command({ op: "access_create", executionId }, true);
   assert.equal((await sessionRequest(stopAccess.cdpUrl, "stop")).state, "stopped");

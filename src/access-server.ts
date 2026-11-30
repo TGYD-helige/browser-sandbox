@@ -813,7 +813,7 @@ export async function createAccessServer({
             grant !== references.get("view")
           )
             grant.cleanup();
-        // Dispatch behind any admitted input while the viewer and transition fences are held.
+        // The execution queue runs the release after previously dispatched viewer input.
         try {
           return await automationControl.run(entry, signal, () =>
             executions.dispatch(
