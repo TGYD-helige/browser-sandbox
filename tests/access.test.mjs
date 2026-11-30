@@ -127,7 +127,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     },
   });
   const workerOrigin = `http://127.0.0.1:${gateway.accessPort}`;
-  let controller, runtime, worker;
+  let controller, runtime, worker, releaseError;
   const clients = [];
   t.after(async () => {
     for (const client of clients) client.terminate();
@@ -150,8 +150,14 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
             id: "test-worker",
             origin: workerOrigin,
             runtime: {
-              request: (request, { signal } = {}) =>
-                gateway.workerCommand(request, signal),
+              request: (request, { signal } = {}) => {
+                if (request.op === "takeover_release" && releaseError) {
+                  const error = releaseError;
+                  releaseError = undefined;
+                  throw error;
+                }
+                return gateway.workerCommand(request, signal);
+              },
             },
           };
           return worker;
@@ -228,6 +234,9 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
   return {
     gateway,
     host,
+    failNextViewerRelease() {
+      releaseError = Error("browser_control_disconnected");
+    },
     async restartController() {
       runtime.close();
       await controller.stop();
@@ -1362,4 +1371,29 @@ test("managed viewers resume the original lease and the host releases it without
     (await next.wait((message) => message.type === "state")).leasedByYou,
     false,
   );
+});
+
+test("managed viewer issuance completes an interrupted release after controller restart", {
+  timeout: 8000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  const host = (op, fields = {}) =>
+    f.host({ op, executionId: f.executionId, ...fields });
+  const original = await f.issue();
+  await f.agent(original.cdpUrl);
+  await host("takeover_release"); // Install an epoch on the worker before interrupting the next release.
+  const control = await f.issue({ control: true });
+  const viewer = await f.viewer(control.viewerUrl);
+  await viewer.wait((message) => message.type === "frame");
+  await host("access_confirm_stopped", { automationStopped: true });
+  assert.equal((await viewer.command("acquire")).result.state, "human");
+  const closed = once(viewer.client, "close");
+  f.failNextViewerRelease();
+  await assert.rejects(host("takeover_release"), /browser_control_disconnected/);
+  await closed;
+  await f.restartController();
+  const replacement = await f.viewer((await f.issue()).viewerUrl);
+  const state = await replacement.wait((message) => message.type === "state", 1000);
+  assert.equal(state.control, "automation");
+  await f.agent(original.cdpUrl);
 });

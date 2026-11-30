@@ -275,6 +275,30 @@ test("confirmed stop remains recoverable when there is no HTTP page", async () =
   assert.equal((await control.command(acquire)).state, "human");
 });
 
+test("the trusted host can release when the page disappears during viewer handback", async () => {
+  const b = browser();
+  const control = new Takeover("ws://unused", async () => {}, b.connect);
+  const grant = { actorId: "viewer", leaseId: "viewer" };
+  const lease = await control.command({
+    op: "acquire",
+    ...grant,
+    automationStopped: true,
+  });
+  b.navigate("about:blank");
+  await assert.rejects(
+    control.command({
+      op: "release",
+      ...grant,
+      epoch: lease.epoch,
+      origin: lease.origin,
+    }),
+    /browser_page_unavailable/,
+  );
+  assert.equal(control.state, "uncertain");
+  control.releaseFromHost();
+  assert.equal(control.state, "automation");
+});
+
 test("the trusted host can release after a viewer handback rejects a changed origin", async () => {
   const b = browser();
   const control = new Takeover("ws://unused", async () => {}, b.connect);

@@ -225,6 +225,7 @@ export class Takeover {
     }
     if (request.op === "release") {
       this.expireLease();
+      this.uncertainReason ??= "stopped";
       this.state = "stopping";
       try {
         const page = await this.page(signal);
@@ -232,10 +233,8 @@ export class Takeover {
           page.origin !== this.origin ||
           request.origin !== page.origin ||
           page.targetId !== this.targetId
-        ) {
-          this.uncertainReason ??= "stopped";
+        )
           throw Error("browser_origin_mismatch");
-        }
         const epoch = this.epoch;
         this.epoch = randomUUID();
         this.state = "automation";

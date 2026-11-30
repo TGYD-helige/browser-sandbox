@@ -78,6 +78,7 @@ export interface ExecutionBinding {
   generation?: string;
   workerProtocol?: string;
   viewerEpoch?: string;
+  viewerReleasePending?: true;
   cleanupUnconfirmed?: boolean;
   infrastructureOnly?: boolean;
   checkedAt?: number;
@@ -289,6 +290,7 @@ export async function createController(options: ControllerOptions) {
       generation: binding.generation,
       workerProtocol: binding.workerProtocol ?? WORKER_PROTOCOL,
       viewerEpoch: binding.viewerEpoch,
+      viewerReleasePending: binding.viewerReleasePending,
       cleanupUnconfirmed: binding.cleanupUnconfirmed,
       recoveryAttempts: binding.recoveryAttempts,
       recoveryError: binding.recoveryError,
@@ -964,6 +966,38 @@ export async function createController(options: ControllerOptions) {
         attempt.abort.abort(Error("browser_worker_creation_cancelled"));
     }
   }
+  async function finishViewerRelease(binding: ExecutionBinding, signal: AbortSignal) {
+    const starting = binding.starting;
+    if (!starting) binding.viewerReleasePending = undefined;
+    // Commit revoked grants before changing the worker's viewer epoch.
+    await persist(binding);
+    if (!starting) return { state: "automation", revoked: true };
+
+    const worker = await waitForControl(starting, signal);
+    let delivered = false;
+    try {
+      const result = await worker.runtime.request(
+        {
+          op: "takeover_release",
+          executionId: binding.executionId,
+          viewerEpoch: binding.viewerEpoch,
+        },
+        { signal },
+      );
+      delivered = true;
+      return result;
+    } catch (error) {
+      // The worker installs the viewer epoch before it reports an unconfirmed stop.
+      delivered = error instanceof Error && error.message === "browser_stop_uncertain";
+      throw error;
+    } finally {
+      if (delivered) {
+        binding.viewerReleasePending = undefined;
+        await persist(binding);
+      }
+    }
+  }
+
   async function dispatch(
     request: any,
     peer?: ControlPeer,
@@ -1312,6 +1346,7 @@ export async function createController(options: ControllerOptions) {
       )
         throw Error("browser_access_request_invalid");
       if (binding.worker && binding.generation) await checkGeneration(binding, signal);
+      if (binding.viewerReleasePending) await finishViewerRelease(binding, signal);
       if (grants.size >= 1999) throw Error("browser_access_capacity_exceeded");
       const agent = issue(binding, "cdp", durationMs);
       const viewer = issue(
@@ -1331,17 +1366,13 @@ export async function createController(options: ControllerOptions) {
       };
     }
     if (request.op === "takeover_release") {
-      // Persist revoked grants and the new viewer fence before releasing worker control.
-      binding.viewerEpoch = randomUUID();
-      for (const grant of grants.values())
-        if (grant.binding === binding && grant.kind === "view") revoke(grant);
-      await persist(binding);
-      if (!binding.starting) return { state: "automation", revoked: true };
-      const worker = await waitForControl(binding.starting, signal);
-      return worker.runtime.request(
-        { op: "takeover_release", executionId: id, viewerEpoch: binding.viewerEpoch },
-        { signal },
-      );
+      if (!binding.viewerReleasePending) {
+        binding.viewerEpoch = randomUUID();
+        binding.viewerReleasePending = true;
+        for (const grant of grants.values())
+          if (grant.binding === binding && grant.kind === "view") revoke(grant);
+      }
+      return finishViewerRelease(binding, signal);
     }
     if (request.op === "access_revoke") {
       for (const grant of [...grants.values()])
@@ -1676,6 +1707,7 @@ export async function createController(options: ControllerOptions) {
       recovered: true,
       endpoint: data.endpoint,
       viewerEpoch: data.viewerEpoch,
+      viewerReleasePending: data.viewerReleasePending,
       life: new AbortController(),
       revoked: false,
       stopConfirmed: data.stopConfirmed,
@@ -2651,6 +2683,11 @@ export function validateControllerRecord(data: any) {
       invalid();
   }
   if (data.viewerEpoch !== undefined && !validViewerEpoch(data.viewerEpoch)) invalid();
+  if (
+    data.viewerReleasePending !== undefined &&
+    (data.viewerReleasePending !== true || !data.viewerEpoch)
+  )
+    invalid();
   if (data.endpoint !== undefined) {
     if (
       !data.endpoint ||
