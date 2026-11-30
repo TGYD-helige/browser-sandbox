@@ -47,6 +47,18 @@ export function validWorkerViewerToken(token: unknown): boolean {
   return typeof token === "string" && token.length === 64 && /^[a-f0-9]+$/.test(token);
 }
 
+export function checkViewerRevision(expected: unknown, current: string | undefined) {
+  if (!validViewerRevision(expected)) throw Error("browser_access_request_invalid");
+  if (expected !== current) throw Error("browser_viewer_revision_changed");
+}
+
+export function validViewerRevision(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
 export function viewerIdentity(token: string, actorId?: string): string {
   return createHash("sha256")
     .update(actorId === undefined ? `grant:${token}` : `actor:${actorId}`)
@@ -80,8 +92,10 @@ export async function createAccessServer({
   const worker = options.workerExecutionId as string | undefined;
   let workerEntry: any;
   let pendingViewerToken: string;
+  let rejectedViewerToken: string;
   let completedViewerRelease: { token: string; error?: Error };
   const releasingViewers = new WeakSet<object>();
+  const viewerRevisions = new WeakMap<object, string>();
   const references = new Map<string, Grant>();
   const grants = new Map<string, Grant>();
   const viewportOwners = new Map<any, Grant>();
@@ -312,9 +326,20 @@ export async function createAccessServer({
       return { entry: grant.entry, signal: grant.life.signal };
     },
   });
-  async function releaseViewers(entry: any, viewerToken: string, signal: AbortSignal) {
+  function rejectedViewerRelease(reportViewerToken: boolean | undefined) {
+    if (!reportViewerToken) throw Error("browser_viewer_release_rejected_busy");
+    return { rejectedBusy: true, viewerToken: references.get("view").token };
+  }
+  async function releaseViewers(
+    entry: any,
+    viewerToken: string,
+    signal: AbortSignal,
+    reportRejectedViewerToken?: boolean,
+  ) {
     signal.throwIfAborted();
     if (worker) {
+      if (viewerToken === rejectedViewerToken && rejectedViewerToken)
+        return rejectedViewerRelease(reportRejectedViewerToken);
       if (
         completedViewerRelease &&
         completedViewerRelease.token === viewerToken &&
@@ -343,6 +368,7 @@ export async function createAccessServer({
           stopFailure = error as Error;
         }
         automationControl.clearConfirmation(entry);
+        viewerRevisions.delete(entry);
         for (const grant of grants.values())
           if (
             grant.entry === entry &&
@@ -354,13 +380,22 @@ export async function createAccessServer({
           references.get("view").token = viewerToken;
           completedViewerRelease = { token: viewerToken, error: stopFailure };
           pendingViewerToken = undefined;
+          rejectedViewerToken = undefined;
         }
         if (stopFailure) throw stopFailure;
         return result;
       });
     } catch (error) {
-      if (worker && errorCode(error) === "browser_control_busy")
-        throw Error("browser_viewer_release_rejected_busy");
+      // A legacy viewer handshake cannot update its controller's journal.
+      if (
+        worker &&
+        reportRejectedViewerToken !== undefined &&
+        errorCode(error) === "browser_control_busy"
+      ) {
+        pendingViewerToken = undefined;
+        rejectedViewerToken = viewerToken;
+        return rejectedViewerRelease(reportRejectedViewerToken);
+      }
       throw error;
     } finally {
       releasingViewers.delete(entry);
@@ -825,8 +860,11 @@ export async function createAccessServer({
         viewerToken: references.get("view").token,
       };
     },
-    hasPreparedViewerRelease(token: unknown) {
-      return pendingViewerToken !== undefined && token === pendingViewerToken;
+    needsViewerReleaseRecovery(token: unknown) {
+      return (
+        token !== undefined &&
+        (token === pendingViewerToken || token === rejectedViewerToken)
+      );
     },
     browserStarting(entry: any) {
       for (const grant of grants.values())
@@ -881,10 +919,13 @@ export async function createAccessServer({
           request.actorId,
         );
         if (viewer.resize && !viewport) viewportOwners.set(entry, viewer);
+        const viewerRevision = randomUUID();
+        viewerRevisions.set(entry, viewerRevision);
         return {
           executionId: entry.executionId,
           cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${agent.token}`,
           viewerUrl: `${origin}/view#${viewer.token}`,
+          viewerRevision,
           expiresAt,
         };
       }
@@ -893,12 +934,26 @@ export async function createAccessServer({
         pendingViewerToken ??= randomBytes(32).toString("hex");
         return { viewerToken: pendingViewerToken };
       }
-      if (request.op === "takeover_release") {
+      if (
+        request.op === "takeover_release" ||
+        request.op === "takeover_release_if_current"
+      ) {
         if (worker && !validWorkerViewerToken(request.viewerToken))
           throw Error("browser_access_request_invalid");
-        return releaseViewers(entry, request.viewerToken, signal);
+        if (request.op === "takeover_release_if_current")
+          checkViewerRevision(
+            request.expectedViewerRevision,
+            viewerRevisions.get(entry),
+          );
+        return releaseViewers(
+          entry,
+          request.viewerToken,
+          signal,
+          request.reportRejectedViewerToken === true,
+        );
       }
       if (request.op === "access_revoke") {
+        viewerRevisions.delete(entry);
         for (const grant of grants.values()) if (grant.entry === entry) grant.cleanup();
         return { revoked: true };
       }

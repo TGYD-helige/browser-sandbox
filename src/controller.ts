@@ -6,7 +6,9 @@ import { pipeline, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import WebSocket, { createWebSocketStream, WebSocketServer } from "ws";
 import {
+  checkViewerRevision,
   validViewerActor,
+  validViewerRevision,
   validWorkerViewerToken,
   viewerIdentity,
 } from "./access-server.js";
@@ -43,6 +45,7 @@ import {
   LEGACY_WORKER_PROTOCOL,
   WORKER_PROTOCOL,
   type WorkerStatus,
+  type WorkerViewerReleaseResult,
   workerIdleProtection,
 } from "./worker-protocol.js";
 
@@ -83,6 +86,7 @@ export interface ExecutionBinding {
   generation?: string;
   workerProtocol?: string;
   viewerReplacementSupported?: boolean;
+  viewerRevision?: string;
   viewerReleasePending?: true;
   viewerReleasePreviousToken?: string;
   cleanupUnconfirmed?: boolean;
@@ -309,6 +313,7 @@ export async function createController(options: ControllerOptions) {
       confirmedCommit: binding.confirmedCommit,
       generation: binding.generation,
       workerProtocol: binding.workerProtocol ?? WORKER_PROTOCOL,
+      viewerRevision: binding.viewerRevision,
       viewerReleasePending: binding.viewerReleasePending,
       viewerReleasePreviousToken: binding.viewerReleasePreviousToken,
       viewerReleaseGrants: binding.viewerReleasePreviousToken
@@ -997,6 +1002,7 @@ export async function createController(options: ControllerOptions) {
     }
   }
   function revokeViewerGrants(binding: ExecutionBinding) {
+    binding.viewerRevision = undefined;
     for (const grant of grants.values())
       if (grant.binding === binding && grant.kind === "view") revoke(grant);
   }
@@ -1005,42 +1011,55 @@ export async function createController(options: ControllerOptions) {
     if (!starting) {
       revokeViewerGrants(binding);
       await persist(binding);
-      return {};
+      return { alreadyReleased: false };
     }
     // Persist the replacement reference with viewer grants excluded before delivering release.
     // The worker closes active tunnels when it acts, even if this controller loses the reply.
     await persist(binding);
     try {
       const worker = await waitForControl(starting, signal);
-      const result = await worker.runtime.request<{ alreadyReleased?: true }>(
-        {
-          op: "takeover_release",
-          executionId: binding.executionId,
-          viewerToken: binding.endpoint.viewerToken,
-        },
-        { signal },
-      );
+      const result = await worker.runtime
+        .request<WorkerViewerReleaseResult>(
+          {
+            op: "takeover_release",
+            executionId: binding.executionId,
+            viewerToken: binding.endpoint.viewerToken,
+            reportRejectedViewerToken: true,
+          },
+          { signal },
+        )
+        .catch((error) => {
+          if (
+            error instanceof Error &&
+            error.message === "browser_viewer_release_rejected_busy" &&
+            viewerReleasePreviousToken
+          )
+            return {
+              rejectedBusy: true as const,
+              viewerToken: viewerReleasePreviousToken,
+            };
+          throw error;
+        });
+      if ("rejectedBusy" in result) {
+        if (
+          !validWorkerViewerToken(result.viewerToken) ||
+          (viewerReleasePreviousToken &&
+            result.viewerToken !== viewerReleasePreviousToken)
+        )
+          throw Error("browser_worker_status_invalid");
+        binding.endpoint = { ...binding.endpoint, viewerToken: result.viewerToken };
+        binding.viewerReleasePending = undefined;
+        binding.viewerReleasePreviousToken = undefined;
+        await persist(binding);
+        throw Error("browser_control_busy");
+      }
       revokeViewerGrants(binding);
       binding.viewerReleasePending = undefined;
       binding.viewerReleasePreviousToken = undefined;
       await persist(binding);
       return result;
     } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === "browser_viewer_release_rejected_busy"
-      ) {
-        if (viewerReleasePreviousToken) {
-          binding.endpoint = {
-            ...binding.endpoint,
-            viewerToken: viewerReleasePreviousToken,
-          };
-          binding.viewerReleasePending = undefined;
-          binding.viewerReleasePreviousToken = undefined;
-          await persist(binding);
-        }
-        throw Error("browser_control_busy");
-      } else if (error instanceof Error && error.message === "browser_stop_uncertain") {
+      if (error instanceof Error && error.message === "browser_stop_uncertain") {
         revokeViewerGrants(binding);
         binding.viewerReleasePending = undefined;
         binding.viewerReleasePreviousToken = undefined;
@@ -1409,21 +1428,29 @@ export async function createController(options: ControllerOptions) {
         request.resize === true,
         request.actorId,
       );
+      binding.viewerRevision = randomUUID();
       await persist(binding);
       return {
         executionId: id,
         cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${scopedCapability(id, agent.token, "/")}`,
         viewerUrl: `${origin}/view#${scopedCapability(id, viewer.token, ".")}`,
+        viewerRevision: binding.viewerRevision,
         expiresAt: agent.expiresAt,
       };
     }
     if (request.op === "takeover_prepare_release")
       throw Error("browser_host_operation_invalid");
-    if (request.op === "takeover_release") {
+    if (
+      request.op === "takeover_release" ||
+      request.op === "takeover_release_if_current"
+    ) {
+      const guarded = request.op === "takeover_release_if_current";
+      if (guarded)
+        checkViewerRevision(request.expectedViewerRevision, binding.viewerRevision);
       const released = { state: "automation", revoked: true };
       if (binding.viewerReleasePending) {
         const { alreadyReleased } = await finishViewerRelease(binding, signal);
-        if (!alreadyReleased) return released;
+        if (guarded || !alreadyReleased) return released;
       }
       if (binding.starting) {
         const worker = await waitForControl(binding.starting, signal);
@@ -1451,6 +1478,7 @@ export async function createController(options: ControllerOptions) {
       return released;
     }
     if (request.op === "access_revoke") {
+      binding.viewerRevision = undefined;
       for (const grant of [...grants.values()])
         if (grant.binding === binding) revoke(grant);
       await persist(binding);
@@ -1794,6 +1822,7 @@ export async function createController(options: ControllerOptions) {
       revision: record.revision,
       recovered: true,
       endpoint: data.endpoint,
+      viewerRevision: data.viewerRevision,
       viewerReleasePending: data.viewerReleasePending,
       viewerReleasePreviousToken: data.viewerReleasePreviousToken,
       life: new AbortController(),
@@ -2783,6 +2812,8 @@ export function validateControllerRecord(data: any) {
     )
       invalid();
   }
+  if (data.viewerRevision !== undefined && !validViewerRevision(data.viewerRevision))
+    invalid();
   if (
     data.viewerReleasePending !== undefined &&
     (data.viewerReleasePending !== true || !data.endpoint)

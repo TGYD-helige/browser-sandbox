@@ -13,6 +13,10 @@ export interface WorkerStatus {
   viewerReleasePending?: true;
 }
 
+export type WorkerViewerReleaseResult =
+  | { state: "automation"; revoked: true; alreadyReleased?: true }
+  | { rejectedBusy: true; viewerToken: string };
+
 export type IdleProtection = "unknown" | "auth" | "takeover" | "clients" | "retention";
 
 /** One conservative classification drives controller reporting and the worker's atomic recheck. */

@@ -104,7 +104,11 @@ export async function createGateway({
   }
   const accessOperation = (op: string) =>
     op.startsWith("access_") ||
-    ["takeover_prepare_release", "takeover_release"].includes(op);
+    [
+      "takeover_prepare_release",
+      "takeover_release",
+      "takeover_release_if_current",
+    ].includes(op);
   const command = (
     request,
     host = false,
@@ -154,7 +158,7 @@ export async function createGateway({
         return {
           ...result,
           viewerReplacementSupported: true,
-          ...(remote.hasPreparedViewerRelease(request.releaseViewerToken)
+          ...(remote.needsViewerReleaseRecovery(request.releaseViewerToken)
             ? { viewerReleasePending: true }
             : {}),
         };

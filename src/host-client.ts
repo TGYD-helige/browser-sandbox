@@ -13,6 +13,7 @@ export interface BrowserAccess {
   executionId: string;
   cdpUrl: string;
   viewerUrl: string;
+  viewerRevision?: string;
   expiresAt: number;
 }
 
