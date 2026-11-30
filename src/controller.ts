@@ -1438,7 +1438,10 @@ export async function createController(options: ControllerOptions) {
         expiresAt: agent.expiresAt,
       };
     }
-    if (request.op === "takeover_prepare_release")
+    if (
+      request.op === "takeover_prepare_release" ||
+      (request.op === "worker_status" && request.releaseViewerToken !== undefined)
+    )
       throw Error("browser_host_operation_invalid");
     if (
       request.op === "takeover_release" ||
@@ -1896,7 +1899,18 @@ export async function createController(options: ControllerOptions) {
           );
           binding.viewerReplacementSupported =
             status.viewerReplacementSupported === true;
-          if (status.viewerReleasePending === true) binding.viewerReleasePending = true;
+          // Rollback can replace the pending record with active grants using the rejected reference.
+          if (
+            binding.endpoint &&
+            !data.viewerReleasePending &&
+            validWorkerViewerToken(status.viewerReleaseCurrentToken)
+          )
+            binding.endpoint = {
+              ...binding.endpoint,
+              viewerToken: status.viewerReleaseCurrentToken,
+            };
+          else if (status.viewerReleasePending === true)
+            binding.viewerReleasePending = true;
           if (!supportedProtocol(status.protocol))
             throw Error("browser_worker_protocol_unsupported");
           if (

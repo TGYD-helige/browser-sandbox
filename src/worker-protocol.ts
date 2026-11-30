@@ -11,6 +11,7 @@ export interface WorkerStatus {
   pendingAuth: number;
   viewerReplacementSupported?: true;
   viewerReleasePending?: true;
+  viewerReleaseCurrentToken?: string;
 }
 
 export type WorkerViewerReleaseResult =

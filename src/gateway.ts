@@ -158,9 +158,7 @@ export async function createGateway({
         return {
           ...result,
           viewerReplacementSupported: true,
-          ...(remote.needsViewerReleaseRecovery(request.releaseViewerToken)
-            ? { viewerReleasePending: true }
-            : {}),
+          ...remote.viewerReleaseRecovery(request.releaseViewerToken),
         };
       return request.op === "finalize"
         ? { ...result, profileFinalizeMs: performance.now() - commandStartedAt }

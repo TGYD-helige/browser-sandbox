@@ -444,7 +444,15 @@ export async function createAccessServer({
             });
             if (client.readyState !== WebSocket.OPEN) return;
           }
-          grant = resolve(auth.token, "view");
+          // Older controllers can retain the rejected reference after losing the reply.
+          const viewerToken =
+            worker &&
+            auth.viewerId === undefined &&
+            rejectedViewerToken &&
+            auth.token === rejectedViewerToken
+              ? references.get("view").token
+              : auth.token;
+          grant = resolve(viewerToken, "view");
           if (!grant || releasingViewers.has(grant.entry)) throw Error();
           if (worker) {
             if (auth.viewerId !== undefined && !validWorkerViewerToken(auth.viewerId))
@@ -458,7 +466,7 @@ export async function createAccessServer({
               undefined,
               auth.viewerId,
             );
-            grant.token = auth.token;
+            grant.token = viewerToken;
             client.once("close", grant.cleanup);
           }
           const previousViewport = viewportOwners.get(grant.entry);
@@ -860,11 +868,15 @@ export async function createAccessServer({
         viewerToken: references.get("view").token,
       };
     },
-    needsViewerReleaseRecovery(token: unknown) {
-      return (
-        token !== undefined &&
-        (token === pendingViewerToken || token === rejectedViewerToken)
-      );
+    viewerReleaseRecovery(token: unknown) {
+      if (token === undefined) return {};
+      if (token === rejectedViewerToken)
+        return {
+          viewerReleasePending: true,
+          viewerReleaseCurrentToken: references.get("view").token,
+        };
+      if (token === pendingViewerToken) return { viewerReleasePending: true };
+      return {};
     },
     browserStarting(entry: any) {
       for (const grant of grants.values())
