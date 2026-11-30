@@ -6,7 +6,6 @@ export const LEGACY_WORKER_PROTOCOL = "browser-sandbox.worker/v1";
 export const WORKER_PROTOCOL = "browser-sandbox.worker/v2";
 export interface WorkerStatus {
   protocol: typeof WORKER_PROTOCOL;
-  viewerRelease?: true;
   session: SessionStatus;
   takeover: ControlState;
   pendingAuth: number;

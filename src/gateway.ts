@@ -103,7 +103,8 @@ export async function createGateway({
     throw error;
   }
   const accessOperation = (op: string) =>
-    op.startsWith("access_") || op === "takeover_release";
+    op.startsWith("access_") ||
+    ["takeover_prepare_release", "takeover_release"].includes(op);
   const command = (
     request,
     host = false,

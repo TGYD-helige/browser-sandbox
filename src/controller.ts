@@ -1371,13 +1371,23 @@ export async function createController(options: ControllerOptions) {
       if (!binding.viewerReleasePending) {
         if (binding.starting) {
           const worker = await waitForControl(binding.starting, signal);
-          const status = await readWorkerStatus(worker, signal);
-          if (status?.viewerRelease !== true)
-            throw Error("browser_takeover_release_unsupported");
-          binding.endpoint = {
-            ...binding.endpoint,
-            viewerToken: randomBytes(32).toString("hex"),
-          };
+          const { viewerToken } = await worker.runtime
+            .request<{ viewerToken: string }>(
+              { op: "takeover_prepare_release", executionId: id },
+              { signal, timeoutMs: 10000 },
+            )
+            .catch((error) => {
+              if (
+                ["browser_host_operation_invalid", "browser_request_invalid"].includes(
+                  error?.message,
+                )
+              )
+                throw Error("browser_takeover_release_unsupported");
+              throw error;
+            });
+          if (!validWorkerViewerToken(viewerToken))
+            throw Error("browser_worker_status_invalid");
+          binding.endpoint = { ...binding.endpoint, viewerToken };
           binding.viewerReleasePending = true;
         }
         for (const grant of grants.values())

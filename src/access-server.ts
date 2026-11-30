@@ -79,6 +79,8 @@ export async function createAccessServer({
   // Private worker transport carries execution references and trusted viewer context, never grants.
   const worker = options.workerExecutionId as string | undefined;
   let workerEntry: any;
+  let pendingViewerToken: string;
+  let completedViewerRelease: { token: string; error?: Error };
   const releasingViewers = new WeakSet<object>();
   const references = new Map<string, Grant>();
   const grants = new Map<string, Grant>();
@@ -307,6 +309,59 @@ export async function createAccessServer({
       return { entry: grant.entry, signal: grant.life.signal };
     },
   });
+  async function releaseViewers(entry: any, viewerToken: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (worker) {
+      if (
+        completedViewerRelease &&
+        completedViewerRelease.token === viewerToken &&
+        references.get("view").token === viewerToken
+      ) {
+        if (completedViewerRelease.error) throw completedViewerRelease.error;
+        return { state: "automation", revoked: true };
+      }
+      if (!pendingViewerToken || viewerToken !== pendingViewerToken)
+        throw Error("browser_access_request_invalid");
+    }
+    if (releasingViewers.has(entry)) throw Error("browser_control_busy");
+    releasingViewers.add(entry);
+    if (worker) references.get("view").token = viewerToken;
+    automationControl.clearConfirmation(entry);
+    for (const grant of grants.values())
+      if (
+        grant.entry === entry &&
+        grant.kind === "view" &&
+        grant !== references.get("view")
+      )
+        grant.cleanup();
+    // The execution queue runs the release after previously dispatched viewer input.
+    try {
+      const result = await automationControl.run(entry, signal, () =>
+        executions.dispatch(
+          { op: "takeover_release", executionId: entry.executionId },
+          signal,
+        ),
+      );
+      if (worker) {
+        completedViewerRelease = { token: viewerToken };
+        pendingViewerToken = undefined;
+      }
+      return result;
+    } catch (error) {
+      if (
+        worker &&
+        error instanceof Error &&
+        error.message === "browser_stop_uncertain"
+      ) {
+        completedViewerRelease = { token: viewerToken, error };
+        pendingViewerToken = undefined;
+      }
+      throw error;
+    } finally {
+      releasingViewers.delete(entry);
+    }
+  }
+
   const viewers = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   let waiting = 0;
   server.on("upgrade", (req, socket, head) => {
@@ -330,14 +385,26 @@ export async function createAccessServer({
         clearTimeout(authTimer);
         if (!authenticated) waiting--;
       });
-      client.once("message", (raw) => {
+      client.once("message", async (raw) => {
         clearTimeout(authTimer);
         waiting--;
         authenticated = true;
         let grant: Grant;
         try {
           const auth = JSON.parse(String(raw));
-          grant = auth.type === "authenticate" && resolve(auth.token, "view");
+          if (auth.type !== "authenticate") throw Error();
+          // A rolled-back controller can recover a persisted release using the prepared token.
+          if (worker && pendingViewerToken && auth.token === pendingViewerToken) {
+            await releaseViewers(
+              workerEntry,
+              auth.token,
+              AbortSignal.timeout(5000),
+            ).catch((error) => {
+              if (errorCode(error) !== "browser_stop_uncertain") throw error;
+            });
+            if (client.readyState !== WebSocket.OPEN) return;
+          }
+          grant = resolve(auth.token, "view");
           if (worker && grant) {
             if (auth.viewerId !== undefined && !validWorkerViewerToken(auth.viewerId))
               throw Error("browser_access_denied");
@@ -749,7 +816,11 @@ export async function createAccessServer({
     async command(request: any, signal = AbortSignal.timeout(30_000)) {
       if (
         worker &&
-        !["access_confirm_stopped", "takeover_release"].includes(request.op)
+        ![
+          "access_confirm_stopped",
+          "takeover_prepare_release",
+          "takeover_release",
+        ].includes(request.op)
       )
         throw Error("browser_host_operation_invalid");
       const entry = executions.get(request.executionId);
@@ -788,32 +859,15 @@ export async function createAccessServer({
           expiresAt,
         };
       }
-      if (request.op === "takeover_release") {
+      if (worker && request.op === "takeover_prepare_release") {
         signal.throwIfAborted();
+        pendingViewerToken ??= randomBytes(32).toString("hex");
+        return { viewerToken: pendingViewerToken };
+      }
+      if (request.op === "takeover_release") {
         if (worker && !validWorkerViewerToken(request.viewerToken))
           throw Error("browser_access_request_invalid");
-        if (releasingViewers.has(entry)) throw Error("browser_control_busy");
-        releasingViewers.add(entry);
-        if (worker) references.get("view").token = request.viewerToken;
-        automationControl.clearConfirmation(entry);
-        for (const grant of grants.values())
-          if (
-            grant.entry === entry &&
-            grant.kind === "view" &&
-            grant !== references.get("view")
-          )
-            grant.cleanup();
-        // The execution queue runs the release after previously dispatched viewer input.
-        try {
-          return await automationControl.run(entry, signal, () =>
-            executions.dispatch(
-              { op: "takeover_release", executionId: request.executionId },
-              signal,
-            ),
-          );
-        } finally {
-          releasingViewers.delete(entry);
-        }
+        return releaseViewers(entry, request.viewerToken, signal);
       }
       if (request.op === "access_revoke") {
         for (const grant of grants.values()) if (grant.entry === entry) grant.cleanup();

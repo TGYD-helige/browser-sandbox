@@ -151,13 +151,11 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
             origin: workerOrigin,
             runtime: {
               request: async (request, { signal } = {}) => {
-                if (legacyWorker && request.op === "takeover_release")
+                if (
+                  legacyWorker &&
+                  ["takeover_prepare_release", "takeover_release"].includes(request.op)
+                )
                   throw Error("browser_request_invalid");
-                if (legacyWorker && request.op === "worker_status") {
-                  const { viewerRelease: _viewerRelease, ...status } =
-                    await gateway.workerCommand(request, signal);
-                  return status;
-                }
                 if (request.op === "takeover_release" && releaseError) {
                   const error = releaseError;
                   releaseError = undefined;
@@ -1450,4 +1448,35 @@ test("the persisted worker viewer reference supports a legacy handshake after ho
     "automation",
   );
   await f.agent(access.cdpUrl);
+});
+
+test("a legacy viewer handshake completes an interrupted managed release after rollback", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const viewer = await f.viewer(access.viewerUrl);
+  await viewer.wait((message) => message.type === "frame");
+  await f.host({
+    op: "access_confirm_stopped",
+    executionId: f.executionId,
+    automationStopped: true,
+  });
+  assert.equal((await viewer.command("acquire")).result.state, "human");
+  const closed = once(viewer.client, "close");
+  f.failNextViewerRelease();
+  await assert.rejects(
+    f.host({ op: "takeover_release", executionId: f.executionId }),
+    /browser_control_disconnected/,
+  );
+  await closed;
+  await f.restartController();
+  const legacy = await f.legacyViewer();
+  const state = await legacy.wait((message) => message.type === "state", 1000);
+  assert.equal(state.control, "automation");
+  await f.agent(access.cdpUrl);
+  const fresh = await f.viewer((await f.issue()).viewerUrl);
+  await fresh.wait((message) => message.type === "state");
+  assert.equal(legacy.client.readyState, WebSocket.OPEN);
 });

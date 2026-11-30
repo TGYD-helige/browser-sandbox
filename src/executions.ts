@@ -319,7 +319,6 @@ export async function createExecutions({
   function workerStatus(entry: Execution): WorkerStatus {
     return {
       protocol: WORKER_PROTOCOL,
-      viewerRelease: true,
       session: entry.session.status(entry.peers.size),
       takeover: entry.takeover?.state ?? "automation",
       pendingAuth: entry.authPending ? 1 : 0,
