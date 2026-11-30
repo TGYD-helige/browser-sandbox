@@ -90,6 +90,10 @@ export interface ExecutionBinding {
   statusError?: string;
   reclaimReason?: "idle" | "maximum-lifetime" | "orphan" | "host-finish";
 }
+interface AccessConnection {
+  destroy(): void;
+  viewerReady?: true;
+}
 interface Access {
   token: string;
   binding: ExecutionBinding;
@@ -100,7 +104,7 @@ interface Access {
   expiresAt?: number;
   life: AbortController;
   timer?: ReturnType<typeof setTimeout>;
-  connections: Set<{ destroy(): void }>;
+  connections: Set<AccessConnection>;
 }
 export interface ControllerOptions {
   backend: ManagedBackend;
@@ -1557,7 +1561,7 @@ export async function createController(options: ControllerOptions) {
       handshakeTimeout: 30000,
       ...(auth ? { origin: grant.binding.worker.origin } : {}),
     });
-    const connection = {
+    const connection: AccessConnection = {
       destroy() {
         client.terminate();
         upstream.terminate();
@@ -1614,7 +1618,13 @@ export async function createController(options: ControllerOptions) {
         if (grant.life.signal.aborted) return close();
         if (!auth) await checkGeneration(grant.binding, grant.life.signal);
         if (grant.life.signal.aborted) return close();
-        if (auth) upstream.send(JSON.stringify(auth));
+        if (auth) {
+          if (grant.control)
+            upstream.once("message", () => {
+              connection.viewerReady = true;
+            });
+          upstream.send(JSON.stringify(auth));
+        }
         downstream.pipe(incoming).pipe(downstream);
       } catch {
         close();
@@ -1670,10 +1680,14 @@ export async function createController(options: ControllerOptions) {
               grant =
                 auth?.type === "authenticate" &&
                 (await access(auth.token, "view", req));
-              if (
-                !grant ||
-                grant.connections.size >= (grant.control ? 2 : grant.resize ? 1 : 4)
-              )
+              if (!grant) throw Error("browser_access_denied");
+              const { control, resize, connections } = grant;
+              // A replacement may overlap an authenticated control tunnel, not a startup.
+              const replacing =
+                control &&
+                connections.size === 1 &&
+                connections.values().next().value?.viewerReady;
+              if (!replacing && connections.size >= (control || resize ? 1 : 4))
                 throw Error("browser_access_denied");
               grant.connections.add(reservation);
               client.once("close", () => grant.connections.delete(reservation));
