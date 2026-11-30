@@ -146,6 +146,11 @@ export async function createGateway({
       );
       if (request.op === "register")
         return { ...result, ...remote.bindWorker(executions.get(workerExecutionId)) };
+      if (
+        request.op === "worker_status" &&
+        remote?.hasPreparedViewerRelease(request.releaseViewerToken)
+      )
+        return { ...result, viewerReleasePending: true };
       return request.op === "finalize"
         ? { ...result, profileFinalizeMs: performance.now() - commandStartedAt }
         : result;

@@ -591,7 +591,9 @@ export class BrowserViewer extends HTMLElement {
       this.#queue.length ||
       !this.#desiredViewport ||
       !this.#generation ||
-      !this.#selectedTarget
+      !this.#selectedTarget ||
+      (this.#human &&
+        (!this.#frame?.interactive || this.#frame.targetId !== this.#selectedTarget))
     )
       return;
     const key = JSON.stringify([
@@ -932,6 +934,7 @@ export class BrowserViewer extends HTMLElement {
           );
         this.#update();
         this.#flush();
+        if (message.interactive) this.#syncViewport();
         clearTimeout(this.#refreshTimer);
         if (message.interactive)
           this.#refreshTimer = setTimeout(() => {

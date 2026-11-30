@@ -285,6 +285,60 @@ try {
   page = agent.contexts()[0].pages()[0];
   assert.equal(await page.locator("#name").inputValue(), "你好，browser live");
   assert.equal(await page.evaluate(() => document.activeElement.tagName), "BUTTON");
+  const alternate = await agent.contexts()[0].newPage();
+  await alternate.goto(`${siteOrigin}/alternate`);
+  const alternateSession = await alternate.context().newCDPSession(alternate);
+  const { targetInfo: alternateTarget } =
+    await alternateSession.send("Target.getTargetInfo");
+  await alternateSession.detach();
+  await viewer
+    .locator(`.tabs button[data-target-id="${alternateTarget.targetId}"]`)
+    .click();
+  await viewer.waitForFunction(() =>
+    document.querySelector(".url").value.endsWith("/alternate"),
+  );
+  await agent.close();
+  agent = undefined;
+  await gateway.command(
+    { op: "access_confirm_stopped", executionId, automationStopped: true },
+    true,
+  );
+  await sessionAction("Take over browser");
+  await viewer.getByText("You have control", { exact: true }).waitFor();
+  await viewer.evaluate(({ viewerUrl }) => {
+    const element = document.querySelector("browser-viewer");
+    const url = new URL(viewerUrl);
+    element.connect({
+      endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
+      token: url.hash.slice(1),
+      viewport: { width: 960, height: 640 },
+    });
+  }, access);
+  await viewer.waitForFunction(
+    () =>
+      document.querySelector(".url").value.endsWith("/alternate") &&
+      document.querySelector(".viewport img").naturalWidth === 960 &&
+      document.querySelector(".viewport img").naturalHeight === 640,
+  );
+  await sessionAction("Return to AI");
+  await viewer
+    .getByText("Control returned. Resume or reconnect your agent through the host.", {
+      exact: true,
+    })
+    .waitFor();
+  agent = await chromium.connectOverCDP(access.cdpUrl);
+  page = agent
+    .contexts()[0]
+    .pages()
+    .find((item) => item.url() === `${siteOrigin}/form`);
+  await agent
+    .contexts()[0]
+    .pages()
+    .find((item) => item.url() === `${siteOrigin}/alternate`)
+    .close();
+  await viewer.evaluate(() =>
+    document.querySelector("browser-viewer").setViewport("follow"),
+  );
   await page.goto(`${siteOrigin}/continued`);
   assert.equal(await page.title(), "Live view test");
   const authOrigin = `https://${container ? "host.docker.internal" : "127.0.0.1"}:${authSite.address().port}`;
@@ -538,7 +592,7 @@ try {
         "direct Chinese text and queued typing",
         "remote Tab key",
         "handback",
-        "reconnect",
+        "resume the selected tab and resize after reconnect",
         "revocation",
         "remote stop response before generation-bound connection close",
         "authentication method selection, cancellation, timeout, invalid locator",
