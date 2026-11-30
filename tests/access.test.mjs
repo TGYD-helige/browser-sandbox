@@ -127,7 +127,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     },
   });
   const workerOrigin = `http://127.0.0.1:${gateway.accessPort}`;
-  let controller, runtime, worker, releaseError;
+  let controller, runtime, worker, releaseError, legacyWorker;
   const clients = [];
   t.after(async () => {
     for (const client of clients) client.terminate();
@@ -150,7 +150,14 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
             id: "test-worker",
             origin: workerOrigin,
             runtime: {
-              request: (request, { signal } = {}) => {
+              request: async (request, { signal } = {}) => {
+                if (legacyWorker && request.op === "takeover_release")
+                  throw Error("browser_request_invalid");
+                if (legacyWorker && request.op === "worker_status") {
+                  const { viewerRelease: _viewerRelease, ...status } =
+                    await gateway.workerCommand(request, signal);
+                  return status;
+                }
                 if (request.op === "takeover_release" && releaseError) {
                   const error = releaseError;
                   releaseError = undefined;
@@ -194,9 +201,9 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     await reply;
     return client;
   }
-  async function viewer(url, auth = {}) {
-    const client = new WebSocket(origin.replace(/^http/, "ws") + "/view/socket", {
-      origin,
+  async function viewer(url, auth = {}, viewOrigin = origin) {
+    const client = new WebSocket(`${viewOrigin.replace(/^http/, "ws")}/view/socket`, {
+      origin: viewOrigin,
     });
     clients.push(client);
     client.on("error", () => {});
@@ -234,6 +241,13 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
   return {
     gateway,
     host,
+    useLegacyWorker() {
+      legacyWorker = true;
+    },
+    workerViewerToken: () => controller.bindings.get(executionId).endpoint.viewerToken,
+    legacyViewer(token = controller.bindings.get(executionId).endpoint.viewerToken) {
+      return viewer(`${workerOrigin}/view#${token}`, {}, workerOrigin);
+    },
     failNextViewerRelease() {
       releaseError = Error("browser_control_disconnected");
     },
@@ -1381,7 +1395,7 @@ test("managed viewer issuance completes an interrupted release after controller 
     f.host({ op, executionId: f.executionId, ...fields });
   const original = await f.issue();
   await f.agent(original.cdpUrl);
-  await host("takeover_release"); // Install an epoch on the worker before interrupting the next release.
+  await host("takeover_release"); // Rotate the worker viewer token before interrupting the next release.
   const control = await f.issue({ control: true });
   const viewer = await f.viewer(control.viewerUrl);
   await viewer.wait((message) => message.type === "frame");
@@ -1396,4 +1410,44 @@ test("managed viewer issuance completes an interrupted release after controller 
   const state = await replacement.wait((message) => message.type === "state", 1000);
   assert.equal(state.control, "automation");
   await f.agent(original.cdpUrl);
+});
+
+test("managed host release preserves access on a worker without the release operation", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  f.useLegacyWorker();
+  const access = await f.issue();
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  const release = { op: "takeover_release", executionId: f.executionId };
+  await assert.rejects(f.host(release), /browser_takeover_release_unsupported/);
+  assert.equal(view.client.readyState, WebSocket.OPEN);
+  await f.restartController();
+  const recovered = await f.viewer(access.viewerUrl);
+  await recovered.wait((message) => message.type === "state");
+  const fresh = await f.viewer((await f.issue()).viewerUrl);
+  await fresh.wait((message) => message.type === "state");
+});
+
+test("the persisted worker viewer reference supports a legacy handshake after host release", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  const access = await f.issue();
+  await f.agent(access.cdpUrl);
+  const oldToken = f.workerViewerToken();
+  await f.host({ op: "takeover_release", executionId: f.executionId });
+  await f.restartController();
+  assert.equal(f.workerViewerToken() === oldToken, false);
+  const stale = await f.legacyViewer(oldToken);
+  const [code] = await once(stale.client, "close");
+  assert.equal(code, 1008);
+  const legacy = await f.legacyViewer();
+  assert.equal(
+    (await legacy.wait((message) => message.type === "state", 1000)).control,
+    "automation",
+  );
+  await f.agent(access.cdpUrl);
 });

@@ -5,7 +5,11 @@ import type { AddressInfo } from "node:net";
 import { pipeline, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import WebSocket, { createWebSocketStream, WebSocketServer } from "ws";
-import { validViewerActor, validViewerEpoch, viewerIdentity } from "./access-server.js";
+import {
+  validViewerActor,
+  validWorkerViewerToken,
+  viewerIdentity,
+} from "./access-server.js";
 import { waitForControl } from "./automation-control.js";
 import {
   createHostForwarding,
@@ -77,7 +81,6 @@ export interface ExecutionBinding {
   recovered?: boolean;
   generation?: string;
   workerProtocol?: string;
-  viewerEpoch?: string;
   viewerReleasePending?: true;
   cleanupUnconfirmed?: boolean;
   infrastructureOnly?: boolean;
@@ -289,7 +292,6 @@ export async function createController(options: ControllerOptions) {
       confirmedCommit: binding.confirmedCommit,
       generation: binding.generation,
       workerProtocol: binding.workerProtocol ?? WORKER_PROTOCOL,
-      viewerEpoch: binding.viewerEpoch,
       viewerReleasePending: binding.viewerReleasePending,
       cleanupUnconfirmed: binding.cleanupUnconfirmed,
       recoveryAttempts: binding.recoveryAttempts,
@@ -969,7 +971,7 @@ export async function createController(options: ControllerOptions) {
   async function finishViewerRelease(binding: ExecutionBinding, signal: AbortSignal) {
     const starting = binding.starting;
     if (!starting) binding.viewerReleasePending = undefined;
-    // Commit revoked grants before changing the worker's viewer epoch.
+    // Commit revoked grants and the replacement token before rotating the worker reference.
     await persist(binding);
     if (!starting) return { state: "automation", revoked: true };
 
@@ -980,14 +982,14 @@ export async function createController(options: ControllerOptions) {
         {
           op: "takeover_release",
           executionId: binding.executionId,
-          viewerEpoch: binding.viewerEpoch,
+          viewerToken: binding.endpoint.viewerToken,
         },
         { signal },
       );
       delivered = true;
       return result;
     } catch (error) {
-      // The worker installs the viewer epoch before it reports an unconfirmed stop.
+      // The worker rotates the viewer token before it reports an unconfirmed stop.
       delivered = error instanceof Error && error.message === "browser_stop_uncertain";
       throw error;
     } finally {
@@ -1367,8 +1369,17 @@ export async function createController(options: ControllerOptions) {
     }
     if (request.op === "takeover_release") {
       if (!binding.viewerReleasePending) {
-        binding.viewerEpoch = randomUUID();
-        binding.viewerReleasePending = true;
+        if (binding.starting) {
+          const worker = await waitForControl(binding.starting, signal);
+          const status = await readWorkerStatus(worker, signal);
+          if (status?.viewerRelease !== true)
+            throw Error("browser_takeover_release_unsupported");
+          binding.endpoint = {
+            ...binding.endpoint,
+            viewerToken: randomBytes(32).toString("hex"),
+          };
+          binding.viewerReleasePending = true;
+        }
         for (const grant of grants.values())
           if (grant.binding === binding && grant.kind === "view") revoke(grant);
       }
@@ -1625,7 +1636,6 @@ export async function createController(options: ControllerOptions) {
                   control: grant.control,
                   resize: grant.resize,
                   viewerId: viewerIdentity(grant.token, grant.actorId),
-                  viewerEpoch: grant.binding.viewerEpoch,
                 },
               );
               client.resume();
@@ -1706,7 +1716,6 @@ export async function createController(options: ControllerOptions) {
       revision: record.revision,
       recovered: true,
       endpoint: data.endpoint,
-      viewerEpoch: data.viewerEpoch,
       viewerReleasePending: data.viewerReleasePending,
       life: new AbortController(),
       revoked: false,
@@ -2682,17 +2691,16 @@ export function validateControllerRecord(data: any) {
     )
       invalid();
   }
-  if (data.viewerEpoch !== undefined && !validViewerEpoch(data.viewerEpoch)) invalid();
   if (
     data.viewerReleasePending !== undefined &&
-    (data.viewerReleasePending !== true || !data.viewerEpoch)
+    (data.viewerReleasePending !== true || !data.endpoint)
   )
     invalid();
   if (data.endpoint !== undefined) {
     if (
       !data.endpoint ||
       typeof data.endpoint !== "object" ||
-      !/^[a-f0-9]{64}$/.test(data.endpoint.viewerToken ?? "")
+      !validWorkerViewerToken(data.endpoint.viewerToken)
     )
       invalid();
     try {

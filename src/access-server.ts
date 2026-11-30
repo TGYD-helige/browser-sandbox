@@ -43,12 +43,8 @@ export function validViewerActor(actorId: unknown): boolean {
   );
 }
 
-export function validViewerEpoch(epoch: unknown): boolean {
-  return (
-    typeof epoch === "string" &&
-    epoch.length === 36 &&
-    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(epoch)
-  );
+export function validWorkerViewerToken(token: unknown): boolean {
+  return typeof token === "string" && token.length === 64 && /^[a-f0-9]+$/.test(token);
 }
 
 export function viewerIdentity(token: string, actorId?: string): string {
@@ -83,7 +79,6 @@ export async function createAccessServer({
   // Private worker transport carries execution references and trusted viewer context, never grants.
   const worker = options.workerExecutionId as string | undefined;
   let workerEntry: any;
-  let viewerEpoch: string;
   const releasingViewers = new WeakSet<object>();
   const references = new Map<string, Grant>();
   const grants = new Map<string, Grant>();
@@ -344,12 +339,7 @@ export async function createAccessServer({
           const auth = JSON.parse(String(raw));
           grant = auth.type === "authenticate" && resolve(auth.token, "view");
           if (worker && grant) {
-            if (
-              (viewerEpoch !== undefined && viewerEpoch !== auth.viewerEpoch) ||
-              (auth.viewerId !== undefined &&
-                (typeof auth.viewerId !== "string" ||
-                  !/^[a-f0-9]{64}$/.test(auth.viewerId)))
-            )
+            if (auth.viewerId !== undefined && !validWorkerViewerToken(auth.viewerId))
               throw Error("browser_access_denied");
             if (auth.resize === true && viewportOwners.has(workerEntry))
               throw Error("browser_viewport_busy");
@@ -800,11 +790,11 @@ export async function createAccessServer({
       }
       if (request.op === "takeover_release") {
         signal.throwIfAborted();
-        if (worker && !validViewerEpoch(request.viewerEpoch))
+        if (worker && !validWorkerViewerToken(request.viewerToken))
           throw Error("browser_access_request_invalid");
         if (releasingViewers.has(entry)) throw Error("browser_control_busy");
         releasingViewers.add(entry);
-        if (worker) viewerEpoch = request.viewerEpoch;
+        if (worker) references.get("view").token = request.viewerToken;
         automationControl.clearConfirmation(entry);
         for (const grant of grants.values())
           if (

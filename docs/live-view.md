@@ -131,7 +131,7 @@ examples/kubernetes/access.yaml illustrates access routing to one specific runti
 
 For multiple instances, the host selects an authoritative execution-to-runtime binding before issuing URLs. Use instance-specific origins or a host routing adapter that preserves that binding. Container/Pod replacement invalidates grants; it does not move live pages. This repository does not introduce a Kubernetes registry or a routing database. Network policies must limit access to the runtime-host control plane and internal CDP ports. Graceful shutdown revokes clients before browser finalization.
 
-Managed reconnect and host release use a controller and worker that both support these operations. Upgrade the workers before relying on the new behavior. A lease acquired under an older worker's connection-specific identity cannot resume through a new grant. If a release is interrupted during controller failover, an explicit retry or a request to issue a replacement viewer link completes the pending release before the controller issues new viewer grants.
+Managed reconnect and host release require a controller and worker that support these operations. A lease acquired under an older worker's connection-specific identity cannot resume through a new grant. A controller returns `browser_takeover_release_unsupported` for an older worker and preserves its grants. If a release is interrupted during controller failover, an explicit retry or a request to issue a replacement viewer link completes the pending release before the controller issues new viewer grants. Complete any pending host release before rolling back the controller so a surviving worker accepts the viewer token in the execution record.
 
 ## Cloudflare Worker front door
 
