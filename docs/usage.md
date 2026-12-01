@@ -240,7 +240,7 @@ A comma-separated list runs those harnesses at the same time against one runtime
 
 OpenCode runs its actual CLI and MCP tool loop in both modes. The secret-free tools check uses scripted OpenAI-compatible responses; the model check uses the configured provider. Both verify a zero-client handoff, renewal of the original browser generation, and form submission. Its test-only session MCP server exposes the same runtime session API used by the other harnesses.
 
-The scripted harness checks verify real file upload and download bytes. Model runs focus on opening the page, handing off the live session, and submitting the challenge through browser tools. The agent-browser job also checks screenshots, daemon reuse across CLI calls, daemon exit, and restart; it has no model step.
+The scripted harness checks verify real file upload and download bytes. Model runs focus on opening the page, handing off the live session, and submitting the challenge from the original document through browser tools. The agent-browser job also checks screenshots, daemon reuse across CLI calls, daemon exit, and restart; it has no model step.
 
 The model jobs use `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL_NAME`. Store the API key in a repository Actions secret; base URL and model name can be Actions variables or secrets. Model tests run on same-repository pull requests, master pushes, or a manual Browser integration dispatch with run_model enabled. Fork pull requests run without model secrets. Missing model configuration fails the model job explicitly. Local model runs use the same environment variables with `E2E_MODE=model`.
 

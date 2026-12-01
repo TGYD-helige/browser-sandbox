@@ -27,9 +27,9 @@ const run = promisify(execFile);
 const home = await mkdtemp(join(tmpdir(), "browser-pi-"));
 process.env.PI_CODING_AGENT_DIR = home;
 process.env.PI_AGENT_HOME = home;
-const site = await fixture();
 const endpoint = process.env.BROWSER_WS_ENDPOINT;
 const modelMode = process.env.E2E_MODE === "model";
+const site = await fixture({ requireOriginalPage: modelMode });
 const files = modelMode ? undefined : await prepareFiles(site, endpoint);
 const config = {
   sessionMode: "existing",
@@ -156,6 +156,7 @@ try {
   let marker;
   let generation;
   for (const phase of ["retain", "resume"]) {
+    if (modelMode && phase === "resume") site.allowCompletion();
     step = 0;
     plan = modelMode
       ? []

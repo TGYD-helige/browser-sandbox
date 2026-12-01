@@ -22,9 +22,9 @@ import {
 
 const home = await mkdtemp(join(tmpdir(), "browser-dsh-"));
 process.env.DSH_HOME = home;
-const site = await fixture();
 const endpoint = process.env.BROWSER_WS_ENDPOINT;
 const modelMode = process.env.E2E_MODE === "model";
+const site = await fixture({ requireOriginalPage: modelMode });
 const files = modelMode ? undefined : await prepareFiles(site, endpoint);
 const resolveCore = createRequire(import.meta.resolve("@deepseek-ai/dsh-sdk-minimal"));
 const plugin = (name) => {
@@ -206,6 +206,7 @@ try {
     assert.equal((await sessionRequest(endpoint)).connectedClients, 0);
     await new Promise((resolve) => setTimeout(resolve, 1150));
     handle = await create();
+    site.allowCompletion();
     await phase(
       "resume",
       `Call browser_session action renew with durationMs ${HANDOFF_MS}. Find the existing page at ${site.url}. Call mcp__chrome-devtools-mcp__evaluate_script on that page with function ${complete} to submit its challenge. Then call browser_session action release and stop.`,
@@ -246,7 +247,7 @@ try {
   await site.verify();
   if (files) await files.verify();
   console.log(
-    `DSH ${process.env.E2E_MODE ?? "tools"}: real provider, browser tools, upload/download, and form submission passed`,
+    `DSH ${process.env.E2E_MODE ?? "tools"}: real provider, browser tools, session handoff, and form submission passed`,
   );
 } finally {
   await handle?.dispose();

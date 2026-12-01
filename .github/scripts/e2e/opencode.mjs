@@ -38,7 +38,7 @@ if (modelMode)
   for (const key of ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL_NAME"])
     assert(process.env[key], `${key} is required`);
 const home = await mkdtemp(join(tmpdir(), "browser-opencode-"));
-const site = await fixture();
+const site = await fixture({ requireOriginalPage: modelMode });
 const files = modelMode ? undefined : await prepareFiles(site, endpoint);
 let scripted;
 let plan = [];
@@ -174,6 +174,7 @@ try {
   let marker;
   let generation;
   for (const phase of ["retain", "resume"]) {
+    if (modelMode && phase === "resume") site.allowCompletion();
     const session = (action) => ["runtime_session", { action, durationMs: HANDOFF_MS }];
     plan = modelMode
       ? []

@@ -6,11 +6,13 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
-export async function fixture() {
+export async function fixture({ requireOriginalPage = false } = {}) {
   const challenge = randomUUID();
   const uploadBody = `upload-${randomUUID()}`;
   const downloadBody = `download-${randomUUID()}`;
   const downloadName = `download-${challenge}.txt`;
+  let originalDocument;
+  let completionAllowed = !requireOriginalPage;
   let completed = false;
   let uploaded = false;
   const server = createServer(async (req, res) => {
@@ -45,14 +47,20 @@ export async function fixture() {
           return;
         }
       }
-      completed = new URLSearchParams(input).get("answer") === challenge;
+      const form = new URLSearchParams(input);
+      completed =
+        completionAllowed &&
+        form.get("answer") === challenge &&
+        (!requireOriginalPage || form.get("document") === originalDocument);
       res.writeHead(completed ? 200 : 400, { "content-type": "text/html" });
       res.end(completed ? "<h1>Completed</h1>" : "<h1>Wrong answer</h1>");
       return;
     }
+    const document = randomUUID();
+    if (req.url === "/challenge") originalDocument ??= document;
     res.writeHead(200, { "content-type": "text/html", "cache-control": "no-store" });
     res.end(
-      `<h1>Browser challenge</h1><p id="challenge">${challenge}</p><input type="file" aria-label="Upload test file" onchange="window.uploadDone=fetch('/upload',{method:'POST',body:this.files[0]}).then(r=>r.ok)"><a id="download" href="/download">Download test file</a><form action="/complete" method="post"><label>Answer<input name="answer" id="answer"></label><button>Finish</button></form><script>window.handoffMarker=crypto.randomUUID();window.ticks=0;setInterval(()=>window.ticks++,50)</script>`,
+      `<h1>Browser challenge</h1><p id="challenge">${challenge}</p><input type="file" aria-label="Upload test file" onchange="window.uploadDone=fetch('/upload',{method:'POST',body:this.files[0]}).then(r=>r.ok)"><a id="download" href="/download">Download test file</a><form action="/complete" method="post"><input type="hidden" name="document" value="${document}"><label>Answer<input name="answer" id="answer"></label><button>Finish</button></form><script>window.handoffMarker=crypto.randomUUID();window.ticks=0;setInterval(()=>window.ticks++,50)</script>`,
     );
   });
   // Linux may allocate ephemeral ports inside the runtime's protected CDP range.
@@ -73,6 +81,9 @@ export async function fixture() {
       for (let i = 0; i < 100 && !uploaded; i++)
         await new Promise((resolve) => setTimeout(resolve, 25));
       assert(uploaded, "The browser did not upload the expected file bytes");
+    },
+    allowCompletion() {
+      completionAllowed = true;
     },
     async verify() {
       for (let i = 0; i < 100 && !completed; i++)
