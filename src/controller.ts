@@ -1620,6 +1620,26 @@ export async function createController(options: ControllerOptions) {
       decodeStrings: false,
       highWaterMark: 1,
     });
+    const pendingFilter = (allowed: readonly string[]) =>
+      new Transform({
+        objectMode: true,
+        highWaterMark: 1,
+        transform(message, _encoding, done) {
+          if (!grant.binding.viewerReleasePending) return done(null, message);
+          // Pending viewer messages are limited to authentication and status.
+          if (message.length <= 64 * 1024) {
+            try {
+              if (allowed.includes(JSON.parse(String(message))?.type))
+                return done(null, message);
+            } catch {}
+          }
+          done();
+        },
+      });
+    const viewerRequests = auth ? pendingFilter(["ack", "authRespond"]) : undefined;
+    const workerReplies = auth
+      ? pendingFilter(["state", "result", "error"])
+      : undefined;
     const alive = new Set([client, upstream]);
     const clientPong = () => alive.add(client);
     const upstreamPong = () => alive.add(upstream);
@@ -1628,7 +1648,8 @@ export async function createController(options: ControllerOptions) {
     const heartbeat = setInterval(() => {
       for (const peer of [client, upstream]) {
         if (peer.readyState !== WebSocket.OPEN) continue;
-        if (peer.isPaused) {
+        const stream = peer === client ? downstream : incoming;
+        if (peer.isPaused || stream.isPaused()) {
           alive.add(peer);
           continue;
         }
@@ -1649,6 +1670,8 @@ export async function createController(options: ControllerOptions) {
       grant.connections.delete(connection);
       downstream.destroy();
       incoming.destroy();
+      viewerRequests?.destroy();
+      workerReplies?.destroy();
       connection.destroy();
     };
     downstream.on("error", close);
@@ -1667,7 +1690,11 @@ export async function createController(options: ControllerOptions) {
             if (grant.life.signal.aborted || grant.binding.viewerReleasePending)
               return close();
             connection.viewerReady = true;
-            downstream.pipe(incoming).pipe(downstream);
+            downstream
+              .pipe(viewerRequests)
+              .pipe(incoming)
+              .pipe(workerReplies)
+              .pipe(downstream);
           });
           upstream.send(JSON.stringify(auth));
         } else {

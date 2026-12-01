@@ -420,11 +420,13 @@ for (const [flags, limit] of [
   });
 }
 
-test("managed release closes a viewer that has not finished authenticating", {
+test("managed release fences viewer traffic when delivery to the worker fails", {
   timeout: 4000,
 }, async (t) => {
   const workerSockets = new WebSocketServer({ noServer: true });
   const waitingForState = barrier();
+  const commands = [];
+  let readyPeer;
   const f = await fixture(t, {
     create: async (placement, _signal, makeWorker) => {
       const worker = makeWorker(placement);
@@ -445,7 +447,13 @@ test("managed release closes a viewer that has not finished authenticating", {
           const message = JSON.parse(String(raw));
           if (message.type === "authenticate" && message.control)
             waitingForState.resolve(peer);
-          else peer.send(String(raw));
+          else if (message.type === "authenticate") {
+            readyPeer = peer;
+            peer.send(JSON.stringify({ type: "state" }));
+          } else {
+            commands.push(message.type);
+            peer.send(JSON.stringify({ type: "result", id: message.id }));
+          }
         });
       }),
   });
@@ -488,9 +496,19 @@ test("managed release closes a viewer that has not finished authenticating", {
   workerPeer.send(JSON.stringify({ type: "state" }));
   await closed;
   assert.deepEqual(delivered, []);
-  const echo = once(attached, "message");
-  attached.send(JSON.stringify({ type: "fixture" }));
-  assert.equal(String((await echo)[0]), JSON.stringify({ type: "fixture" }));
+  const establishedMessages = [];
+  const authResponse = barrier();
+  attached.on("message", (raw) => {
+    const message = JSON.parse(String(raw));
+    establishedMessages.push(message.type);
+    if (message.type === "result" && message.id === 2) authResponse.resolve();
+  });
+  readyPeer.send(JSON.stringify({ type: "frame", data: "fixture" }));
+  attached.send(JSON.stringify({ type: "input", id: 1 }));
+  attached.send(JSON.stringify({ type: "authRespond", id: 2 }));
+  await authResponse.promise;
+  assert.deepEqual(commands, ["authRespond"]);
+  assert.deepEqual(establishedMessages, ["result"]);
 });
 
 for (const authenticated of [false, true]) {

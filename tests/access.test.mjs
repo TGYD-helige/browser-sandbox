@@ -1521,14 +1521,14 @@ test("a host retry keeps the prepared reference while legacy recovery is releasi
   assert.equal((await view.command("acquire")).result.state, "human");
   const originalToken = f.workerViewerToken();
   const release = { op: "takeover_release", executionId: f.executionId };
-  f.failNextViewerRelease();
-  await assert.rejects(f.host(release), /browser_control_disconnected/);
-  const preparedToken = f.workerViewerToken();
   const blocked = f.blockTargetReads();
   view.client.send(JSON.stringify({ id: 100, type: "refresh" }));
   let legacy;
   try {
     await blocked.entered;
+    f.failNextViewerRelease();
+    await assert.rejects(f.host(release), /browser_control_disconnected/);
+    const preparedToken = f.workerViewerToken();
     legacy = await f.legacyViewer();
     const parallel = await f.legacyViewer();
     const [code] = await once(parallel.client, "close", {
