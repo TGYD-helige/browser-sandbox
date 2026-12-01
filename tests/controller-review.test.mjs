@@ -426,7 +426,9 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
   const workerSockets = new WebSocketServer({ noServer: true });
   const waitingForState = barrier();
   const commands = [];
+  const frameAcknowledged = barrier();
   let readyPeer;
+  let rejectRelease = false;
   const f = await fixture(t, {
     create: async (placement, _signal, makeWorker) => {
       const worker = makeWorker(placement);
@@ -434,8 +436,10 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
       worker.runtime.request = async (input) => {
         if (input.op === "takeover_prepare_release")
           return { viewerToken: "c".repeat(64) };
-        if (input.op === "takeover_release")
+        if (input.op === "takeover_release") {
+          if (rejectRelease) return { rejectedBusy: true, viewerToken: "b".repeat(64) };
           throw Error("browser_control_disconnected");
+        }
         return request(input);
       };
       return worker;
@@ -450,7 +454,9 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
           else if (message.type === "authenticate") {
             readyPeer = peer;
             peer.send(JSON.stringify({ type: "state" }));
-          } else {
+          } else if (message.type === "ack")
+            frameAcknowledged.resolve(message.sequence);
+          else {
             commands.push(message.type);
             peer.send(JSON.stringify({ type: "result", id: message.id }));
           }
@@ -503,12 +509,28 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
     establishedMessages.push(message.type);
     if (message.type === "result" && message.id === 2) authResponse.resolve();
   });
-  readyPeer.send(JSON.stringify({ type: "frame", data: "fixture" }));
+  readyPeer.send(
+    JSON.stringify({
+      type: "frame",
+      generation: "fixture",
+      sequence: 1,
+      data: "x".repeat(128 * 1024),
+    }),
+  );
+  assert.equal(await frameAcknowledged.promise, 1);
   attached.send(JSON.stringify({ type: "input", id: 1 }));
   attached.send(JSON.stringify({ type: "authRespond", id: 2 }));
   await authResponse.promise;
   assert.deepEqual(commands, ["authRespond"]);
   assert.deepEqual(establishedMessages, ["result"]);
+  rejectRelease = true;
+  await assert.rejects(
+    f.controller.command({ op: "takeover_release", executionId: f.executionId }),
+    /browser_control_busy/,
+  );
+  const resumed = once(attached, "message");
+  readyPeer.send(JSON.stringify({ type: "frame", data: "resumed" }));
+  assert.equal(JSON.parse(String((await resumed)[0])).data, "resumed");
 });
 
 for (const authenticated of [false, true]) {

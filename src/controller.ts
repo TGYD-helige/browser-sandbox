@@ -1620,25 +1620,43 @@ export async function createController(options: ControllerOptions) {
       decodeStrings: false,
       highWaterMark: 1,
     });
-    const pendingFilter = (allowed: readonly string[]) =>
+    const pendingFilter = (
+      allowed: readonly string[],
+      dropped?: (message: string | Buffer) => void,
+    ) =>
       new Transform({
         objectMode: true,
         highWaterMark: 1,
         transform(message, _encoding, done) {
           if (!grant.binding.viewerReleasePending) return done(null, message);
-          // Pending viewer messages are limited to authentication and status.
+          // Keep authentication and target updates flowing while browser input and frames are suspended.
           if (message.length <= 64 * 1024) {
             try {
               if (allowed.includes(JSON.parse(String(message))?.type))
                 return done(null, message);
             } catch {}
           }
+          dropped?.(message);
           done();
         },
       });
     const viewerRequests = auth ? pendingFilter(["ack", "authRespond"]) : undefined;
     const workerReplies = auth
-      ? pendingFilter(["state", "result", "error"])
+      ? pendingFilter(["state", "targets", "result", "error"], (message) => {
+          // Advance the worker's frame window without delivering the withheld frame.
+          const header = message.slice(0, 256).toString();
+          const sequence = Number(
+            /^\{"type":"frame","generation":"[^"]*","sequence":(\d+),/.exec(
+              header,
+            )?.[1],
+          );
+          if (
+            Number.isSafeInteger(sequence) &&
+            sequence > 0 &&
+            upstream.readyState === WebSocket.OPEN
+          )
+            upstream.send(JSON.stringify({ type: "ack", sequence }));
+        })
       : undefined;
     const alive = new Set([client, upstream]);
     const clientPong = () => alive.add(client);
@@ -1649,7 +1667,7 @@ export async function createController(options: ControllerOptions) {
       for (const peer of [client, upstream]) {
         if (peer.readyState !== WebSocket.OPEN) continue;
         const stream = peer === client ? downstream : incoming;
-        if (peer.isPaused || stream.isPaused()) {
+        if (peer.isPaused || (auth && stream.isPaused())) {
           alive.add(peer);
           continue;
         }
