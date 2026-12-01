@@ -1620,45 +1620,73 @@ export async function createController(options: ControllerOptions) {
       decodeStrings: false,
       highWaterMark: 1,
     });
-    const pendingFilter = (accepts: (message: string | Buffer) => boolean) =>
-      new Transform({
-        objectMode: true,
-        highWaterMark: 1,
-        transform(message, _encoding, done) {
-          if (!grant.binding.viewerReleasePending || accepts(message))
-            return done(null, message);
-          done();
-        },
-      });
     const viewerRequests = auth
-      ? pendingFilter((message) => {
-          try {
-            const type = JSON.parse(String(message))?.type;
-            return type === "ack" || type === "authRespond";
-          } catch {
-            return false;
-          }
+      ? new Transform({
+          objectMode: true,
+          highWaterMark: 1,
+          transform(message, _encoding, done) {
+            if (!grant.binding.viewerReleasePending) return done(null, message);
+            let request: { type?: unknown; id?: unknown } | null;
+            try {
+              request = JSON.parse(String(message));
+            } catch {
+              return done();
+            }
+            if (request?.type === "ack" || request?.type === "authRespond")
+              return done(null, message);
+            if (
+              !Number.isSafeInteger(request?.id) ||
+              client.readyState !== WebSocket.OPEN
+            )
+              return done();
+            client.send(
+              JSON.stringify({
+                type: "error",
+                id: request.id,
+                error: "browser_control_busy",
+              }),
+              (error) => done(error),
+            );
+          },
         })
       : undefined;
+    let withheldTargets: string | Buffer | undefined;
     const workerReplies = auth
-      ? pendingFilter((message) => {
-          // The worker serializes the type and sequence before any frame data.
-          const header = message.slice(0, 256).toString();
-          if (/^\{"type":"(?:state|targets|result|error)"[,}]/.test(header))
-            return true;
-          const sequence = Number(
-            /^\{"type":"frame","generation":"[^"]*","sequence":(\d+),/.exec(
-              header,
-            )?.[1],
-          );
-          // Advance the worker's frame window without delivering the withheld frame.
-          if (
-            Number.isSafeInteger(sequence) &&
-            sequence > 0 &&
-            upstream.readyState === WebSocket.OPEN
-          )
-            upstream.send(JSON.stringify({ type: "ack", sequence }));
-          return false;
+      ? new Transform({
+          objectMode: true,
+          highWaterMark: 1,
+          transform(message, _encoding, done) {
+            if (!grant.binding.viewerReleasePending && !withheldTargets)
+              return done(null, message);
+            // The worker serializes the type and sequence before any frame data.
+            const header = message.slice(0, 256).toString();
+            const targets = header.startsWith('{"type":"targets",');
+            if (!grant.binding.viewerReleasePending) {
+              if (withheldTargets && !targets) this.push(withheldTargets);
+              withheldTargets = undefined;
+              return done(null, message);
+            }
+            if (targets) {
+              // The worker sends targets only when they change.
+              withheldTargets = message;
+              return done();
+            }
+            if (/^\{"type":"(?:state|result|error)"[,}]/.test(header))
+              return done(null, message);
+            const sequence = Number(
+              /^\{"type":"frame","generation":"[^"]*","sequence":(\d+),/.exec(
+                header,
+              )?.[1],
+            );
+            // Advance the worker's frame window without delivering the withheld frame.
+            if (
+              Number.isSafeInteger(sequence) &&
+              sequence > 0 &&
+              upstream.readyState === WebSocket.OPEN
+            )
+              upstream.send(JSON.stringify({ type: "ack", sequence }));
+            done();
+          },
         })
       : undefined;
     const alive = new Set([client, upstream]);
@@ -1697,6 +1725,7 @@ export async function createController(options: ControllerOptions) {
     };
     downstream.on("error", close);
     incoming.on("error", close);
+    viewerRequests?.on("error", close);
     client.once("close", close);
     upstream.once("close", close);
     upstream.on("open", async () => {

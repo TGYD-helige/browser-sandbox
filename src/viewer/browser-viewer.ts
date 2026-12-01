@@ -115,7 +115,7 @@ export class BrowserViewer extends HTMLElement {
   #resizeObserver: ResizeObserver;
   #resizeTimer: ReturnType<typeof setTimeout>;
   #desiredViewport: Exclude<ViewerViewport, "follow">;
-  #sentViewport: string;
+  #sentViewport: { key: string; rejected?: true };
   #viewportPolicy: ViewerViewport = "follow";
   #authentication: BrowserAuthPrompt;
   #authSubmitted = false;
@@ -568,6 +568,7 @@ export class BrowserViewer extends HTMLElement {
       viewport === "follow"
         ? "follow"
         : { width: viewport.width, height: viewport.height };
+    if (this.#sentViewport?.rejected) this.#sentViewport = undefined;
     if (!this.#elements) return;
     const rect = this.#elements.viewport.getBoundingClientRect();
     this.#measureViewport(rect.width, rect.height);
@@ -601,8 +602,8 @@ export class BrowserViewer extends HTMLElement {
       this.#selectedTarget,
       this.#desiredViewport,
     ]);
-    if (key === this.#sentViewport) return;
-    this.#sentViewport = key;
+    if (key === this.#sentViewport?.key) return;
+    this.#sentViewport = { key };
     this.#frame = undefined;
     this.#send("resize", {
       ...this.#desiredViewport,
@@ -954,6 +955,13 @@ export class BrowserViewer extends HTMLElement {
       if (pending && message.id === pending.id) {
         clearTimeout(pending.timer);
         this.#pending = undefined;
+        if (
+          message.type === "error" &&
+          message.error === "browser_control_busy" &&
+          pending.type === "resize" &&
+          this.#sentViewport
+        )
+          this.#sentViewport.rejected = true;
       }
       if (message.type === "error") {
         if (pending?.type === "authRespond") this.#authSubmitted = false;

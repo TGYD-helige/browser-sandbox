@@ -504,10 +504,12 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
   assert.deepEqual(delivered, []);
   const establishedMessages = [];
   const authResponse = barrier();
+  const rejectedRequests = [];
   attached.on("message", (raw) => {
     const message = JSON.parse(String(raw));
     establishedMessages.push(message.type);
-    if (message.type === "result" && message.id === 2) authResponse.resolve();
+    if (message.type === "error") rejectedRequests.push([message.id, message.error]);
+    if (message.type === "result" && message.id === 4) authResponse.resolve();
   });
   readyPeer.send(
     JSON.stringify({
@@ -525,18 +527,29 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
     }),
   );
   attached.send(JSON.stringify({ type: "input", id: 1 }));
-  attached.send(JSON.stringify({ type: "authRespond", id: 2 }));
+  attached.send(JSON.stringify({ type: "refresh", id: 2 }));
+  attached.send(JSON.stringify({ type: "resize", id: 3 }));
+  attached.send(JSON.stringify({ type: "authRespond", id: 4 }));
   await authResponse.promise;
   assert.deepEqual(commands, ["authRespond"]);
-  assert.deepEqual(establishedMessages, ["targets", "result"]);
+  assert.deepEqual(
+    rejectedRequests,
+    [1, 2, 3].map((id) => [id, "browser_control_busy"]),
+  );
+  assert.deepEqual(establishedMessages, ["error", "error", "error", "result"]);
   rejectRelease = true;
   await assert.rejects(
     f.controller.command({ op: "takeover_release", executionId: f.executionId }),
     /browser_control_busy/,
   );
-  const resumed = once(attached, "message");
+  const resumed = barrier();
+  attached.on("message", (raw) => {
+    const message = JSON.parse(String(raw));
+    if (message.type === "frame") resumed.resolve(message.data);
+  });
   readyPeer.send(JSON.stringify({ type: "frame", data: "resumed" }));
-  assert.equal(JSON.parse(String((await resumed)[0])).data, "resumed");
+  assert.equal(await resumed.promise, "resumed");
+  assert.deepEqual(establishedMessages.slice(-2), ["targets", "frame"]);
 });
 
 for (const authenticated of [false, true]) {

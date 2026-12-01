@@ -140,6 +140,33 @@ try {
   const viewer = await viewerBrowser.newPage({
     viewport: { width: 1440, height: 1050 },
   });
+  let fixedResizeRequests = 0;
+  await viewer.routeWebSocket(
+    (url) => url.pathname === "/view/socket",
+    (client) => {
+      const worker = client.connectToServer();
+      client.onMessage((raw) => {
+        const request = JSON.parse(String(raw));
+        if (
+          request.type === "resize" &&
+          request.width === 1280 &&
+          request.height === 720
+        ) {
+          if (++fixedResizeRequests === 1) {
+            client.send(
+              JSON.stringify({
+                type: "error",
+                id: request.id,
+                error: "browser_control_busy",
+              }),
+            );
+            return;
+          }
+        }
+        worker.send(raw);
+      });
+    },
+  );
   async function waitForFill() {
     await viewer.waitForFunction(() => {
       const image = document.querySelector(".viewport img");
@@ -177,7 +204,15 @@ try {
   await viewer.evaluate(() =>
     document.querySelector("browser-viewer").setViewport({ width: 1280, height: 720 }),
   );
-  await page.waitForFunction(() => innerWidth === 1280 && innerHeight === 720);
+  await viewer.getByText(/control busy.*Refresh the view/).waitFor();
+  assert.equal(fixedResizeRequests, 1);
+  await viewer.evaluate(() =>
+    document.querySelector("browser-viewer").setViewport({ width: 1280, height: 720 }),
+  );
+  await page.waitForFunction(() => innerWidth === 1280 && innerHeight === 720, null, {
+    timeout: 5000,
+  });
+  assert.equal(fixedResizeRequests, 2);
   await viewer.evaluate(() =>
     document.querySelector("browser-viewer").setViewport("follow"),
   );
