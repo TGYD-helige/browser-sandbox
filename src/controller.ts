@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, request as httpRequest, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
-import { pipeline, Transform } from "node:stream";
+import { pipeline, Transform, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import WebSocket, { createWebSocketStream, WebSocketServer } from "ws";
 import {
@@ -88,6 +88,7 @@ export interface ExecutionBinding {
   viewerReplacementSupported?: boolean;
   viewerRevision?: string;
   viewerReleasePending?: true;
+  viewerReleasePreparing?: true;
   viewerReleasePreviousToken?: string;
   cleanupUnconfirmed?: boolean;
   infrastructureOnly?: boolean;
@@ -315,6 +316,7 @@ export async function createController(options: ControllerOptions) {
       workerProtocol: binding.workerProtocol ?? WORKER_PROTOCOL,
       viewerRevision: binding.viewerRevision,
       viewerReleasePending: binding.viewerReleasePending,
+      viewerReleasePreparing: binding.viewerReleasePreparing,
       viewerReleasePreviousToken: binding.viewerReleasePreviousToken,
       viewerReleaseGrants: binding.viewerReleasePending
         ? savedGrants.filter((grant) => grant.kind === "view")
@@ -1007,17 +1009,48 @@ export async function createController(options: ControllerOptions) {
       if (grant.binding === binding && grant.kind === "view") revoke(grant);
   }
   async function finishViewerRelease(binding: ExecutionBinding, signal: AbortSignal) {
-    const { starting, viewerReleasePreviousToken } = binding;
+    const { starting } = binding;
     if (!starting) {
       revokeViewerGrants(binding);
       await persist(binding);
       return { alreadyReleased: false };
     }
-    // Persist the replacement reference with viewer grants excluded before delivering release.
-    // The worker closes active tunnels when it acts, even if this controller loses the reply.
     await persist(binding);
+    const worker = await waitForControl(starting, signal);
+    if (binding.viewerReleasePreparing) {
+      let prepared: { viewerToken: string };
+      try {
+        prepared = await worker.runtime.request<{ viewerToken: string }>(
+          { op: "takeover_prepare_release", executionId: binding.executionId },
+          { signal, timeoutMs: 10000 },
+        );
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          ["browser_host_operation_invalid", "browser_request_invalid"].includes(
+            error.message,
+          )
+        ) {
+          binding.viewerReleasePending = undefined;
+          binding.viewerReleasePreparing = undefined;
+          await persist(binding);
+          throw Error("browser_takeover_release_unsupported");
+        }
+        throw error;
+      }
+      if (
+        !validWorkerViewerToken(prepared.viewerToken) ||
+        prepared.viewerToken === binding.endpoint.viewerToken
+      )
+        throw Error("browser_worker_status_invalid");
+      binding.viewerReleasePreviousToken = binding.endpoint.viewerToken;
+      binding.endpoint = { ...binding.endpoint, viewerToken: prepared.viewerToken };
+      binding.viewerReleasePreparing = undefined;
+      await persist(binding);
+    }
+    const { viewerReleasePreviousToken } = binding;
+    // The worker closes active tunnels when it acts, even if this controller loses the reply.
     try {
-      const worker = await waitForControl(starting, signal);
       const result = await worker.runtime
         .request<WorkerViewerReleaseResult>(
           {
@@ -1456,26 +1489,12 @@ export async function createController(options: ControllerOptions) {
         if (guarded || !alreadyReleased) return released;
       }
       if (binding.starting) {
-        const worker = await waitForControl(binding.starting, signal);
-        const { viewerToken } = await worker.runtime
-          .request<{ viewerToken: string }>(
-            { op: "takeover_prepare_release", executionId: id },
-            { signal, timeoutMs: 10000 },
-          )
-          .catch((error) => {
-            if (
-              ["browser_host_operation_invalid", "browser_request_invalid"].includes(
-                error?.message,
-              )
-            )
-              throw Error("browser_takeover_release_unsupported");
-            throw error;
-          });
-        if (!validWorkerViewerToken(viewerToken))
-          throw Error("browser_worker_status_invalid");
-        binding.viewerReleasePreviousToken = binding.endpoint.viewerToken;
-        binding.endpoint = { ...binding.endpoint, viewerToken };
+        await waitForControl(binding.starting, signal);
+        if (binding.viewerReplacementSupported === false)
+          throw Error("browser_takeover_release_unsupported");
+        // Store the intent before contacting the worker, so an uncertain prepare can be retried.
         binding.viewerReleasePending = true;
+        binding.viewerReleasePreparing = true;
         for (const grant of grants.values()) {
           if (grant.binding !== binding || grant.kind !== "view") continue;
           for (const connection of grant.connections)
@@ -1651,36 +1670,47 @@ export async function createController(options: ControllerOptions) {
       : undefined;
     let withheldTargets: string | Buffer | undefined;
     const workerReplies = auth
-      ? new Transform({
+      ? new Writable({
           objectMode: true,
           highWaterMark: 1,
-          transform(message, _encoding, done) {
+          write: function forward(message, encoding, done) {
             if (!grant.binding.viewerReleasePending && !withheldTargets)
-              return done(null, message);
+              return client.send(message, done);
             // The worker serializes the type and sequence before any frame data.
             const header = message.slice(0, 256).toString();
             const targets = header.startsWith('{"type":"targets",');
             if (!grant.binding.viewerReleasePending) {
-              if (withheldTargets && !targets) this.push(withheldTargets);
+              const previous = withheldTargets;
               withheldTargets = undefined;
-              return done(null, message);
+              if (previous && !targets)
+                return client.send(previous, (error) =>
+                  error ? done(error) : forward.call(this, message, encoding, done),
+                );
+              return client.send(message, done);
             }
             if (targets) {
               // The worker sends targets only when they change.
               withheldTargets = message;
               return done();
             }
-            if (header.startsWith('{"type":"state",')) {
+            if (/^\{"type":"(?:state|result)"[,}]/.test(header)) {
               try {
-                const state: { authentication?: unknown } = JSON.parse(String(message));
-                delete state.authentication;
-                return done(null, JSON.stringify(state));
+                const reply: {
+                  authentication?: unknown;
+                  result?: { origin?: unknown; targetId?: unknown };
+                } = JSON.parse(String(message));
+                delete reply.authentication;
+                if (reply.result) {
+                  delete reply.result.origin;
+                  delete reply.result.targetId;
+                }
+                return client.send(JSON.stringify(reply), done);
               } catch {
                 return done();
               }
             }
-            if (/^\{"type":"(?:result|error)"[,}]/.test(header))
-              return done(null, message);
+            if (header.startsWith('{"type":"error",'))
+              return client.send(message, done);
             const sequence = Number(
               /^\{"type":"frame","generation":"[^"]*","sequence":(\d+),/.exec(
                 header,
@@ -1734,6 +1764,7 @@ export async function createController(options: ControllerOptions) {
     downstream.on("error", close);
     incoming.on("error", close);
     viewerRequests?.on("error", close);
+    workerReplies?.on("error", close);
     client.once("close", close);
     upstream.once("close", close);
     upstream.on("open", async () => {
@@ -1748,11 +1779,7 @@ export async function createController(options: ControllerOptions) {
             if (grant.life.signal.aborted || grant.binding.viewerReleasePending)
               return close();
             connection.viewerReady = true;
-            downstream
-              .pipe(viewerRequests)
-              .pipe(incoming)
-              .pipe(workerReplies)
-              .pipe(downstream);
+            downstream.pipe(viewerRequests).pipe(incoming).pipe(workerReplies);
           });
           upstream.send(JSON.stringify(auth));
         } else {
@@ -1922,6 +1949,7 @@ export async function createController(options: ControllerOptions) {
       endpoint: data.endpoint,
       viewerRevision: data.viewerRevision,
       viewerReleasePending: data.viewerReleasePending,
+      viewerReleasePreparing: data.viewerReleasePreparing,
       viewerReleasePreviousToken: data.viewerReleasePreviousToken,
       life: new AbortController(),
       revoked: false,
@@ -2004,7 +2032,14 @@ export async function createController(options: ControllerOptions) {
               ...binding.endpoint,
               viewerToken: status.viewerReleaseCurrentToken,
             };
-          else if (status.viewerReleasePending === true)
+          else if (
+            binding.endpoint &&
+            !data.viewerReleasePending &&
+            status.viewerReleasePreparing === true
+          ) {
+            binding.viewerReleasePending = true;
+            binding.viewerReleasePreparing = true;
+          } else if (status.viewerReleasePending === true)
             binding.viewerReleasePending = true;
           if (!supportedProtocol(status.protocol))
             throw Error("browser_worker_protocol_unsupported");
@@ -2922,6 +2957,13 @@ export function validateControllerRecord(data: any) {
   if (
     data.viewerReleasePending !== undefined &&
     (data.viewerReleasePending !== true || !data.endpoint)
+  )
+    invalid();
+  if (
+    data.viewerReleasePreparing !== undefined &&
+    (data.viewerReleasePreparing !== true ||
+      data.viewerReleasePending !== true ||
+      data.viewerReleasePreviousToken !== undefined)
   )
     invalid();
   if (data.endpoint !== undefined) {

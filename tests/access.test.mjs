@@ -127,7 +127,13 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     },
   });
   const workerOrigin = `http://127.0.0.1:${gateway.accessPort}`;
-  let controller, runtime, worker, releaseError, lostReleaseReply, legacyWorker;
+  let controller,
+    runtime,
+    worker,
+    releaseError,
+    lostPrepareReply,
+    lostReleaseReply,
+    legacyWorker;
   const clients = [];
   t.after(async () => {
     for (const client of clients) client.terminate();
@@ -173,6 +179,10 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
                   throw Error("browser_control_disconnected");
                 }
                 const result = await gateway.workerCommand(request, signal);
+                if (request.op === "takeover_prepare_release" && lostPrepareReply) {
+                  lostPrepareReply = false;
+                  throw Error("browser_control_disconnected");
+                }
                 if (legacyWorker && ["register", "worker_status"].includes(request.op))
                   delete result.viewerReplacementSupported;
                 return result;
@@ -266,6 +276,9 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     },
     failNextViewerRelease() {
       releaseError = Error("browser_control_disconnected");
+    },
+    loseNextViewerPrepareReply() {
+      lostPrepareReply = true;
     },
     loseNextViewerReleaseReply() {
       lostReleaseReply = true;
@@ -1617,6 +1630,46 @@ test("explicit managed release revokes viewers connected after legacy release co
   await closed;
   await f.agent(access.cdpUrl);
 });
+
+for (const rollback of [false, true]) {
+  test(`a lost release preparation reply fences the viewer after ${rollback ? "rollback and re-upgrade" : "controller restart"}`, {
+    timeout: 5000,
+  }, async (t) => {
+    const f = await fixture(t, {}, {}, true);
+    const access = await f.issue({ control: true });
+    await f.agent(access.cdpUrl);
+    const connected = await f.viewer(access.viewerUrl);
+    await connected.wait((message) => message.type === "state");
+    const release = { op: "takeover_release", executionId: f.executionId };
+    f.loseNextViewerPrepareReply();
+    await assert.rejects(f.host(release), /browser_control_disconnected/);
+    assert.equal((await connected.command("refresh")).error, "browser_control_busy");
+    const rollbackToken = randomBytes(32).toString("hex");
+    await f.restartController(
+      rollback
+        ? (record) => {
+            const [grant] = record.data.viewerReleaseGrants;
+            record.data.grants.push({ ...grant, token: rollbackToken });
+            delete record.data.viewerReleaseGrants;
+            delete record.data.viewerReleasePending;
+            delete record.data.viewerReleasePreparing;
+            return record;
+          }
+        : undefined,
+    );
+    const blocked = await f.viewer(
+      rollback ? `${f.origin}/view#${rollbackToken}` : access.viewerUrl,
+    );
+    assert.equal(
+      (await once(blocked.client, "close", { signal: AbortSignal.timeout(1000) }))[0],
+      1008,
+    );
+    await f.agent(access.cdpUrl);
+    assert.deepEqual(await f.host(release), { state: "automation", revoked: true });
+    const fresh = await f.viewer((await f.issue()).viewerUrl);
+    await fresh.wait((message) => message.type === "state");
+  });
+}
 
 for (const managed of [false, true]) {
   test(`host release during scoped authentication preserves the ${managed ? "managed" : "standalone"} viewer`, {

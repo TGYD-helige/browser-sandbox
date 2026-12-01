@@ -434,6 +434,8 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
       const worker = makeWorker(placement);
       const request = worker.runtime.request;
       worker.runtime.request = async (input) => {
+        if (input.op === "register")
+          return { ...(await request(input)), viewerReplacementSupported: true };
         if (input.op === "takeover_prepare_release")
           return { viewerToken: "c".repeat(64) };
         if (input.op === "takeover_release") {
@@ -511,6 +513,23 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
   const pendingState = once(attached, "message");
   readyPeer.send(JSON.stringify({ ...state, authentication: prompt }));
   assert.deepEqual(JSON.parse(String((await pendingState)[0])), state);
+  const pendingResult = once(attached, "message");
+  readyPeer.send(
+    JSON.stringify({
+      type: "result",
+      id: 5,
+      result: {
+        state: "human",
+        targetId: "page",
+        origin: "https://example.test",
+      },
+    }),
+  );
+  assert.deepEqual(JSON.parse(String((await pendingResult)[0])), {
+    type: "result",
+    id: 5,
+    result: { state: "human" },
+  });
   const establishedMessages = [];
   const blockedAuth = barrier();
   const rejectedRequests = [];

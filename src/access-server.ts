@@ -876,6 +876,8 @@ export async function createAccessServer({
           viewerReleaseCurrentToken: references.get("view").token,
         };
       if (token === pendingViewerToken) return { viewerReleasePending: true };
+      if (pendingViewerToken && token === references.get("view")?.token)
+        return { viewerReleasePreparing: true };
       return {};
     },
     browserStarting(entry: any) {
