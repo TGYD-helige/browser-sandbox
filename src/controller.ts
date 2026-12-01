@@ -1620,42 +1620,45 @@ export async function createController(options: ControllerOptions) {
       decodeStrings: false,
       highWaterMark: 1,
     });
-    const pendingFilter = (
-      allowed: readonly string[],
-      dropped?: (message: string | Buffer) => void,
-    ) =>
+    const pendingFilter = (accepts: (message: string | Buffer) => boolean) =>
       new Transform({
         objectMode: true,
         highWaterMark: 1,
         transform(message, _encoding, done) {
-          if (!grant.binding.viewerReleasePending) return done(null, message);
-          // Keep authentication and target updates flowing while browser input and frames are suspended.
-          if (message.length <= 64 * 1024) {
-            try {
-              if (allowed.includes(JSON.parse(String(message))?.type))
-                return done(null, message);
-            } catch {}
-          }
-          dropped?.(message);
+          if (!grant.binding.viewerReleasePending || accepts(message))
+            return done(null, message);
           done();
         },
       });
-    const viewerRequests = auth ? pendingFilter(["ack", "authRespond"]) : undefined;
+    const viewerRequests = auth
+      ? pendingFilter((message) => {
+          try {
+            const type = JSON.parse(String(message))?.type;
+            return type === "ack" || type === "authRespond";
+          } catch {
+            return false;
+          }
+        })
+      : undefined;
     const workerReplies = auth
-      ? pendingFilter(["state", "targets", "result", "error"], (message) => {
-          // Advance the worker's frame window without delivering the withheld frame.
+      ? pendingFilter((message) => {
+          // The worker serializes the type and sequence before any frame data.
           const header = message.slice(0, 256).toString();
+          if (/^\{"type":"(?:state|targets|result|error)"[,}]/.test(header))
+            return true;
           const sequence = Number(
             /^\{"type":"frame","generation":"[^"]*","sequence":(\d+),/.exec(
               header,
             )?.[1],
           );
+          // Advance the worker's frame window without delivering the withheld frame.
           if (
             Number.isSafeInteger(sequence) &&
             sequence > 0 &&
             upstream.readyState === WebSocket.OPEN
           )
             upstream.send(JSON.stringify({ type: "ack", sequence }));
+          return false;
         })
       : undefined;
     const alive = new Set([client, upstream]);

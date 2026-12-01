@@ -518,11 +518,17 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
     }),
   );
   assert.equal(await frameAcknowledged.promise, 1);
+  readyPeer.send(
+    JSON.stringify({
+      type: "targets",
+      targets: Array.from({ length: 64 }, () => ({ url: "x".repeat(2048) })),
+    }),
+  );
   attached.send(JSON.stringify({ type: "input", id: 1 }));
   attached.send(JSON.stringify({ type: "authRespond", id: 2 }));
   await authResponse.promise;
   assert.deepEqual(commands, ["authRespond"]);
-  assert.deepEqual(establishedMessages, ["result"]);
+  assert.deepEqual(establishedMessages, ["targets", "result"]);
   rejectRelease = true;
   await assert.rejects(
     f.controller.command({ op: "takeover_release", executionId: f.executionId }),
