@@ -420,6 +420,79 @@ for (const [flags, limit] of [
   });
 }
 
+test("managed release closes a viewer that has not finished authenticating", {
+  timeout: 4000,
+}, async (t) => {
+  const workerSockets = new WebSocketServer({ noServer: true });
+  const waitingForState = barrier();
+  const f = await fixture(t, {
+    create: async (placement, _signal, makeWorker) => {
+      const worker = makeWorker(placement);
+      const request = worker.runtime.request;
+      worker.runtime.request = async (input) => {
+        if (input.op === "takeover_prepare_release")
+          return { viewerToken: "c".repeat(64) };
+        if (input.op === "takeover_release")
+          throw Error("browser_control_disconnected");
+        return request(input);
+      };
+      return worker;
+    },
+    workerUpgrade: (req, socket, head) =>
+      workerSockets.handleUpgrade(req, socket, head, (peer) => {
+        peer.on("error", () => {});
+        peer.on("message", (raw) => {
+          const message = JSON.parse(String(raw));
+          if (message.type === "authenticate" && message.control)
+            waitingForState.resolve(peer);
+          else peer.send(String(raw));
+        });
+      }),
+  });
+  t.after(async () => {
+    for (const peer of workerSockets.clients) peer.terminate();
+    await new Promise((resolve) => workerSockets.close(resolve));
+  });
+  const existing = await f.controller.command({
+    op: "access_create",
+    executionId: f.executionId,
+  });
+  const attached = await viewer(
+    t,
+    f.controller,
+    new URL(existing.viewerUrl).hash.slice(1),
+  );
+  await once(attached, "message");
+  const candidate = await f.controller.command({
+    op: "access_create",
+    executionId: f.executionId,
+    control: true,
+  });
+  const joining = await viewer(
+    t,
+    f.controller,
+    new URL(candidate.viewerUrl).hash.slice(1),
+  );
+  const workerPeer = await waitingForState.promise;
+  const closed = Promise.all([
+    once(joining, "close", { signal: AbortSignal.timeout(1000) }),
+    once(workerPeer, "close", { signal: AbortSignal.timeout(1000) }),
+  ]);
+  const delivered = [];
+  joining.on("message", (raw) => delivered.push(String(raw)));
+  joining.send(JSON.stringify({ type: "fixture" }));
+  await assert.rejects(
+    f.controller.command({ op: "takeover_release", executionId: f.executionId }),
+    /browser_control_disconnected/,
+  );
+  workerPeer.send(JSON.stringify({ type: "state" }));
+  await closed;
+  assert.deepEqual(delivered, []);
+  const echo = once(attached, "message");
+  attached.send(JSON.stringify({ type: "fixture" }));
+  assert.equal(String((await echo)[0]), JSON.stringify({ type: "fixture" }));
+});
+
 for (const authenticated of [false, true]) {
   test(`managed viewer bounds ${authenticated ? "authenticated" : "waiting"} sockets to 64`, async (t) => {
     const release = barrier(),

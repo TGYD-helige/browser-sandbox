@@ -1476,6 +1476,11 @@ export async function createController(options: ControllerOptions) {
         binding.viewerReleasePreviousToken = binding.endpoint.viewerToken;
         binding.endpoint = { ...binding.endpoint, viewerToken };
         binding.viewerReleasePending = true;
+        for (const grant of grants.values()) {
+          if (grant.binding !== binding || grant.kind !== "view") continue;
+          for (const connection of grant.connections)
+            if (!connection.viewerReady) connection.destroy();
+        }
       }
       await finishViewerRelease(binding, signal);
       return released;
@@ -1656,13 +1661,18 @@ export async function createController(options: ControllerOptions) {
         if (!auth) await checkGeneration(grant.binding, grant.life.signal);
         if (grant.life.signal.aborted) return close();
         if (auth) {
-          if (grant.control)
-            upstream.once("message", () => {
-              connection.viewerReady = true;
-            });
+          if (grant.binding.viewerReleasePending) return close();
+          // Wait for worker authentication before forwarding any viewer traffic.
+          upstream.once("message", () => {
+            if (grant.life.signal.aborted || grant.binding.viewerReleasePending)
+              return close();
+            connection.viewerReady = true;
+            downstream.pipe(incoming).pipe(downstream);
+          });
           upstream.send(JSON.stringify(auth));
+        } else {
+          downstream.pipe(incoming).pipe(downstream);
         }
-        downstream.pipe(incoming).pipe(downstream);
       } catch {
         close();
       }
