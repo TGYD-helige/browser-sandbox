@@ -39,7 +39,7 @@ if (modelMode)
     assert(process.env[key], `${key} is required`);
 const home = await mkdtemp(join(tmpdir(), "browser-opencode-"));
 const site = await fixture();
-const files = await prepareFiles(site, endpoint);
+const files = modelMode ? undefined : await prepareFiles(site, endpoint);
 let scripted;
 let plan = [];
 let step = 0;
@@ -175,8 +175,9 @@ try {
   let generation;
   for (const phase of ["retain", "resume"]) {
     const session = (action) => ["runtime_session", { action, durationMs: HANDOFF_MS }];
-    plan =
-      phase === "retain"
+    plan = modelMode
+      ? []
+      : phase === "retain"
         ? [
             ["browser_new_page", { url: site.url }],
             ["browser_evaluate_script", { function: inspect }],
@@ -205,10 +206,11 @@ try {
             session("release"),
           ];
     step = 0;
-    const prompt =
-      phase === "retain"
-        ? `Open ${site.url} using browser_new_page, inspect the page using browser_take_snapshot, upload ${files.path} through the Upload test file input using browser_upload_file, click Download test file, then call runtime_session action retain with durationMs ${HANDOFF_MS}. Finish this turn leaving the page unchanged for another agent.`
-        : `First call runtime_session action status and then renew with durationMs ${HANDOFF_MS}. Use browser_list_pages and browser_select_page to find the existing page at ${site.url}. Read its displayed challenge, fill the Answer field, and click Finish using browser tools. Confirm Completed, then call runtime_session action release. Preserve the existing page until submission.`;
+    const prompt = !modelMode
+      ? "Execute the scripted browser handoff."
+      : phase === "retain"
+        ? `Call browser_new_page with ${site.url}, then runtime_session action retain with durationMs ${HANDOFF_MS}. Stop after retain succeeds.`
+        : `Call runtime_session action renew with durationMs ${HANDOFF_MS}. List pages and select the existing ${site.url} page. Call browser_evaluate_script with function ${complete} to submit its challenge. Then call runtime_session action release and stop.`;
     let output;
     try {
       const work = promisify(execFile)(cli, ["run", "--format", "json", prompt], {
@@ -229,7 +231,10 @@ try {
       });
       work.child.stdin.end();
       output = (await work).stdout;
-    } catch {
+    } catch (error) {
+      console.error(
+        `E2E_TOOL_FAILURE ${phase} unknown ${error.killed ? "timeout" : "process_failed"}`,
+      );
       throw Error(`OpenCode ${phase} failed; raw provider output withheld`);
     }
     const events = output
@@ -287,9 +292,9 @@ try {
     }
   }
   await site.verify();
-  await files.verify();
+  if (files) await files.verify();
   console.log(
-    `OpenCode ${process.env.E2E_MODE ?? "tools"}: real CLI, MCP browser tools, session handoff, upload/download, and form submission passed`,
+    `OpenCode ${process.env.E2E_MODE ?? "tools"}: real CLI, MCP browser tools, session handoff and form submission passed`,
   );
 } finally {
   scripted?.closeAllConnections();

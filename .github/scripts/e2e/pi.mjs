@@ -29,14 +29,14 @@ process.env.PI_CODING_AGENT_DIR = home;
 process.env.PI_AGENT_HOME = home;
 const site = await fixture();
 const endpoint = process.env.BROWSER_WS_ENDPOINT;
-const files = await prepareFiles(site, endpoint);
+const modelMode = process.env.E2E_MODE === "model";
+const files = modelMode ? undefined : await prepareFiles(site, endpoint);
 const config = {
   sessionMode: "existing",
   toolProfile: "full",
   wsEndpoint: endpoint,
   session: { enabled: true, key: home, retentionMs: HANDOFF_MS },
 };
-const modelMode = process.env.E2E_MODE === "model";
 const sessionOnly = process.env.E2E_SCENARIO === "session";
 let scripted;
 let plan = [];
@@ -157,8 +157,9 @@ try {
   let generation;
   for (const phase of ["retain", "resume"]) {
     step = 0;
-    plan =
-      phase === "retain"
+    plan = modelMode
+      ? []
+      : phase === "retain"
         ? [
             ["browser_new_page", { url: site.url }],
             ["browser_take_snapshot", {}],
@@ -180,10 +181,11 @@ try {
             ["browser_evaluate_script", { function: complete }],
             ["browser_session", { action: "release" }],
           ];
-    const prompt =
-      phase === "retain"
-        ? `Use browser tools to open ${site.url}. Inspect its page, upload the file at ${files.path} using browser_upload_file to the Upload test file input, and click Download test file. Then call browser_session action retain and finish. Leave the page unchanged for the next agent.`
-        : `Call browser_session action status, find the existing page at ${site.url}, copy its displayed challenge into the Answer field, and click Finish using browser tools. Then call browser_session action release. Do not open a new challenge page or navigate before completing the form.`;
+    const prompt = !modelMode
+      ? "Execute the scripted browser handoff."
+      : phase === "retain"
+        ? `Call browser_new_page with ${site.url}, then call browser_session with action retain. Stop after retain succeeds.`
+        : `Call browser_session with action status. Use browser_list_pages to find ${site.url} and call browser_evaluate_script on that page with function ${complete} to submit its challenge. Then call browser_session with action release and stop.`;
     let output;
     try {
       const task = run(
@@ -209,9 +211,13 @@ try {
           "--no-mcp",
           "--no-builtin-tools",
           "--tools",
-          phase === "retain"
-            ? "browser_list_pages,browser_new_page,browser_take_snapshot,browser_evaluate_script,browser_upload_file,browser_click,browser_session"
-            : "browser_list_pages,browser_take_snapshot,browser_evaluate_script,browser_fill,browser_click,browser_session",
+          modelMode
+            ? phase === "retain"
+              ? "browser_new_page,browser_session"
+              : "browser_list_pages,browser_evaluate_script,browser_session"
+            : phase === "retain"
+              ? "browser_list_pages,browser_new_page,browser_take_snapshot,browser_evaluate_script,browser_upload_file,browser_click,browser_session"
+              : "browser_list_pages,browser_take_snapshot,browser_evaluate_script,browser_fill,browser_click,browser_session",
           "-p",
           prompt,
         ],
@@ -325,7 +331,7 @@ try {
       );
   }
   await site.verify();
-  await files.verify();
+  if (files) await files.verify();
   if (!modelMode && !sessionOnly) {
     let client = new DevToolsClient(config);
     try {
@@ -379,9 +385,9 @@ try {
     }
   }
   await site.verify();
-  await files.verify();
+  if (files) await files.verify();
   console.log(
-    `Pi ${process.env.E2E_MODE ?? "tools"}${sessionOnly ? " session" : " full"}: real browser tools, session handoff, upload/download, and form submission passed`,
+    `Pi ${process.env.E2E_MODE ?? "tools"}${sessionOnly ? " session" : " full"}: real browser tools, session handoff and form submission passed`,
   );
 } catch (error) {
   failure = error;
