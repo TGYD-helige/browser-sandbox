@@ -155,6 +155,7 @@ try {
   const extension = fileURLToPath(import.meta.resolve("@amaster.ai/pi-browser-use"));
   let marker;
   let generation;
+  let retainedPage;
   for (const phase of ["retain", "resume"]) {
     if (modelMode && phase === "resume") site.allowCompletion();
     step = 0;
@@ -185,8 +186,8 @@ try {
     const prompt = !modelMode
       ? "Execute the scripted browser handoff."
       : phase === "retain"
-        ? `Call browser_new_page with ${site.url}, then call browser_session with action retain. Stop after retain succeeds.`
-        : `Call browser_session with action status. Use browser_list_pages to find ${site.url} and call browser_evaluate_script on that page with function ${complete} to submit its challenge. Then call browser_session with action release and stop.`;
+        ? `Call browser_new_page with ${site.url}, then call browser_session with action retain. End your response after retain succeeds.`
+        : `Call browser_evaluate_script with pageId ${retainedPage} and function ${complete}. Then call browser_session with action release and end your response.`;
     let output;
     try {
       const task = run(
@@ -215,7 +216,7 @@ try {
           modelMode
             ? phase === "retain"
               ? "browser_new_page,browser_session"
-              : "browser_list_pages,browser_evaluate_script,browser_session"
+              : "browser_evaluate_script,browser_session"
             : phase === "retain"
               ? "browser_list_pages,browser_new_page,browser_take_snapshot,browser_evaluate_script,browser_upload_file,browser_click,browser_session"
               : "browser_list_pages,browser_take_snapshot,browser_evaluate_script,browser_fill,browser_click,browser_session",
@@ -303,6 +304,15 @@ try {
       ),
       "Pi did not manage its browser session",
     );
+    if (modelMode && phase === "retain") {
+      const opened = results.find(
+        (event) =>
+          event.toolName === "browser_new_page" &&
+          starts.get(event.toolCallId)?.args?.url === site.url,
+      );
+      assert(opened, "Pi did not open the challenge page");
+      retainedPage = pageId(opened.result, site.url);
+    }
     if (!modelMode) {
       assert.equal(step, plan.length, "Pi did not finish the scripted tool plan");
       const inspected = results.find(

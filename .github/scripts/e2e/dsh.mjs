@@ -104,13 +104,13 @@ try {
   ctx.tools.register({
     name: "browser_session",
     description:
-      "Manage the already-open browser for this execution. Retain requires a live browser: open a page and wait for success first. Renew requires retained state and cannot extend the hard deadline. Release ends retention. Stop ends the browser, preserving its Profile.",
+      "Manage retention for the already-open browser. Open a page before retaining. Renew requires an active retention period. Release ends retention.",
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "retain", "renew", "release", "stop"],
+          enum: ["status", "retain", "renew", "release"],
         },
         durationMs: { type: "integer", minimum: 1, maximum: 1800000 },
       },
@@ -191,7 +191,7 @@ try {
     };
     await phase(
       "retain",
-      `Call mcp__chrome-devtools-mcp__new_page with ${site.url}, then browser_session action retain with durationMs ${HANDOFF_MS}. Stop after retain succeeds.`,
+      `Call mcp__chrome-devtools-mcp__new_page with ${site.url}, then browser_session action retain with durationMs ${HANDOFF_MS}. End your response after retain succeeds.`,
     );
     assert(sessionCalls.some((call) => call.action === "retain"));
     const retained = await sessionRequest(endpoint);
@@ -209,15 +209,22 @@ try {
     site.allowCompletion();
     await phase(
       "resume",
-      `Call browser_session action renew with durationMs ${HANDOFF_MS}. Find the existing page at ${site.url}. Call mcp__chrome-devtools-mcp__evaluate_script on that page with function ${complete} to submit its challenge. Then call browser_session action release and stop.`,
+      `Call browser_session action renew with durationMs ${HANDOFF_MS}. Find the existing page at ${site.url}. Call mcp__chrome-devtools-mcp__evaluate_script on that page with function ${complete} to submit its challenge. Then call browser_session action release and end your response.`,
     );
     assert(
       sessionCalls.some(
         (call) => call.action === "renew" && call.status.generation === generation,
       ),
     );
-    assert(sessionCalls.some((call) => call.action === "release"));
-    assert.equal((await sessionRequest(endpoint)).state, "live");
+    assert(
+      sessionCalls.some(
+        (call) =>
+          call.action === "release" &&
+          call.status.state === "live" &&
+          call.status.generation === generation,
+      ),
+      "DSH did not release retention on the original browser",
+    );
     assert(
       results.length > 0 && results.every((result) => !result.isError),
       "DSH model did not successfully execute browser tools",
