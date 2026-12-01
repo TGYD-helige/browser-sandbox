@@ -1632,8 +1632,7 @@ export async function createController(options: ControllerOptions) {
             } catch {
               return done();
             }
-            if (request?.type === "ack" || request?.type === "authRespond")
-              return done(null, message);
+            if (request?.type === "ack") return done(null, message);
             if (
               !Number.isSafeInteger(request?.id) ||
               client.readyState !== WebSocket.OPEN
@@ -1671,7 +1670,16 @@ export async function createController(options: ControllerOptions) {
               withheldTargets = message;
               return done();
             }
-            if (/^\{"type":"(?:state|result|error)"[,}]/.test(header))
+            if (header.startsWith('{"type":"state",')) {
+              try {
+                const state: { authentication?: unknown } = JSON.parse(String(message));
+                delete state.authentication;
+                return done(null, JSON.stringify(state));
+              } catch {
+                return done();
+              }
+            }
+            if (/^\{"type":"(?:result|error)"[,}]/.test(header))
               return done(null, message);
             const sequence = Number(
               /^\{"type":"frame","generation":"[^"]*","sequence":(\d+),/.exec(

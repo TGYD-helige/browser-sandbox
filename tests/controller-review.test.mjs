@@ -502,14 +502,23 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
   workerPeer.send(JSON.stringify({ type: "state" }));
   await closed;
   assert.deepEqual(delivered, []);
+  const state = { type: "state", generation: "fixture" };
+  const prompt = {
+    requestId: "fixture",
+    origin: "https://example.test",
+    targetId: "page",
+  };
+  const pendingState = once(attached, "message");
+  readyPeer.send(JSON.stringify({ ...state, authentication: prompt }));
+  assert.deepEqual(JSON.parse(String((await pendingState)[0])), state);
   const establishedMessages = [];
-  const authResponse = barrier();
+  const blockedAuth = barrier();
   const rejectedRequests = [];
   attached.on("message", (raw) => {
     const message = JSON.parse(String(raw));
     establishedMessages.push(message.type);
     if (message.type === "error") rejectedRequests.push([message.id, message.error]);
-    if (message.type === "result" && message.id === 4) authResponse.resolve();
+    if (message.type === "error" && message.id === 4) blockedAuth.resolve();
   });
   readyPeer.send(
     JSON.stringify({
@@ -530,13 +539,13 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
   attached.send(JSON.stringify({ type: "refresh", id: 2 }));
   attached.send(JSON.stringify({ type: "resize", id: 3 }));
   attached.send(JSON.stringify({ type: "authRespond", id: 4 }));
-  await authResponse.promise;
-  assert.deepEqual(commands, ["authRespond"]);
+  await blockedAuth.promise;
+  assert.deepEqual(commands, []);
   assert.deepEqual(
     rejectedRequests,
-    [1, 2, 3].map((id) => [id, "browser_control_busy"]),
+    [1, 2, 3, 4].map((id) => [id, "browser_control_busy"]),
   );
-  assert.deepEqual(establishedMessages, ["error", "error", "error", "result"]);
+  assert.deepEqual(establishedMessages, ["error", "error", "error", "error"]);
   rejectRelease = true;
   await assert.rejects(
     f.controller.command({ op: "takeover_release", executionId: f.executionId }),
@@ -550,6 +559,12 @@ test("managed release fences viewer traffic when delivery to the worker fails", 
   readyPeer.send(JSON.stringify({ type: "frame", data: "resumed" }));
   assert.equal(await resumed.promise, "resumed");
   assert.deepEqual(establishedMessages.slice(-2), ["targets", "frame"]);
+  const resumedState = once(attached, "message");
+  readyPeer.send(JSON.stringify({ ...state, authentication: prompt }));
+  assert.deepEqual(JSON.parse(String((await resumedState)[0])), {
+    ...state,
+    authentication: prompt,
+  });
 });
 
 for (const authenticated of [false, true]) {

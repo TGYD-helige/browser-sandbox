@@ -1632,7 +1632,7 @@ for (const managed of [false, true]) {
     );
     const access = await f.issue({ control: true });
     await f.agent(access.cdpUrl);
-    let view = await f.viewer(access.viewerUrl);
+    const view = await f.viewer(access.viewerUrl);
     const authentication = browserAuthRequest(access.cdpUrl, authSpec);
     const { authentication: prompt } = await view.wait(
       (message) => message.authentication,
@@ -1646,14 +1646,17 @@ for (const managed of [false, true]) {
       );
       f.failNextViewerRelease();
       await assert.rejects(f.host(release), /browser_control_disconnected/);
+      for (const response of [
+        { action: "submit", values: { password: "fixture-password" } },
+        { action: "cancel" },
+      ]) {
+        const result = await view.command("authRespond", {
+          requestId: prompt.requestId,
+          response,
+        });
+        assert.equal(result.error, "browser_control_busy");
+      }
       await assert.rejects(f.host(release), /browser_control_busy/);
-      const disconnected = once(view.client, "close");
-      view.client.close();
-      await disconnected;
-      view = await f.viewer(access.viewerUrl);
-      await view.wait(
-        (message) => message.authentication?.requestId === prompt.requestId,
-      );
     }
     assert.equal(
       (
@@ -1711,7 +1714,7 @@ test("standalone same-actor reconnection transfers viewport control to a fresh l
   );
 });
 
-test("a legacy viewer can retry a pending release after authentication stops blocking it", {
+test("a legacy viewer can retry a pending release after authentication expires", {
   timeout: 8000,
 }, async (t) => {
   const f = await fixture(
@@ -1723,7 +1726,10 @@ test("a legacy viewer can retry a pending release after authentication stops blo
   const access = await f.issue({ control: true });
   await f.agent(access.cdpUrl);
   const view = await f.viewer(access.viewerUrl);
-  const authentication = browserAuthRequest(access.cdpUrl, authSpec);
+  const authentication = browserAuthRequest(access.cdpUrl, {
+    ...authSpec,
+    timeoutMs: 3000,
+  });
   const { authentication: prompt } = await view.wait(
     (message) => message.authentication,
   );
@@ -1738,11 +1744,12 @@ test("a legacy viewer can retry a pending release after authentication stops blo
     (await once(busy.client, "close", { signal: AbortSignal.timeout(1000) }))[0],
     1008,
   );
-  await view.command("authRespond", {
+  const blocked = await view.command("authRespond", {
     requestId: prompt.requestId,
     response: { action: "cancel" },
   });
-  assert.equal((await authentication).status, "declined");
+  assert.equal(blocked.error, "browser_control_busy");
+  assert.equal((await authentication).status, "expired");
   const retry = await f.legacyViewer(preparedToken);
   await retry.wait(
     (message) => message.type === "state" && message.control === "automation",
@@ -1768,7 +1775,10 @@ for (const rollback of [false, true]) {
       durationMs: 15_000,
     });
     const view = await f.viewer(access.viewerUrl);
-    const authentication = browserAuthRequest(access.cdpUrl, authSpec);
+    const authentication = browserAuthRequest(access.cdpUrl, {
+      ...authSpec,
+      timeoutMs: 3000,
+    });
     const { authentication: prompt } = await view.wait(
       (message) => message.authentication,
     );
@@ -1793,16 +1803,12 @@ for (const rollback of [false, true]) {
       }),
       /browser_host_operation_invalid/,
     );
-    assert.equal(
-      (
-        await view.command("authRespond", {
-          requestId: prompt.requestId,
-          response: { action: "cancel" },
-        })
-      ).type,
-      "result",
-    );
-    assert.equal((await authentication).status, "declined");
+    const blocked = await view.command("authRespond", {
+      requestId: prompt.requestId,
+      response: { action: "cancel" },
+    });
+    assert.equal(blocked.error, "browser_control_busy");
+    assert.equal((await authentication).status, "expired");
     const stale = await f.legacyViewer(rejectedToken, { viewerId: "a".repeat(64) });
     const [code] = await once(stale.client, "close", {
       signal: AbortSignal.timeout(1000),
