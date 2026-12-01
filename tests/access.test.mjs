@@ -256,6 +256,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     useLegacyWorker() {
       legacyWorker = true;
     },
+    workerCdpUrl: () => controller.bindings.get(executionId).endpoint.cdpUrl,
     workerViewerToken: () => controller.bindings.get(executionId).endpoint.viewerToken,
     legacyViewer(
       token = controller.bindings.get(executionId).endpoint.viewerToken,
@@ -1841,6 +1842,80 @@ for (const rollback of [false, true]) {
       (await once(retired.client, "close", { signal: AbortSignal.timeout(1000) }))[0],
       1008,
     );
+  });
+}
+
+for (const busy of [true, false]) {
+  test(`re-upgrade reconciles rollback-era viewer grants when an undecided release ${busy ? "is rejected" : "succeeds"}`, {
+    timeout: 8000,
+  }, async (t) => {
+    const f = await fixture(
+      t,
+      { automation: { async pause() {}, async resume() {} } },
+      {},
+      true,
+    );
+    const access = await f.issue({ control: true });
+    await f.agent(access.cdpUrl);
+    await f.host({
+      op: "session",
+      executionId: f.executionId,
+      action: "retain",
+      durationMs: 15_000,
+    });
+    const originalToken = f.workerViewerToken();
+    const release = { op: "takeover_release", executionId: f.executionId };
+    const rollbackToken = randomBytes(32).toString("hex");
+    const viewerUrl = `${f.origin}/view#${rollbackToken}`;
+    let authentication, prompt;
+    if (busy) {
+      // The worker-side caller remains connected when the controllers are restarted.
+      const workerViewer = await f.legacyViewer(originalToken, { control: true });
+      authentication = browserAuthRequest(f.workerCdpUrl(), authSpec);
+      ({ authentication: prompt } = await workerViewer.wait(
+        (message) => message.authentication,
+      ));
+    }
+
+    f.failNextViewerRelease();
+    await assert.rejects(f.host(release), /browser_control_disconnected/);
+    await f.restartController((record) => {
+      const [grant] = record.data.viewerReleaseGrants;
+      record.data.grants.push({ ...grant, token: rollbackToken });
+      delete record.data.viewerReleaseGrants;
+      delete record.data.viewerReleasePreviousToken;
+      delete record.data.viewerReleasePending;
+      return record;
+    });
+    const assertBlocked = async () => {
+      const viewer = await f.viewer(viewerUrl);
+      const [code] = await once(viewer.client, "close", {
+        signal: AbortSignal.timeout(1000),
+      });
+      assert.equal(code, 1008);
+    };
+    await assertBlocked();
+    f.failNextViewerRelease();
+    await assert.rejects(f.host(release), /browser_control_disconnected/);
+    await f.restartController();
+    await assertBlocked();
+
+    if (busy) {
+      await assert.rejects(f.issue(), /browser_control_busy/);
+      const restored = await f.viewer(viewerUrl);
+      await restored.wait(
+        (message) => message.authentication?.requestId === prompt.requestId,
+      );
+      await restored.command("authRespond", {
+        requestId: prompt.requestId,
+        response: { action: "cancel" },
+      });
+      assert.equal((await authentication).status, "declined");
+    } else {
+      assert.deepEqual(await f.host(release), { state: "automation", revoked: true });
+      await assertBlocked();
+    }
+    await f.agent(access.cdpUrl);
   });
 }
 

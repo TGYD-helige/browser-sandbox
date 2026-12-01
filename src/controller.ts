@@ -316,7 +316,7 @@ export async function createController(options: ControllerOptions) {
       viewerRevision: binding.viewerRevision,
       viewerReleasePending: binding.viewerReleasePending,
       viewerReleasePreviousToken: binding.viewerReleasePreviousToken,
-      viewerReleaseGrants: binding.viewerReleasePreviousToken
+      viewerReleaseGrants: binding.viewerReleasePending
         ? savedGrants.filter((grant) => grant.kind === "view")
         : undefined,
       cleanupUnconfirmed: binding.cleanupUnconfirmed,
@@ -1942,12 +1942,8 @@ export async function createController(options: ControllerOptions) {
     )
       binding.revoked = true;
     if (binding.revoked) return;
-    const savedGrants = binding.viewerReleasePending
-      ? [
-          ...data.grants.filter((grant) => grant.kind === "cdp"),
-          ...(data.viewerReleaseGrants ?? []),
-        ]
-      : data.grants;
+    // Older controllers store grants issued during rollback in the main list.
+    const savedGrants = [...data.grants, ...(data.viewerReleaseGrants ?? [])];
     for (const grant of savedGrants) {
       if (!grant.expiresAt || grant.expiresAt > Date.now())
         issue(
@@ -2856,18 +2852,19 @@ export function validateControllerRecord(data: any) {
     }
   }
   if (
-    data.viewerReleasePreviousToken !== undefined ||
-    data.viewerReleaseGrants !== undefined
-  ) {
-    if (
-      data.viewerReleasePending !== true ||
+    data.viewerReleasePreviousToken !== undefined &&
+    (data.viewerReleasePending !== true ||
       !validWorkerViewerToken(data.viewerReleasePreviousToken) ||
-      data.viewerReleasePreviousToken === data.endpoint.viewerToken ||
+      data.viewerReleasePreviousToken === data.endpoint.viewerToken)
+  )
+    invalid();
+  if (
+    data.viewerReleaseGrants !== undefined &&
+    (data.viewerReleasePending !== true ||
       !Array.isArray(data.viewerReleaseGrants) ||
-      data.viewerReleaseGrants.some((grant) => grant?.kind !== "view")
-    )
-      invalid();
-  }
+      data.viewerReleaseGrants.some((grant) => grant?.kind !== "view"))
+  )
+    invalid();
   const tokens = new Set<string>();
   for (const grant of [...data.grants, ...(data.viewerReleaseGrants ?? [])]) {
     if (
