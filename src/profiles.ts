@@ -247,6 +247,8 @@ export function createProfileArchive({
         throw Error("browser_profile_restore_incompatible");
       const plain = path.join(root, "restore.tar");
       try {
+        // Remove older ciphertext staging before allocating the new file.
+        await fs.rm(path.join(root, "restore.bin"), { force: true });
         if (seed) {
           const measurement = measureArchive(seed.byteSize);
           const decipher = createDecipheriv(
@@ -293,8 +295,6 @@ export function createProfileArchive({
       } catch {
         throw Error("browser_profile_restore_failed");
       } finally {
-        // Older runtimes also staged the ciphertext.
-        await fs.rm(path.join(root, "restore.bin"), { force: true });
         await fs.rm(plain, { force: true });
       }
     },

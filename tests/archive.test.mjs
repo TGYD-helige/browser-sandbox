@@ -172,6 +172,7 @@ test("runtime stages at most one archive copy and cold restores only the same Pr
     await fs.rm(a.journalDir, { recursive: true });
     const seed = { ...result.archive, url: "object-a", key: target.key };
     const b = await entry();
+    await fs.writeFile(path.join(b.journalDir, "restore.bin"), encrypted);
     const mkdir = fs.mkdir.bind(fs);
     const makeDirectory = t.mock.method(fs, "mkdir", async (name, ...options) => {
       if (name === b.profileDir) restoreStagingBytes = await stagedBytes(b.journalDir);
