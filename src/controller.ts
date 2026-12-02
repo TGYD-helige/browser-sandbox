@@ -289,7 +289,7 @@ export async function createController(options: ControllerOptions) {
   }
   function persist(
     binding: ExecutionBinding,
-    mode: "lifecycle" | "recovery-attempt" = "lifecycle",
+    mode: "lifecycle" | "recovery-attempt" | "read-endpoint" = "lifecycle",
   ) {
     if (!journal) return Promise.resolve();
     const savedGrants = [...grants.values()]
@@ -374,7 +374,12 @@ export async function createController(options: ControllerOptions) {
         throw Error("browser_controller_fenced");
       try {
         const record = binding.revision
-          ? await journal.update(binding.executionId, binding.revision, recordData)
+          ? await journal.update(
+              binding.executionId,
+              binding.revision,
+              recordData,
+              mode === "read-endpoint" ? mode : undefined,
+            )
           : await journal.create(binding.executionId, recordData);
         binding.revision = record.revision;
         binding.pendingRecordData = undefined;
@@ -1478,7 +1483,7 @@ export async function createController(options: ControllerOptions) {
       throw Error(binding?.recoveryError ?? "browser_execution_revoked");
     if (request.op === "endpoint") {
       const result = endpoint(binding);
-      await persist(binding);
+      await persist(binding, "read-endpoint");
       return result;
     }
     if (request.op === "access_create" || request.op === "access_create_cdp") {

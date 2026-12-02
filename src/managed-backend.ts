@@ -103,6 +103,7 @@ export interface ExecutionOwnership {
       id: string,
       revision: number,
       data: Record<string, unknown>,
+      purpose?: "read-endpoint",
     ): Promise<ExecutionRecord>;
   };
 }

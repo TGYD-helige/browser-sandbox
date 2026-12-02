@@ -299,6 +299,46 @@ test("an unchanged endpoint reuses its durable shared record after fresh ownersh
   assert.equal((await a.journal.read(id)).revision, before.revision + 2);
 });
 
+test("a storage reconnect rejects a handoff during its durable ownership check", async (t) => {
+  const { b, controller, objects, state } = await unusedController(t);
+  const initialPeer = new AbortController();
+  const profile = { executionId: id, profileId: "reconnect-profile" };
+  await controller.command(
+    { op: "register", ...profile, storage: true },
+    { signal: initialPeer.signal, callback: async () => {} },
+  );
+  initialPeer.abort();
+
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  state.beforeGet = async (path) => {
+    if (!path.includes("/leases/") || !path.endsWith(id)) return;
+    state.beforeGet = undefined;
+    entered.resolve(path);
+    await resume.promise;
+  };
+  const reconnect = controller.command(
+    { op: "storage_attach", ...profile },
+    { signal: new AbortController().signal, callback: async () => {} },
+  );
+  const rejected = assert.rejects(reconnect, /browser_controller_fenced/);
+  rejected.catch(() => {});
+  try {
+    const path = await waitForControl(entered.promise, AbortSignal.timeout(5000));
+    // The outgoing API read has the old snapshot. No watch event has arrived yet.
+    const lease = structuredClone(objects.get(path));
+    lease.spec.holderIdentity = "";
+    lease.metadata.resourceVersion += "-released";
+    objects.set(path, lease);
+    await b.refresh();
+    assert.equal((await b.resolve(id)).epoch, 2);
+  } finally {
+    resume.resolve();
+  }
+  await rejected;
+  assert.equal(controller.bindings.has(id), false);
+});
+
 test("finishing an unused shared execution persists only its terminal record", async (t) => {
   const { a, controller, state } = await unusedController(t);
   await controller.command({ op: "register", executionId: id });
