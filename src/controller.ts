@@ -43,6 +43,7 @@ import type { SessionStatus } from "./session.js";
 import { createWorkerAdmission, type WorkerSlot } from "./worker-admission.js";
 import {
   LEGACY_WORKER_PROTOCOL,
+  previousViewerReleaseIntentToken,
   viewerReleaseIntentToken,
   WORKER_PROTOCOL,
   type WorkerStatus,
@@ -1507,7 +1508,10 @@ export async function createController(options: ControllerOptions) {
         binding.viewerReleasePreviousToken = binding.endpoint.viewerToken;
         binding.endpoint = {
           ...binding.endpoint,
-          viewerToken: viewerReleaseIntentToken(binding.viewerReleasePreviousToken),
+          viewerToken: viewerReleaseIntentToken(
+            binding.viewerReleasePreviousToken,
+            binding.endpoint.cdpUrl,
+          ),
         };
         for (const grant of grants.values()) {
           if (grant.binding !== binding || grant.kind !== "view") continue;
@@ -2050,7 +2054,7 @@ export async function createController(options: ControllerOptions) {
             binding.viewerReleasePreviousToken = current;
             binding.endpoint = {
               ...binding.endpoint,
-              viewerToken: viewerReleaseIntentToken(current),
+              viewerToken: viewerReleaseIntentToken(current, binding.endpoint.cdpUrl),
             };
           } else if (
             binding.endpoint &&
@@ -3015,8 +3019,12 @@ export function validateControllerRecord(data: any) {
       !validWorkerViewerToken(data.viewerReleasePreviousToken) ||
       data.viewerReleasePreviousToken === data.endpoint.viewerToken ||
       (data.viewerReleasePreparing &&
-        viewerReleaseIntentToken(data.viewerReleasePreviousToken) !==
-          data.endpoint.viewerToken))
+        previousViewerReleaseIntentToken(data.viewerReleasePreviousToken) !==
+          data.endpoint.viewerToken &&
+        viewerReleaseIntentToken(
+          data.viewerReleasePreviousToken,
+          data.endpoint.cdpUrl,
+        ) !== data.endpoint.viewerToken))
   )
     invalid();
   if (

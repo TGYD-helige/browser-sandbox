@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -1632,16 +1632,19 @@ test("a legacy worker handshake completes an interrupted release after controlle
   assert.equal(legacy.client.readyState, WebSocket.OPEN);
 });
 
-for (const [managed, loseAck] of [
+for (const [managed, loseAck, resize] of [
   [false, false],
   [true, false],
   [true, true],
+  [false, false, true],
+  [true, true, true],
 ]) {
-  test(`host release ${loseAck ? "fails closed when input acknowledgement is lost" : "waits for accepted viewer input to settle"} (${managed ? "managed" : "standalone"})`, {
+  const operation = resize ? "resize" : "input";
+  test(`host release ${loseAck ? `fails closed when ${operation} acknowledgement is lost` : `waits for accepted viewer ${operation} to settle`} (${managed ? "managed" : "standalone"})`, {
     timeout: 5000,
   }, async (t) => {
     const f = await fixture(t, {}, {}, managed);
-    const access = await f.issue({ control: true });
+    const access = await f.issue({ control: true, resize: !!resize });
     await f.agent(access.cdpUrl);
     const view = await f.viewer(access.viewerUrl);
     await view.wait((message) => message.type === "frame");
@@ -1654,13 +1657,17 @@ for (const [managed, loseAck] of [
     const { generation, targetId, frameRevision } = await view.wait(
       (message) => message.interactive,
     );
-    const input = f.blockBrowserCommand("Input.insertText");
+    const input = f.blockBrowserCommand(
+      resize ? "Emulation.setDeviceMetricsOverride" : "Input.insertText",
+    );
     t.after(input.release);
-    const edit = view.command("input", {
+    const edit = view.command(operation, {
       generation,
       targetId,
       frameRevision,
-      action: { op: "text", text: "fixture" },
+      ...(resize
+        ? { width: 1000, height: 700 }
+        : { action: { op: "text", text: "fixture" } }),
     });
     edit.catch(() => {});
     const chrome = await input.entered;
@@ -1678,6 +1685,95 @@ for (const [managed, loseAck] of [
       assert.equal((await edit).type, "result");
       await f.host(release);
       await f.agent(access.cdpUrl);
+    }
+  });
+}
+
+for (const loseAck of [false, true]) {
+  test(`host handback ${loseAck ? "fails closed on an unconfirmed" : "waits for Chrome to confirm the"} viewport reset`, {
+    timeout: 5000,
+  }, async (t) => {
+    const f = await fixture(t);
+    const access = await f.issue({ control: true, resize: true });
+    await f.agent(access.cdpUrl);
+    const view = await f.viewer(access.viewerUrl);
+    await view.wait((message) => message.type === "frame");
+    await f.host({
+      op: "access_confirm_stopped",
+      executionId: f.executionId,
+      automationStopped: true,
+    });
+    assert.equal((await view.command("acquire")).result.state, "human");
+    const { generation, targetId } = await view.wait((message) => message.interactive);
+    assert.equal(
+      (await view.command("resize", { generation, targetId, width: 1024, height: 768 }))
+        .type,
+      "result",
+    );
+    const clear = f.blockBrowserCommand("Emulation.clearDeviceMetricsOverride");
+    t.after(clear.release);
+    const release = f.host({ op: "takeover_release", executionId: f.executionId });
+    release.catch(() => {});
+    const chrome = await clear.entered;
+    try {
+      await assert.rejects(f.agent(access.cdpUrl), /403/);
+      if (loseAck) chrome.terminate();
+    } finally {
+      clear.release();
+    }
+    if (loseAck) {
+      await assert.rejects(release, /browser_stop_uncertain/);
+      await assert.rejects(f.agent(access.cdpUrl), /403/);
+    } else {
+      assert.equal((await release).state, "automation");
+      await f.agent(access.cdpUrl);
+    }
+  });
+}
+
+for (const loseAck of [false, true]) {
+  test(`resize-only viewer disconnect keeps release fenced until Chrome ${loseAck ? "drops" : "confirms"} the override`, {
+    timeout: 5000,
+  }, async (t) => {
+    const f = await fixture(t);
+    const access = await f.issue({ resize: true });
+    await f.agent(access.cdpUrl);
+    const view = await f.viewer(access.viewerUrl);
+    const { generation } = await view.wait(
+      (message) => message.type === "state" && message.generation,
+    );
+    const { targetId } = await view.wait((message) => message.type === "frame");
+    const resize = f.blockBrowserCommand("Emulation.setDeviceMetricsOverride");
+    t.after(resize.release);
+    view.client.send(
+      JSON.stringify({
+        type: "resize",
+        id: 70,
+        generation,
+        targetId,
+        width: 1024,
+        height: 768,
+      }),
+    );
+    const chrome = await resize.entered;
+    const closed = once(view.client, "close");
+    await f.host({ op: "access_revoke", executionId: f.executionId });
+    await closed;
+    const release = { op: "takeover_release", executionId: f.executionId };
+    await assert.rejects(f.host(release), /browser_control_busy/);
+    if (loseAck) chrome.terminate();
+    resize.release();
+    const deadline = AbortSignal.timeout(1000);
+    for (;;) {
+      try {
+        await f.host(release);
+        assert.equal(loseAck, false);
+        break;
+      } catch (error) {
+        if (loseAck && error.message === "browser_stop_uncertain") break;
+        assert.match(error.message, /browser_control_busy/);
+        await delay(5, undefined, { signal: deadline });
+      }
     }
   });
 }
@@ -1791,9 +1887,16 @@ for (const [rollback, lostPrepare] of [
     f.loseNextViewerPrepareReply(lostPrepare);
     await assert.rejects(f.host(release), /browser_control_disconnected/);
     assert.equal((await connected.command("refresh")).error, "browser_control_busy");
-    const legacy = await f.legacyViewer(f.workerViewerToken(), { control: true });
+    const modern = await f.legacyViewer(f.workerViewerToken(), {
+      viewerId: "a".repeat(64),
+      control: true,
+    });
     assert.equal(
-      (await once(legacy.client, "close", { signal: AbortSignal.timeout(1000) }))[0],
+      (
+        await once(modern.client, "close", {
+          signal: AbortSignal.timeout(1000),
+        })
+      )[0],
       1008,
     );
     const rollbackToken = randomBytes(32).toString("hex");
@@ -1821,6 +1924,73 @@ for (const [rollback, lostPrepare] of [
     assert.deepEqual(await f.host(release), { state: "automation", revoked: true });
     const fresh = await f.viewer((await f.issue()).viewerUrl);
     await fresh.wait((message) => message.type === "state");
+  });
+}
+
+for (const delivery of ["before", "after"]) {
+  test(`rollback viewer completes handback when controller loses prepare ${delivery} delivery`, {
+    timeout: 6000,
+  }, async (t) => {
+    const f = await fixture(
+      t,
+      { automation: { async pause() {}, async resume() {} } },
+      {},
+      true,
+    );
+    const access = await f.issue({ control: true });
+    await f.agent(access.cdpUrl);
+    await f.host({
+      op: "session",
+      executionId: f.executionId,
+      action: "retain",
+      durationMs: 15_000,
+    });
+    const original = f.workerViewerToken();
+    const active = await f.viewer(access.viewerUrl);
+    await active.wait((m) => m.type === "state");
+    await f.host({
+      op: "access_confirm_stopped",
+      executionId: f.executionId,
+      automationStopped: true,
+    });
+    assert.equal((await active.command("acquire")).result.state, "human");
+    f.loseNextViewerPrepareReply(delivery);
+    await assert.rejects(
+      f.host({ op: "takeover_release", executionId: f.executionId }),
+      /browser_control_disconnected/,
+    );
+    const marker = f.workerViewerToken();
+    const previousMarker = createHmac("sha256", original)
+      .update("viewer-release-intent")
+      .digest("hex");
+    const previous = await f.legacyViewer(previousMarker);
+    assert.equal((await once(previous.client, "close"))[0], 1008);
+    const closed = once(active.client, "close");
+    const rollback = await f.legacyViewer(marker);
+    assert.equal(
+      (await rollback.wait((m) => m.type === "state")).control,
+      "automation",
+    );
+    await closed;
+    const stale = await f.legacyViewer(original);
+    assert.equal((await once(stale.client, "close"))[0], 1008);
+    const retry = await f.legacyViewer(marker);
+    await retry.wait((m) => m.type === "state");
+    const grant = randomBytes(32).toString("hex");
+    await f.restartController((record) => {
+      record.data.grants.push({ ...record.data.viewerReleaseGrants[0], token: grant });
+      delete record.data.viewerReleaseGrants;
+      delete record.data.viewerReleasePending;
+      delete record.data.viewerReleasePreparing;
+      delete record.data.viewerReleasePreviousToken;
+      return record;
+    });
+    const restored = await f.viewer(`${f.origin}/view#${grant}`);
+    await restored.wait((m) => m.type === "state");
+    await f.host({ op: "takeover_release", executionId: f.executionId });
+    const retired = await f.legacyViewer(marker);
+    assert.equal((await once(retired.client, "close"))[0], 1008);
+    await f.agent(access.cdpUrl);
   });
 }
 

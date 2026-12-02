@@ -1,26 +1,61 @@
 import { connectCdp } from "./cdp.js";
 import { viewablePage } from "./observation.js";
+import type { Takeover } from "./takeover.js";
 
 /** Emulation is session-scoped: keep the authorized owner's connection until release. */
 export class BrowserViewport {
   closed = false;
   private life = new AbortController();
+  private applying?: Promise<void>;
+  private closing?: Promise<void>;
   private connecting?: ReturnType<typeof connectCdp>;
   private sessions = new Map<string, string>();
-  private stop = () => this.close();
+  private stop = () => {
+    void this.close().catch(() => {});
+  };
   constructor(
     private endpoint: string,
     private signal: AbortSignal,
+    private takeover: Takeover,
   ) {
     signal.addEventListener("abort", this.stop, { once: true });
-    if (signal.aborted) this.close();
+    if (signal.aborted) this.stop();
   }
-  close() {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
     this.closed = true;
     this.signal.removeEventListener("abort", this.stop);
-    this.life.abort();
-    this.sessions.clear();
+    this.closing = (async () => {
+      try {
+        if (this.applying) await this.applying;
+        if (this.signal.aborted || !this.sessions.size) return;
+        const cdp = await this.connecting;
+        await Promise.all(
+          Array.from(this.sessions, async ([targetId, sessionId]) => {
+            try {
+              await cdp.call("Emulation.clearDeviceMetricsOverride", {}, sessionId);
+            } catch (error) {
+              // A closed page no longer has a viewport to restore.
+              if (
+                error instanceof Error &&
+                error.message === "browser_cdp_operation_failed"
+              ) {
+                const { targetInfos } = await cdp.call("Target.getTargets");
+                if (!targetInfos.some((target: any) => target.targetId === targetId))
+                  return;
+              }
+              throw error;
+            }
+          }),
+        );
+      } catch (error) {
+        if (!this.signal.aborted) throw this.takeover.uncertainMutation(error);
+      } finally {
+        this.life.abort();
+        this.sessions.clear();
+      }
+    })();
+    return this.closing;
   }
   async resize(targetId: string, width: number, height: number, signal: AbortSignal) {
     if (
@@ -37,13 +72,16 @@ export class BrowserViewport {
     if (this.closed) throw Error("browser_view_lost");
     signal.addEventListener("abort", this.stop, { once: true });
     try {
-      this.connecting ??= connectCdp(this.endpoint, this.life.signal)
+      this.connecting ??= connectCdp(
+        this.endpoint,
+        AbortSignal.any([this.signal, this.life.signal]),
+      )
         .then((cdp) => {
           cdp.closed.then(this.stop);
           return cdp;
         })
         .catch((error) => {
-          this.close();
+          this.stop();
           throw error;
         });
       const cdp = await this.connecting;
@@ -64,13 +102,22 @@ export class BrowserViewport {
           targetId,
           flatten: true,
         }));
-        this.sessions.set(targetId, sessionId);
       }
-      await cdp.call(
-        "Emulation.setDeviceMetricsOverride",
-        { width, height, deviceScaleFactor: 1, mobile: false },
-        sessionId,
+      if (this.closed) throw Error("browser_view_lost");
+      this.sessions.set(targetId, sessionId);
+      // Once sent, keep the session alive until Chrome replies, even if the viewer disconnects.
+      this.applying = this.takeover.confirmMutation(signal, () =>
+        cdp.call(
+          "Emulation.setDeviceMetricsOverride",
+          { width, height, deviceScaleFactor: 1, mobile: false },
+          sessionId,
+        ),
       );
+      try {
+        await this.applying;
+      } finally {
+        this.applying = undefined;
+      }
       signal.throwIfAborted();
       return { targetId, width, height };
     } finally {

@@ -11,7 +11,7 @@ export class Takeover {
   private actorId = "";
   private leaseId = "";
   private expiresAt = 0;
-  private uncertainReason?: "expired" | "stopped" | "stop" | "input";
+  private uncertainReason?: "expired" | "stopped" | "stop" | "mutation";
   private origin?: string;
   private targetId?: string;
   private lastRelease?: {
@@ -37,6 +37,27 @@ export class Takeover {
     this.frame = undefined;
   }
 
+  async confirmMutation(signal: AbortSignal | undefined, send: () => Promise<unknown>) {
+    signal?.throwIfAborted();
+    try {
+      await send();
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        ["browser_cdp_closed", "browser_cdp_timeout"].includes(error.message)
+      ) {
+        throw this.uncertainMutation(error);
+      }
+      throw error;
+    }
+  }
+
+  uncertainMutation(cause: unknown) {
+    this.state = "uncertain";
+    this.uncertainReason = "mutation";
+    return Error("browser_stop_uncertain", { cause });
+  }
+
   private expireLease() {
     if (this.state === "human" && Date.now() >= this.expiresAt) {
       this.state = "uncertain";
@@ -50,7 +71,7 @@ export class Takeover {
       return { epoch: this.epoch, targetId: this.targetId };
   }
 
-  releaseFromHost() {
+  assertHostReleaseAllowed() {
     this.expireLease();
     if (this.state === "automation") return;
     if (this.state === "stopping") throw Error("browser_control_busy");
@@ -60,6 +81,11 @@ export class Takeover {
       this.uncertainReason !== "stopped"
     )
       throw Error("browser_stop_uncertain");
+  }
+
+  releaseFromHost() {
+    this.assertHostReleaseAllowed();
+    if (this.state === "automation") return;
     this.epoch = randomUUID();
     this.state = "automation";
     this.expiresAt = 0;
@@ -138,7 +164,7 @@ export class Takeover {
         ...(await this.page(signal, targetId)),
       };
     }
-    if (this.uncertainReason === "stop" || this.uncertainReason === "input")
+    if (this.uncertainReason === "stop" || this.uncertainReason === "mutation")
       throw Error("browser_stop_uncertain");
     if (request.op === "acquire") {
       if (
@@ -368,22 +394,8 @@ export class Takeover {
       )
         throw Error("browser_frame_stale");
       this.frame = undefined;
-      const input = async (...args: Parameters<typeof cdp.call>) => {
-        signal?.throwIfAborted();
-        try {
-          await cdp.call(...args);
-        } catch (error) {
-          if (
-            error instanceof Error &&
-            ["browser_cdp_closed", "browser_cdp_timeout"].includes(error.message)
-          ) {
-            this.state = "uncertain";
-            this.uncertainReason = "input";
-            throw Error("browser_stop_uncertain", { cause: error });
-          }
-          throw error;
-        }
-      };
+      const input = (...args: Parameters<typeof cdp.call>) =>
+        this.confirmMutation(signal, () => cdp.call(...args));
       if (
         ["pointer", "scroll"].includes(request.op) &&
         Number.isFinite(request.x) &&

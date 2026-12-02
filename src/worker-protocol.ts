@@ -6,8 +6,15 @@ import type { ControlState } from "./takeover.js";
 export const LEGACY_WORKER_PROTOCOL = "browser-sandbox.worker/v1";
 export const WORKER_PROTOCOL = "browser-sandbox.worker/v2";
 
-/** A journal reference recognizable by the worker but invalid for viewer authentication. */
-export function viewerReleaseIntentToken(current: string) {
+/** Only the controller and worker hold both private execution references. */
+export function viewerReleaseIntentToken(current: string, cdpReference: string) {
+  const cdpToken = cdpReference.slice(cdpReference.lastIndexOf("/") + 1);
+  return createHmac("sha256", cdpToken)
+    .update(`viewer-release-intent:${current}`)
+    .digest("hex");
+}
+/** Pre-upgrade journals used this marker only for private status reconciliation. */
+export function previousViewerReleaseIntentToken(current: string) {
   return createHmac("sha256", current).update("viewer-release-intent").digest("hex");
 }
 export interface WorkerStatus {
