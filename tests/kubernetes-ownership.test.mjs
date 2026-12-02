@@ -267,6 +267,7 @@ async function unusedController(t) {
   const f = await fixture(t);
   const controller = await createController({
     ownership: f.a,
+    port: 0,
     peerPort: f.ports[0],
     reconciliationMs: 60000,
     backend: {
