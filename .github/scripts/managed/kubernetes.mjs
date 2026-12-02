@@ -293,12 +293,19 @@ const benchmarkColdStart = async (node, startupProbe = false, count = 10) => {
       );
       const probe = logs.worker_probe_succeeded;
       const launch = logs.browser_launch_succeeded;
+      const runtimeReady = logs.worker_ready;
+      const runtimeReadyToControllerReadyMs = controllerReady.time - runtimeReady.time;
       const sample = {
         ...clientTiming,
         registrationToFirstCdpMs: clientTiming.registrationMs + clientTiming.coldCdpMs,
         podToContainerMs: started - created,
         containerToPodReadyMs: ready - started,
-        workerStartupMs: logs.worker_ready.durationMs,
+        workerStartupMs: runtimeReady.durationMs,
+        storageEgressResolutionMs: runtimeReady.storageEgressResolutionMs,
+        networkPolicyInstallMs: runtimeReady.networkPolicyInstallMs,
+        browserlessImportMs: runtimeReady.browserlessImportMs,
+        browserlessStartMs: runtimeReady.browserlessStartMs,
+        gatewayStartMs: runtimeReady.gatewayStartMs,
         probeMs: startupProbe ? probe.durationMs : launch.executionRendererProbeMs,
         startupRendererProbeMs: startupProbe ? probe.rendererProbeMs : 0,
         probeCleanupMs: startupProbe ? probe.probeCleanupMs : null,
@@ -308,7 +315,14 @@ const benchmarkColdStart = async (node, startupProbe = false, count = 10) => {
         executionRendererProbeMs: launch.executionRendererProbeMs,
         browserlessHandshakeMs: launch.browserlessHandshakeMs,
         controllerReadyMs: controllerReady.elapsedMs,
-        runtimeReadyToControllerReadyMs: controllerReady.time - logs.worker_ready.time,
+        startingPersistMs: controllerReady.startingPersistMs,
+        backendReadyMs: controllerReady.backendReadyMs,
+        backendReadyToPublishMs: controllerReady.backendReadyToPublishMs,
+        runtimeReadyToBackendReadyMs:
+          runtimeReadyToControllerReadyMs - controllerReady.backendReadyToPublishMs,
+        workerRegisterMs: controllerReady.workerRegisterMs,
+        publishReadyMs: controllerReady.publishReadyMs,
+        runtimeReadyToControllerReadyMs,
         preparationMs: launch.preparationMs,
         profileAcquireMs: launch.profileAcquireMs,
         profileRestoreMs: launch.profileRestoreMs,

@@ -17,8 +17,11 @@ else if (role === "worker") {
       throw Error("browser_identity_invalid");
     process.env.CONCURRENT = "1";
     process.env.QUEUED = "0";
-    await import("./local-main.js");
-    logWorkerLifecycle("worker_ready", { durationMs: performance.now() - started });
+    const { workerStartupTimings } = await import("./local-main.js");
+    logWorkerLifecycle("worker_ready", {
+      durationMs: performance.now() - started,
+      ...workerStartupTimings,
+    });
   } catch (error) {
     const code =
       error instanceof Error && /^browser_[a-z_]{1,100}$/.test(error.message)

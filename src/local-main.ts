@@ -22,13 +22,17 @@ const workerExecutionId =
 const probeAtStartup = !workerExecutionId;
 if (process.env.PORT !== "3001") throw Error("browser_internal_port_invalid");
 if (process.getuid() !== 0) throw Error("browser_provider_identity_required");
-installBrowserNetworkPolicy();
-if (process.argv[2] === "worker")
-  installWorkerNetworkPolicy(undefined, undefined, await storageDestinations());
+const resolveStarted = performance.now();
+const storage = workerExecutionId ? await storageDestinations() : [];
+const policyStarted = performance.now();
+if (workerExecutionId) installWorkerNetworkPolicy(undefined, undefined, storage);
+else installBrowserNetworkPolicy();
+const policyFinished = performance.now();
 const [major, minor] = release().split(".").map(Number);
 if (major < 4 || (major === 4 && minor < 8)) throw Error("browser_kernel_unsupported");
 // Set before loading Browserless: the secret never enters execution environments.
 process.env.TOKEN = randomBytes(32).toString("hex");
+const importStarted = performance.now();
 const {
   Browserless,
   BrowserManager,
@@ -40,6 +44,7 @@ const {
   Monitoring,
   WebHooks,
 } = await import(process.env.APP_DIR + "/build/exports.js");
+const importFinished = performance.now();
 const require = createRequire(import.meta.url);
 const WebSocket = require("ws"),
   WebSocketServer = WebSocket.WebSocketServer;
@@ -80,12 +85,15 @@ const backend = new Browserless({
   monitoring,
   webhooks,
 });
+const browserlessStarted = performance.now();
 await backend.start();
+const browserlessFinished = performance.now();
 const healthUrl = new URL("/active", base);
 healthUrl.searchParams.set("token", process.env.TOKEN);
 let verified = false;
 let controllerPeer: ControlPeer;
 let controllerAutomation = false;
+const gatewayStarted = performance.now();
 const gateway = await createGateway({
   workerExecutionId,
   WebSocket,
@@ -121,6 +129,7 @@ const gateway = await createGateway({
         }
       : undefined,
 });
+const gatewayFinished = performance.now();
 if (probeAtStartup) {
   const probeStarted = performance.now();
   try {
@@ -187,6 +196,13 @@ const networkControl = workerExecutionId
     })
   : undefined;
 verified = true;
+export const workerStartupTimings = {
+  storageEgressResolutionMs: policyStarted - resolveStarted,
+  networkPolicyInstallMs: policyFinished - policyStarted,
+  browserlessImportMs: importFinished - importStarted,
+  browserlessStartMs: browserlessFinished - browserlessStarted,
+  gatewayStartMs: gatewayFinished - gatewayStarted,
+};
 for (const signal of ["SIGINT", "SIGTERM"])
   process.once(signal, async () => {
     try {
