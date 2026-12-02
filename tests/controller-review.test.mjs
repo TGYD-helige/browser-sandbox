@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import WebSocket, { WebSocketServer } from "ws";
@@ -71,6 +72,7 @@ async function fixture(t, options = {}) {
   return {
     controller,
     executionId,
+    wsEndpoint,
     url: wsEndpoint.replace("ws:", "http:") + "/files/test.txt",
   };
 }
@@ -95,6 +97,42 @@ test("only the separate host listener accepts host control and retains its authe
   assert(endpoint.wsEndpoint.startsWith(controller.origin.replace("http:", "ws:")));
   assert.equal(authenticated, 1);
 });
+
+for (const listener of ["agent", "host"])
+  test(`a TCP reset during ${listener} upgrade authorization leaves the controller available`, {
+    timeout: 5000,
+  }, async (t) => {
+    const entered = barrier();
+    const release = barrier();
+    let client;
+    t.after(() => {
+      client?.destroy();
+      release.resolve();
+    });
+    const authorize = async (request) => {
+      const closed = new Promise((resolve) => request.socket.once("close", resolve));
+      entered.resolve({ closed });
+      await release.promise;
+    };
+    const { controller, wsEndpoint } = await fixture(t, {
+      authorizeAccess: async (_id, request) => authorize(request),
+      authenticateHost: authorize,
+    });
+    const endpoint = new URL(
+      listener === "agent" ? wsEndpoint : `${controller.controlOrigin}/host`,
+    );
+    client = connect(Number(endpoint.port), endpoint.hostname);
+    await once(client, "connect");
+    client.write(
+      `GET ${endpoint.pathname} HTTP/1.1\r\nHost: ${endpoint.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
+    );
+    const { closed } = await entered.promise;
+    client.resetAndDestroy();
+    await closed;
+    release.resolve();
+
+    assert.equal((await fetch(`${controller.origin}/health`)).status, 204);
+  });
 
 test("one cancelled waiter cannot cancel another browser creation waiter", async (t) => {
   const entered = barrier(),

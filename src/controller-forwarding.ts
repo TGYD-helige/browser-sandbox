@@ -18,6 +18,8 @@ export function forwardControllerRequest(
   // URL normalization must never turn an agent execution route into trusted peer control.
   if (target.origin !== origin || target.pathname !== req.url.split("?")[0])
     throw Error("browser_access_denied");
+  if (!("writeHead" in destination))
+    destination.on("error", () => destination.destroy());
   const auth = /^\/execution\/(?:[a-f0-9-]{36}\/)?[a-f0-9]{64}\/auth$/.test(
     target.pathname,
   );
@@ -70,8 +72,13 @@ export function forwardControllerRequest(
     pipeline(response, destination, cleanup);
   });
   upstream.once("upgrade", (response, socket, upstreamHead) => {
+    socket.on("error", () => socket.destroy());
     // The request deadline covers the handshake; an established CDP session has its own lifetime.
     cleanup();
+    if (destination.destroyed) {
+      socket.destroy();
+      return;
+    }
     destination.write(
       `HTTP/1.1 101 Switching Protocols\r\n${rawHeaders(response)}\r\n\r\n`,
     );

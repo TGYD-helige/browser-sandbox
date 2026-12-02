@@ -232,22 +232,19 @@ async function fixture(t, { relist = false, ...extra } = {}) {
     ports.push(listener.address().port);
     await new Promise((resolve) => listener.close(resolve));
   }
-  const a = await createKubernetesOwnership({
-    ...options,
-    replica: "a",
-    peerOrigin: `http://127.0.0.1:${ports[0]}`,
-  });
-  const b = await createKubernetesOwnership({
-    ...options,
-    replica: "b",
-    peerOrigin: `http://127.0.0.1:${ports[1]}`,
-  });
-  cleanups.push(async () => {
-    await a.close();
-    await b.close();
-  });
-  // Exercise the full relist and orphan scan on every reconciliation.
-  if (relist) a.needsRelist = b.needsRelist = () => true;
+  async function createReplica(replica, port) {
+    const ownership = await createKubernetesOwnership({
+      ...options,
+      replica,
+      peerOrigin: `http://127.0.0.1:${port}`,
+    });
+    cleanups.push(() => ownership.close());
+    // Exercise the full relist and orphan scan on every reconciliation.
+    if (relist) ownership.needsRelist = () => true;
+    return ownership;
+  }
+  const a = await createReplica("a", ports[0]);
+  const b = await createReplica("b", ports[1]);
   return {
     a,
     b,
@@ -256,6 +253,7 @@ async function fixture(t, { relist = false, ...extra } = {}) {
     state,
     ports,
     cleanups,
+    createReplica,
     apiServer: options.apiServer,
     advance: (ms) => {
       now += ms;
@@ -264,6 +262,72 @@ async function fixture(t, { relist = false, ...extra } = {}) {
 }
 const id = "11111111-1111-4111-8111-111111111111";
 const other = "22222222-2222-4222-8222-222222222222";
+
+for (const stage of ["startup Lease scan", "startup orphan scan", "reconciliation"]) {
+  test(`a restarted replica skips a fenced execution during ${stage}`, {
+    timeout: 5000,
+  }, async (t) => {
+    const { a, createReplica, ports, cleanups, advance } = await fixture(t, {
+      relist: true,
+    });
+    async function leaveLeaseBehind() {
+      await a.resolve(id, true);
+      await a.close();
+    }
+    if (stage === "startup Lease scan") await leaveLeaseBehind();
+    const restarted = await createReplica("a", ports[0]);
+    const workers = new Map(
+      [id, other].map((executionId) => [
+        executionId,
+        {
+          executionId,
+          incarnation: executionId,
+          id: `${executionId}/pod-uid`,
+          infrastructureOnly: true,
+        },
+      ]),
+    );
+    let discover = stage !== "reconciliation";
+    let leaveDuringDiscovery = stage !== "startup Lease scan";
+    const controller = await createController({
+      ownership: restarted,
+      peerPort: ports[0],
+      port: 0,
+      reconciliationMs: 60000,
+      backend: {
+        async list() {
+          if (!discover) return [];
+          if (leaveDuringDiscovery) {
+            leaveDuringDiscovery = false;
+            await leaveLeaseBehind();
+          }
+          return [...workers.values()];
+        },
+        create: async () => assert.fail("unexpected create"),
+        async remove(worker) {
+          assert.ok(restarted.owns(worker.executionId));
+          if (worker.executionId === id) assert.equal(restarted.epoch(id), 2);
+          workers.delete(worker.executionId);
+        },
+      },
+    });
+    cleanups.unshift(() => controller.stop({ finalize: false }));
+    if (!discover) {
+      discover = true;
+      await controller.reconcile();
+    }
+    assert.equal(restarted.owns(id), false);
+    assert.equal(restarted.lookup(id)?.epoch, 1);
+    assert.equal(controller.bindings.has(id), false);
+    assert.equal(workers.has(id), true);
+    assert.ok(controller.bindings.has(other) || !workers.has(other));
+
+    advance(15001);
+    await controller.reconcile();
+    assert.equal(restarted.lookup(id)?.epoch, 2);
+    assert.equal(workers.has(id), false);
+  });
+}
 
 test("conditional ownership selects one replica and fences old journal and Profile writes after takeover", async (t) => {
   const { a, b, advance } = await fixture(t);
@@ -3022,7 +3086,7 @@ test("orphan recovery releases its binding and admission slot when ownership is 
   await b.resolve(id);
   await a.refresh();
   resume.resolve();
-  await recovering.catch(() => {});
+  await recovering;
   assert.equal(c.bindings.has(id), false);
   assert.equal(c.capacity().workers, 0);
   assert(closed > 0);
