@@ -2088,7 +2088,7 @@ test("remote Profile cleanup requires runtime upload and explicit host publicati
   }
 });
 
-test("parallel socket registrations reserve distinct Chrome debug ports", async () => {
+test("parallel socket registrations reserve distinct Chrome debug ports and reuse released ports", async () => {
   const f = await fixture(async () => {
     throw Error("registration must not launch Chrome");
   });
@@ -2103,14 +2103,19 @@ test("parallel socket registrations reserve distinct Chrome debug ports", async 
         }),
       ),
     );
-    const owners = await Promise.all(
-      ids.map(async (id) =>
-        JSON.parse(await readFile(join(f.root, "data", id, "owner.json"), "utf8")),
-      ),
-    );
-    assert.notEqual(owners[0].debugPort, owners[1].debugPort);
+    const owner = async (id) =>
+      JSON.parse(await readFile(join(f.root, "data", id, "owner.json"), "utf8"));
+    const owners = await Promise.all(ids.map(owner));
+    assert.deepEqual(owners.map(({ debugPort }) => debugPort).sort(), [42000, 42001]);
+    const release = ids[owners.findIndex(({ debugPort }) => debugPort === 42000)];
+    await hostRequest(path, { op: "finish", executionId: release });
+    const next = randomUUID();
+    await hostRequest(path, { op: "register", executionId: next, executorUid: 100003 });
+    assert.equal((await owner(next)).debugPort, 42000);
     await Promise.all(
-      ids.map((executionId) => hostRequest(path, { op: "finish", executionId })),
+      [next, ...ids.filter((id) => id !== release)].map((executionId) =>
+        hostRequest(path, { op: "finish", executionId }),
+      ),
     );
   } finally {
     await f.stop();
