@@ -1888,6 +1888,53 @@ test("a separate viewer acquires control only after revoked presentation cleanup
   await f.agent(observer.cdpUrl);
 });
 
+test("a managed presentation disconnect during another viewer's acquire cannot fence the execution", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  const sizing = await f.issue({ resize: true });
+  await f.agent(sizing.cdpUrl);
+  const view = await f.viewer(sizing.viewerUrl);
+  const { generation } = await view.wait(
+    (message) => message.type === "state" && message.generation,
+  );
+  const { targetId } = await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (await view.command("resize", { generation, targetId, width: 1000, height: 700 }))
+      .type,
+    "result",
+  );
+  const handoff = await f.issue({ control: true, actorId: "separate-viewer" });
+  const control = await f.viewer(handoff.viewerUrl);
+  await control.wait((message) => message.type === "frame");
+  await f.host({
+    op: "access_confirm_stopped",
+    executionId: f.executionId,
+    automationStopped: true,
+  });
+  const stop = f.blockBrowserCommand("Page.stopLoading");
+  t.after(stop.release);
+  const acquire = control.command("acquire");
+  acquire.catch(() => {});
+  await stop.entered;
+  const clear = f.blockBrowserCommand("Emulation.clearDeviceMetricsOverride");
+  t.after(clear.release);
+  view.client.close();
+  const chrome = await clear.entered;
+  const closed = once(chrome, "close", { signal: AbortSignal.timeout(1000) });
+  chrome.terminate();
+  await closed;
+  clear.release();
+  stop.release();
+  const granted = await acquire;
+  assert.equal(granted.result?.state, "human", granted.error);
+  assert.equal(
+    (await f.host({ op: "takeover_release", executionId: f.executionId })).state,
+    "automation",
+  );
+  await f.agent(handoff.cdpUrl);
+});
+
 test("a lost resize-only reset leaves automation and replacement sizing usable", {
   timeout: 5000,
 }, async (t) => {
@@ -2146,6 +2193,44 @@ for (const delivery of ["before", "after", "release"]) {
     await f.agent(access.cdpUrl);
   });
 }
+
+test("authentication arriving during viewport cleanup cannot turn handback into a busy rejection", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  const access = await f.issue({ resize: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  const { generation } = await view.wait(
+    (message) => message.type === "state" && message.generation,
+  );
+  const { targetId } = await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (await view.command("resize", { generation, targetId, width: 1024, height: 768 }))
+      .type,
+    "result",
+  );
+  const clear = f.blockBrowserCommand("Emulation.clearDeviceMetricsOverride");
+  t.after(clear.release);
+  const release = f.host({ op: "takeover_release", executionId: f.executionId });
+  release.catch(() => {});
+  await clear.entered;
+  const closed = once(view.client, "close");
+  try {
+    const auth = await browserAuthRequest(
+      access.cdpUrl,
+      authSpec,
+      AbortSignal.timeout(1500),
+    );
+    assert.equal(auth.status, "unavailable");
+    assert.equal(auth.controlReleased, false);
+  } finally {
+    clear.release();
+  }
+  assert.equal((await release).state, "automation");
+  await closed;
+  await f.agent(access.cdpUrl);
+});
 
 for (const managed of [false, true]) {
   test(`host release during scoped authentication preserves the ${managed ? "managed" : "standalone"} viewer`, {

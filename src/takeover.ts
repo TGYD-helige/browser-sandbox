@@ -20,6 +20,7 @@ export class Takeover {
     epoch: string;
     result: any;
   };
+  private viewportRevision = 0;
   private frame?: { revision: string; generation: string; capturedAt: number };
   constructor(
     private endpoint: string,
@@ -34,13 +35,14 @@ export class Takeover {
   }
 
   invalidateFrame() {
+    this.viewportRevision++;
     this.frame = undefined;
   }
 
   async confirmMutation(
     signal: AbortSignal | undefined,
     send: () => Promise<unknown>,
-    presentationWhileAutomating = false,
+    presentationOnly = false,
   ) {
     signal?.throwIfAborted();
     this.checkMutation();
@@ -52,15 +54,14 @@ export class Takeover {
         error instanceof Error &&
         ["browser_cdp_closed", "browser_cdp_timeout"].includes(error.message)
       ) {
-        throw this.uncertainMutation(error, presentationWhileAutomating);
+        throw this.uncertainMutation(error, presentationOnly);
       }
       throw error;
     }
   }
 
-  uncertainMutation(cause: unknown, presentationWhileAutomating = false) {
-    if (presentationWhileAutomating && this.state === "automation")
-      return Error("browser_view_lost", { cause });
+  uncertainMutation(cause: unknown, presentationOnly = false) {
+    if (presentationOnly) return Error("browser_view_lost", { cause });
 
     this.state = "uncertain";
     this.uncertainReason = "mutation";
@@ -366,6 +367,7 @@ export class Takeover {
         cdp.close();
       }
     }
+    const viewportRevision = this.viewportRevision;
     const cdp = await this.connect(this.endpoint, signal);
     try {
       const { targetInfos } = await cdp.call("Target.getTargets");
@@ -396,17 +398,21 @@ export class Takeover {
           { format: "jpeg", quality: 70 },
           sessionId,
         );
-        if (before !== (await generation())) throw Error("browser_frame_stale");
-        this.frame = {
-          revision: randomUUID(),
-          generation: before,
-          capturedAt: Date.now(),
-        };
         const { cssVisualViewport } = await cdp.call(
           "Page.getLayoutMetrics",
           {},
           sessionId,
         );
+        if (
+          before !== (await generation()) ||
+          this.viewportRevision !== viewportRevision
+        )
+          throw Error("browser_frame_stale");
+        this.frame = {
+          revision: randomUUID(),
+          generation: before,
+          capturedAt: Date.now(),
+        };
         return {
           data,
           frameRevision: this.frame.revision,
@@ -425,8 +431,13 @@ export class Takeover {
       )
         throw Error("browser_frame_stale");
       this.frame = undefined;
-      const input = (...args: Parameters<typeof cdp.call>) =>
-        this.confirmMutation(signal, () => cdp.call(...args));
+      let inputStarted = false;
+      const input = (...args: Parameters<typeof cdp.call>) => {
+        if (!inputStarted && this.viewportRevision !== viewportRevision)
+          throw Error("browser_frame_stale");
+        inputStarted = true;
+        return this.confirmMutation(signal, () => cdp.call(...args));
+      };
       if (
         ["pointer", "scroll"].includes(request.op) &&
         Number.isFinite(request.x) &&

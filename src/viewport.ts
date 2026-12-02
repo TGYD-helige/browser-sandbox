@@ -6,6 +6,7 @@ import type { Takeover } from "./takeover.js";
 export class BrowserViewport {
   closed = false;
   private life = new AbortController();
+  private humanSized = false;
   private applying?: Promise<void>;
   private closing?: Promise<void>;
   private connecting?: ReturnType<typeof connectCdp>;
@@ -21,10 +22,12 @@ export class BrowserViewport {
     signal.addEventListener("abort", this.stop, { once: true });
     if (signal.aborted) this.stop();
   }
-  close(): Promise<void> {
+  close(forHostHandback = false): Promise<void> {
     if (this.closing) return this.closing;
-    const automationOwned = this.takeover.state === "automation";
+    const presentationOnly =
+      this.takeover.state === "automation" || (!this.humanSized && !forHostHandback);
     this.closed = true;
+    this.takeover.invalidateFrame();
     this.signal.removeEventListener("abort", this.stop);
     this.closing = (async () => {
       try {
@@ -65,10 +68,8 @@ export class BrowserViewport {
           }),
         );
       } catch (error) {
-        if (!this.signal.aborted) {
-          const failure = this.takeover.uncertainMutation(error, automationOwned);
-          if (failure.message !== "browser_view_lost") throw failure;
-        }
+        if (!this.signal.aborted && !presentationOnly)
+          throw this.takeover.uncertainMutation(error);
       } finally {
         this.life.abort();
         this.sessions.clear();
@@ -125,6 +126,8 @@ export class BrowserViewport {
       if (this.closed) throw Error("browser_view_lost");
       this.sessions.set(targetId, sessionId);
       // Once sent, keep the session alive until Chrome replies, even if the viewer disconnects.
+      const presentationOnly = this.takeover.state === "automation";
+      if (!presentationOnly) this.humanSized = true;
       this.applying = this.takeover.confirmMutation(
         signal,
         () =>
@@ -133,7 +136,7 @@ export class BrowserViewport {
             { width, height, deviceScaleFactor: 1, mobile: false },
             sessionId,
           ),
-        this.takeover.state === "automation",
+        presentationOnly,
       );
       try {
         await this.applying;

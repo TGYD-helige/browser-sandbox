@@ -421,7 +421,7 @@ export async function createExecutions({
       const viewport = entry.viewport;
       if (viewport) {
         entry.takeover?.assertHostReleaseAllowed();
-        await viewport.close();
+        await viewport.close(true);
         if (viewport !== entry.viewport || entry.revoked)
           fail("browser_execution_revoked");
         if (entry.authPending) fail("browser_control_busy");
@@ -785,7 +785,6 @@ export async function createExecutions({
       if (entry.viewportOwner !== ownerId) return;
       void entry.viewport?.close().catch(() => {});
       entry.viewportOwner = undefined;
-      entry.takeover?.invalidateFrame();
     },
     async observe(entry: Execution, signal: AbortSignal) {
       if (entry.revoked || !entry.starting) return null;

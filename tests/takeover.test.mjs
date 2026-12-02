@@ -457,6 +457,75 @@ for (const [op, fail] of [
   });
 }
 
+for (const boundary of [
+  "Page.captureScreenshot",
+  "Page.getLayoutMetrics",
+  "Input.dispatchMouseEvent",
+]) {
+  test(`viewport invalidation during ${boundary} preserves interactive frame ordering`, {
+    timeout: 2000,
+  }, async (t) => {
+    const b = browser();
+    const entered = Promise.withResolvers();
+    const unblock = Promise.withResolvers();
+    t.after(unblock.resolve);
+    let armed = false;
+    const control = new Takeover(
+      "ws://unused",
+      async () => {},
+      async () => {
+        const cdp = await b.connect();
+        return {
+          ...cdp,
+          async call(method, params) {
+            if (armed && method === boundary) {
+              armed = false;
+              entered.resolve();
+              await unblock.promise;
+            }
+            return cdp.call(method, params);
+          },
+        };
+      },
+    );
+    const identity = { actorId: "human", leaseId: "lease" };
+    const lease = await control.command({
+      op: "acquire",
+      ...identity,
+      automationStopped: true,
+    });
+    const frame = {
+      op: "frame",
+      ...identity,
+      epoch: lease.epoch,
+      targetId: lease.targetId,
+    };
+    let action = frame;
+    if (boundary !== "Page.captureScreenshot")
+      action = {
+        ...frame,
+        ...(await control.command(frame)),
+        op: "pointer",
+        x: 10,
+        y: 10,
+      };
+    armed = true;
+    const result = control.command(action);
+    await entered.promise;
+    control.invalidateFrame();
+    unblock.resolve();
+    if (boundary === "Input.dispatchMouseEvent") await result;
+    else await assert.rejects(result, /browser_frame_stale/);
+    assert.deepEqual(
+      b.calls
+        .filter((call) => call.method === "Input.dispatchMouseEvent")
+        .map((call) => call.params.type),
+      boundary === "Input.dispatchMouseEvent" ? ["mousePressed", "mouseReleased"] : [],
+    );
+    assert.ok((await control.command(frame)).frameRevision);
+  });
+}
+
 test("same-origin JSON readback fences automation and rejects cross-origin or credentialed URLs", async () => {
   const b = browser();
   const control = new Takeover("ws://unused", async () => {}, b.connect);
