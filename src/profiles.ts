@@ -247,9 +247,10 @@ export function createProfileArchive({
         throw Error("browser_profile_restore_incompatible");
       const plain = path.join(root, "restore.tar");
       try {
-        // Remove older ciphertext staging before allocating the new file.
+        // Remove staging from an interrupted restore before allocating the new file.
         await fs.rm(path.join(root, "restore.bin"), { force: true });
         if (seed) {
+          await fs.rm(plain, { force: true });
           const measurement = measureArchive(seed.byteSize);
           const decipher = createDecipheriv(
             "aes-256-gcm",
