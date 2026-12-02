@@ -162,6 +162,7 @@ export function createNetworkHostControl({
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   const upgrade = async (request, socket, head) => {
     if (request.url !== "/host") return;
+    socket.on("error", () => socket.destroy());
     try {
       await authenticateHost(request);
       if (socket.destroyed) return;

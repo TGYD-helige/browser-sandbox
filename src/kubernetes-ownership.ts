@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { type ExecutionRecord, isExecutionRecord } from "./execution-journal.js";
 import {
   createKubernetesClient,
@@ -213,6 +214,31 @@ export async function createKubernetesOwnership(
       caller?.throwIfAborted();
       if (!absent(error)) throw error;
     });
+  type LeaseFence = Pick<LocalOwner, "uid" | "epoch">;
+  const readMatchingLease = async (
+    id: string,
+    fence: LeaseFence,
+    caller?: AbortSignal,
+  ) => {
+    const remaining = await get(`${leases}/${name(id)}`, caller);
+    const owner = remaining && observe(remaining);
+    if (!owner) evict(id, fence.uid);
+    if (
+      owner?.uid === fence.uid &&
+      owner.epoch === fence.epoch &&
+      owner.replica === options.replica
+    )
+      return remaining;
+  };
+  const rethrowOwnedMutationError =
+    (id: string, fence: LeaseFence, caller?: AbortSignal) => async (error: unknown) => {
+      if (
+        (conflict(error) || absent(error)) &&
+        !(await readMatchingLease(id, fence, caller))
+      )
+        throw Error("browser_controller_fenced", { cause: error });
+      throw error;
+    };
   const readOwnedLease = async (id: string, local = owned.get(id)) => {
     const lease =
       local &&
@@ -458,8 +484,19 @@ export async function createKubernetesOwnership(
             try {
               await deleteExecutionLease(id, lease.metadata);
             } catch (cleanup) {
+              const failures = [error, cleanup];
+              if (conflict(cleanup)) {
+                // A newer owner can claim the Lease before the conditional delete.
+                let moved = false;
+                try {
+                  moved = !(await readMatchingLease(id, local));
+                } catch (verification) {
+                  failures.push(verification);
+                }
+                if (moved) throw error;
+              }
               throw Error("browser_registration_cleanup_unconfirmed", {
-                cause: new AggregateError([error, cleanup]),
+                cause: new AggregateError(failures),
               });
             }
           }
@@ -482,6 +519,42 @@ export async function createKubernetesOwnership(
       throw Error("browser_controller_fenced");
     }
     return { lease, secret, record, local };
+  };
+  const renewedLease = (previous: any, current: any) =>
+    current.metadata.resourceVersion !== previous.metadata.resourceVersion &&
+    current.spec.renewTime !== previous.spec.renewTime &&
+    isDeepStrictEqual(current.metadata.annotations, previous.metadata.annotations) &&
+    isDeepStrictEqual(current.spec, {
+      ...previous.spec,
+      renewTime: current.spec.renewTime,
+    });
+  const mutateExecutionLease = async <T>(
+    record: ExecutionRecord,
+    local: LocalOwner,
+    lease: any,
+    mutate: (lease: any) => Promise<T>,
+  ): Promise<T> => {
+    const id = record.executionId;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await mutate(lease);
+      } catch (error) {
+        if (!conflict(error)) return rethrowOwnedMutationError(id, local)(error);
+        const current = await readMatchingLease(id, local);
+        if (!current) throw Error("browser_controller_fenced", { cause: error });
+        if (!renewedLease(lease, current)) throw error;
+        // A renewal can change the CAS version while leaving the recorded operation intact.
+        if (attempt === 1)
+          throw Error("browser_controller_owner_moved", { cause: error });
+        const fresh = await readOwnedRecord(id, local);
+        if (
+          fresh.record?.revision !== record.revision ||
+          !renewedLease(lease, fresh.lease)
+        )
+          throw error;
+        lease = fresh.lease;
+      }
+    }
   };
   const assertOwned = async (id: string, removingWorkerId?: string) => {
     const { lease, record } = removingWorkerId
@@ -581,7 +654,11 @@ export async function createKubernetesOwnership(
         return;
       } catch (error) {
         if (!conflict(error)) throw error;
-        if (action !== "fence") throw Error("browser_profile_busy");
+        if (action !== "fence") {
+          if (!(await readMatchingLease(id, local)))
+            throw Error("browser_controller_fenced", { cause: error });
+          throw Error("browser_profile_busy");
+        }
       }
     }
     throw Error("browser_controller_owner_moved");
@@ -589,17 +666,20 @@ export async function createKubernetesOwnership(
   const serializeProfile = createSerialWork();
   const indexLegacy = async (record: ExecutionRecord) => {
     const id = record.executionId;
-    const lease = await readOwnedLease(id);
+    const local = owned.get(id);
+    const lease = await readOwnedLease(id, local);
     const grants = Array.isArray(record.data.grants) ? record.data.grants : [];
     const hashes = grants.map((grant: any) => {
       if (!/^[a-f0-9]{64}$/.test(grant.token))
         throw Error("browser_controller_state_corrupt");
       return createHash("sha256").update(grant.token).digest("hex");
     });
-    await saveLease(
-      lease,
-      { [prefix + "legacy-capabilities"]: JSON.stringify(hashes) },
-      {},
+    await mutateExecutionLease(record, local, lease, (current) =>
+      saveLease(
+        current,
+        { [prefix + "legacy-capabilities"]: JSON.stringify(hashes) },
+        {},
+      ),
     );
   };
   const complete = async (id: string) => {
@@ -608,22 +688,24 @@ export async function createKubernetesOwnership(
       throw Error("browser_execution_record_changed");
     if (record.data.profileId)
       await profile(id, String(record.data.profileId), "release", local);
-    if (record.data.registrationAborted === true) {
-      await deleteExecutionLease(id, lease.metadata);
-      return false;
-    }
-    await saveLease(
-      lease,
-      {
-        [prefix + "phase"]: "finished",
-        // Finished executions keep their fence, not routes; retained hashes would exhaust the index.
-        [prefix + "legacy-capabilities"]: "[]",
-        [prefix + "finished-at"]:
-          lease.metadata.annotations[prefix + "finished-at"] ?? String(Date.now()),
-      },
-      { holderIdentity: "" },
-    );
-    return true;
+    return mutateExecutionLease(record, local, lease, async (current) => {
+      if (record.data.registrationAborted === true) {
+        await deleteExecutionLease(id, current.metadata);
+        return false;
+      }
+      await saveLease(
+        current,
+        {
+          [prefix + "phase"]: "finished",
+          // Finished executions keep their fence, not routes; retained hashes would exhaust the index.
+          [prefix + "legacy-capabilities"]: "[]",
+          [prefix + "finished-at"]:
+            current.metadata.annotations[prefix + "finished-at"] ?? String(Date.now()),
+        },
+        { holderIdentity: "" },
+      );
+      return true;
+    });
   };
   const discardRegistration = async (
     id: string,
@@ -754,6 +836,7 @@ export async function createKubernetesOwnership(
     leaseMetadata: (id: string) => observed.get(id)?.lease.metadata,
     resolve,
     assertOwned,
+    rethrowOwnedMutationError,
     discardRegistration,
     complete,
     compact,

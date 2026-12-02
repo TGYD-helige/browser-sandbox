@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, request } from "node:http";
+import { connect } from "node:net";
 import { test } from "node:test";
 import {
   createHostForwarding,
@@ -40,6 +41,11 @@ async function proxyFixture(t, origin, observe = () => {}) {
     observe(res);
     forwardControllerRequest(req, res, origin);
   });
+  const connections = new Set();
+  server.on("connection", (socket) => {
+    connections.add(socket);
+    socket.once("close", () => connections.delete(socket));
+  });
   server.on("upgrade", (req, socket, head) =>
     forwardControllerRequest(req, socket, origin, head),
   );
@@ -47,33 +53,93 @@ async function proxyFixture(t, origin, observe = () => {}) {
   t.after(
     () =>
       new Promise((resolve) => {
-        server.closeAllConnections();
+        for (const socket of connections) socket.destroy();
         server.close(resolve);
       }),
   );
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-test("a failed WebSocket owner connection responds with retryable HTTP 503", {
-  timeout: 2000,
+for (const failure of ["refused connection", "TCP reset"])
+  test(`a peer ${failure} during a forwarded upgrade returns retryable HTTP 503`, {
+    timeout: 5000,
+  }, async (t) => {
+    const owner = createServer();
+    owner.on("upgrade", (_req, socket) => socket.resetAndDestroy());
+    const closeOwner = () => new Promise((resolve) => owner.close(resolve));
+    await new Promise((resolve) => owner.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${owner.address().port}`;
+    if (failure === "refused connection") await closeOwner();
+    else t.after(closeOwner);
+
+    const proxy = await proxyFixture(t, origin);
+    const response = await new Promise((resolve, reject) => {
+      const req = request(
+        proxy,
+        { headers: { Connection: "Upgrade", Upgrade: "websocket" } },
+        resolve,
+      );
+      req.once("error", reject);
+      req.end();
+    });
+    let body = "";
+    for await (const chunk of response) body += chunk;
+    assert.equal(response.statusCode, 503);
+    assert.deepEqual(JSON.parse(body), { error: "browser_controller_owner_moved" });
+  });
+
+test("a client TCP reset during a forwarded upgrade closes the pending peer handshake", {
+  timeout: 5000,
 }, async (t) => {
-  const unused = createServer();
-  await new Promise((resolve) => unused.listen(0, "127.0.0.1", resolve));
-  const origin = `http://127.0.0.1:${unused.address().port}`;
-  await new Promise((resolve) => unused.close(resolve));
-  const proxy = await proxyFixture(t, origin);
+  const owner = createServer();
+  let client, ownerSocket;
+  t.after(async () => {
+    client?.destroy();
+    ownerSocket?.destroy();
+    owner.closeAllConnections();
+    await new Promise((resolve) => owner.close(resolve));
+  });
+  await new Promise((resolve) => owner.listen(0, "127.0.0.1", resolve));
+  const proxy = new URL(
+    await proxyFixture(t, `http://127.0.0.1:${owner.address().port}`),
+  );
+  const upgrade = once(owner, "upgrade");
+  client = connect(Number(proxy.port), proxy.hostname);
+  await once(client, "connect");
+  client.write(
+    `GET / HTTP/1.1\r\nHost: ${proxy.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`,
+  );
+  [, ownerSocket] = await upgrade;
+  ownerSocket.on("error", () => ownerSocket.destroy());
+  ownerSocket.once("end", () => ownerSocket.destroy());
+  ownerSocket.resume();
+  const peerClosed = new Promise((resolve) => ownerSocket.once("close", resolve));
+  client.resetAndDestroy();
+  await peerClosed;
+
+  owner.once("upgrade", (_req, socket) => {
+    ownerSocket = socket;
+    socket.on("error", () => socket.destroy());
+    socket.end(
+      "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    );
+  });
   const status = await new Promise((resolve, reject) => {
     const req = request(proxy, {
       headers: { Connection: "Upgrade", Upgrade: "websocket" },
     });
-    req.once("response", (res) => {
-      res.resume();
-      resolve(res.statusCode);
-    });
     req.once("error", reject);
+    req.once("response", (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    req.once("upgrade", (response, socket) => {
+      socket.destroy();
+      resolve(response.statusCode);
+    });
     req.end();
   });
-  assert.equal(status, 503);
+  assert.equal(status, 101);
 });
 
 test("WebSocket forwarding preserves repeated raw 101 response headers", {

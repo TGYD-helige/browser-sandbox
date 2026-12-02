@@ -1640,8 +1640,9 @@ export async function createController(options: ControllerOptions) {
   }
   const controlServer = createServer((_req, res) => res.writeHead(404).end());
   controlServer.on("upgrade", (req, socket) => {
-    if (req.url !== "/host")
-      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    if (req.url === "/host") return;
+    socket.on("error", () => socket.destroy());
+    socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
   });
   const control = createNetworkHostControl({
     server: controlServer,
@@ -1652,6 +1653,7 @@ export async function createController(options: ControllerOptions) {
   let waiting = 0;
   const rawConnections = new Set<import("node:net").Socket>();
   server.on("connection", (socket) => {
+    socket.on("error", () => socket.destroy());
     rawConnections.add(socket);
     socket.once("close", () => rawConnections.delete(socket));
   });
@@ -1832,6 +1834,8 @@ export async function createController(options: ControllerOptions) {
   }
   const cdp = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   const handleUpgrade = async (req, socket, head, forwarded = false) => {
+    // Node detaches its HTTP error listener before issuing an upgrade.
+    socket.on("error", () => socket.destroy());
     const life = new AbortController();
     socket.once("close", () => life.abort());
     let grant: Access;
@@ -2295,13 +2299,17 @@ export async function createController(options: ControllerOptions) {
     if (relist) relistAt = performance.now() + relistMs;
     // One unrecoverable execution must not stall the others.
     let failure: unknown;
+    const recordFailure = (error: unknown) => {
+      // A restarted replica can see its old Lease before it is safe to claim again.
+      if (!isOwnershipChange(errorCode(error))) failure ??= error;
+    };
     for (const id of ids) {
       const held = ownership.owns(id);
       try {
         await ownership.resolve(id);
         if (!held && ownership.owns(id)) takenOver.add(id);
       } catch (error) {
-        failure ??= error;
+        recordFailure(error);
       }
     }
     for (const id of takenOver) if (!ownership.owns(id)) takenOver.delete(id);
@@ -2315,7 +2323,9 @@ export async function createController(options: ControllerOptions) {
         await loadOwned(id, workers, orphan);
         takenOver.delete(id);
       } catch (error) {
-        failure ??= error;
+        if (isOwnershipChange(errorCode(error)) && ownership.owns(id))
+          takenOver.add(id);
+        recordFailure(error);
       }
     };
     const discovered = await options.backend.list(AbortSignal.timeout(30000));
@@ -2325,14 +2335,19 @@ export async function createController(options: ControllerOptions) {
         if (ownership.owns(id)) await load(id, discovered);
       if (!relist) return failure;
       for (const worker of discovered) {
-        const binding = bindings.get(worker.executionId);
-        if (binding) {
-          if (binding.worker?.id !== worker.id && staleCreation(worker))
-            await discardStaleCreation(worker);
-          continue;
+        try {
+          const id = worker.executionId;
+          const binding = bindings.get(id);
+          if (binding) {
+            if (binding.worker?.id !== worker.id && staleCreation(worker))
+              await discardStaleCreation(worker);
+            continue;
+          }
+          await ownership.resolve(id, true);
+          if (ownership.owns(id)) candidates.add(id);
+        } catch (error) {
+          if (!isOwnershipChange(errorCode(error))) throw error;
         }
-        await ownership.resolve(worker.executionId, true);
-        if (ownership.owns(worker.executionId)) candidates.add(worker.executionId);
       }
       if (candidates.size) {
         // Resolve every orphan first; all revalidation must follow its ownership handoff.
@@ -2845,10 +2860,15 @@ function errorCode(error: any, grant?: Access) {
     : "browser_worker_unavailable";
 }
 
+function isOwnershipChange(code: string) {
+  return (
+    code === "browser_controller_owner_moved" || code === "browser_controller_fenced"
+  );
+}
+
 function errorStatus(error: unknown, grant?: Access) {
   const code = errorCode(error, grant);
-  if (["browser_controller_owner_moved", "browser_controller_fenced"].includes(code))
-    return 503;
+  if (isOwnershipChange(code)) return 503;
   if (["browser_access_denied", "browser_execution_revoked"].includes(code)) return 403;
   return /_(capacity_exceeded|overloaded)$/.test(code) ? 503 : 502;
 }
