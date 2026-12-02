@@ -263,6 +263,65 @@ async function fixture(t, { relist = false, ...extra } = {}) {
 const id = "11111111-1111-4111-8111-111111111111";
 const other = "22222222-2222-4222-8222-222222222222";
 
+async function unusedController(t) {
+  const f = await fixture(t);
+  const controller = await createController({
+    ownership: f.a,
+    peerPort: f.ports[0],
+    reconciliationMs: 60000,
+    backend: {
+      list: async () => [],
+      create: async () => assert.fail("unexpected create"),
+      remove: async () => assert.fail("unexpected remove"),
+    },
+  });
+  f.cleanups.unshift(() => controller.stop({ finalize: false }));
+  return { ...f, controller };
+}
+
+test("an unchanged endpoint reuses its durable shared record after fresh ownership checks", async (t) => {
+  const { a, controller, state } = await unusedController(t);
+  const execution = { executionId: id };
+  const endpoint = await controller.command({ op: "register", ...execution });
+  const before = await a.journal.read(id);
+  const requests = state.requests;
+  assert.deepEqual(
+    await controller.command({ op: "endpoint", ...execution }),
+    endpoint,
+  );
+  assert.equal(state.requests - requests, 2, "read the record and Lease without a PUT");
+  assert.deepEqual(await a.journal.read(id), before);
+
+  await controller.command({ op: "access_revoke", ...execution });
+  const replacement = await controller.command({ op: "endpoint", ...execution });
+  assert.notEqual(replacement.wsEndpoint, endpoint.wsEndpoint);
+  assert.equal((await a.journal.read(id)).revision, before.revision + 2);
+});
+
+test("finishing an unused shared execution persists only its terminal record", async (t) => {
+  const { a, controller, state } = await unusedController(t);
+  await controller.command({ op: "register", executionId: id });
+  const before = await a.journal.read(id);
+  const phases = [];
+  state.beforeWrite = (path, body) => {
+    if (path.includes("/secrets/") && path.endsWith(id))
+      phases.push(
+        JSON.parse(Buffer.from(body.data.record, "base64")).record.data.phase,
+      );
+  };
+
+  assert.deepEqual(await controller.command({ op: "finish", executionId: id }), {
+    used: false,
+    stopped: true,
+  });
+  assert.deepEqual(phases, ["finished"]);
+  assert.equal((await a.journal.read(id)).revision, before.revision + 1);
+  assert.equal(a.lookup(id).finished, true);
+  await assert.rejects(controller.command({ op: "register", executionId: id }), {
+    message: "browser_execution_revoked",
+  });
+});
+
 for (const stage of ["startup Lease scan", "startup orphan scan", "reconciliation"]) {
   test(`a restarted replica skips a fenced execution during ${stage}`, {
     timeout: 5000,

@@ -582,9 +582,17 @@ export async function createKubernetesOwnership(
       throw Error(
         revision ? "browser_execution_record_changed" : "browser_execution_revoked",
       );
+    const fence = ownerOf(lease);
+    // Idempotent requests can reuse the already-durable record for this epoch.
+    if (
+      previous &&
+      secret.metadata.annotations?.[prefix + "epoch"] === String(fence.epoch) &&
+      isDeepStrictEqual(previous.data, JSON.parse(JSON.stringify(data)))
+    )
+      return previous;
     const record = { executionId: id, revision: revision + 1, data };
     try {
-      await saveRecord(id, secret, record, ownerOf(lease));
+      await saveRecord(id, secret, record, fence);
     } catch (error) {
       if (conflict(error)) {
         forget(id, local);

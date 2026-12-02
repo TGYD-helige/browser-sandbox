@@ -144,6 +144,11 @@ export interface ControllerOptions {
     executionId: string;
     incarnation: string;
     elapsedMs?: number;
+    startingPersistMs?: number;
+    backendReadyMs?: number;
+    workerRegisterMs?: number;
+    publishReadyMs?: number;
+    backendReadyToPublishMs?: number;
     error?: string;
   }) => void;
   authenticateHost?: Parameters<typeof createNetworkHostControl>[0]["authenticateHost"];
@@ -901,13 +906,20 @@ export async function createController(options: ControllerOptions) {
       const startedAt = performance.now();
       event(binding, "creating");
       const starting = (async () => {
+        let startingPersistMs: number;
+        let backendStartedAt: number;
+        let backendReadyAt: number;
+        let workerRegisterMs: number;
         try {
           binding.slot = await admission.acquire(queuedSignal);
           const creationSignal = AbortSignal.any([queuedSignal, binding.slot.signal]);
           creationSignal.throwIfAborted();
           binding.phase = "starting";
+          const persistStartedAt = performance.now();
           await persist(binding);
+          startingPersistMs = performance.now() - persistStartedAt;
           creationSignal.throwIfAborted();
+          backendStartedAt = performance.now();
           const worker = await options.backend.create(
             {
               executionId: binding.executionId,
@@ -918,12 +930,14 @@ export async function createController(options: ControllerOptions) {
             },
             creationSignal,
           );
+          backendReadyAt = performance.now();
           binding.worker = worker;
           worker.runtime.setEpoch?.(
             ownership?.epoch(binding.executionId),
             ownership?.lookup(binding.executionId)?.uid,
           );
           creationSignal.throwIfAborted();
+          const registerStartedAt = performance.now();
           const result = await worker.runtime.request<{
             cdpUrl: string;
             viewerToken: string;
@@ -938,6 +952,7 @@ export async function createController(options: ControllerOptions) {
             },
             { signal: creationSignal },
           );
+          workerRegisterMs = performance.now() - registerStartedAt;
           creationSignal.throwIfAborted();
           await attachWorkerStorage(binding, creationSignal);
           creationSignal.throwIfAborted();
@@ -976,10 +991,19 @@ export async function createController(options: ControllerOptions) {
         // must leave the exact worker for a retry or the next controller.
         binding.phase = "active";
         binding.lastActivityAt = Date.now();
+        const publishStartedAt = performance.now();
         await persist(binding);
+        const readyAt = performance.now();
         queuedSignal.throwIfAborted();
         binding.creation = undefined;
-        event(binding, "ready", { elapsedMs: performance.now() - startedAt });
+        event(binding, "ready", {
+          elapsedMs: readyAt - startedAt,
+          startingPersistMs,
+          backendReadyMs: backendReadyAt - backendStartedAt,
+          workerRegisterMs,
+          publishReadyMs: readyAt - publishStartedAt,
+          backendReadyToPublishMs: readyAt - backendReadyAt,
+        });
         return binding.worker;
       })();
       binding.starting = starting.catch((error) => {
@@ -1391,10 +1415,11 @@ export async function createController(options: ControllerOptions) {
         }
         binding.cleanupUnconfirmed = false;
       }
-      await persist(binding);
       let finalizationError: Error | undefined;
       let result = binding.finalResult ?? { used: false, stopped: true };
       if (binding.worker) {
+        // Record the decision before a worker can be stopped or removed.
+        await persist(binding);
         if (!binding.stopConfirmed) {
           try {
             result = await binding.worker.runtime.request(
