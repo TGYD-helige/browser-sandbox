@@ -652,6 +652,8 @@ test("cross-origin viewer handshakes and unknown upgrade routes are rejected", a
 });
 
 test("observers share capture and a late viewer receives a static page without another browser frame", async (t) => {
+  const now = performance.now();
+  t.mock.method(performance, "now", () => now);
   const f = await fixture(t);
   const first = await f.issue();
   await f.agent(first.cdpUrl);
