@@ -1,9 +1,15 @@
+import { createHmac } from "node:crypto";
 import type { ControlPeer } from "./network-control.js";
 import type { SessionStatus } from "./session.js";
 import type { ControlState } from "./takeover.js";
 
 export const LEGACY_WORKER_PROTOCOL = "browser-sandbox.worker/v1";
 export const WORKER_PROTOCOL = "browser-sandbox.worker/v2";
+
+/** A journal reference recognizable by the worker but invalid for viewer authentication. */
+export function viewerReleaseIntentToken(current: string) {
+  return createHmac("sha256", current).update("viewer-release-intent").digest("hex");
+}
 export interface WorkerStatus {
   protocol: typeof WORKER_PROTOCOL;
   session: SessionStatus;

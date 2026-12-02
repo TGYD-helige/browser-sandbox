@@ -11,7 +11,7 @@ export class Takeover {
   private actorId = "";
   private leaseId = "";
   private expiresAt = 0;
-  private uncertainReason?: "expired" | "stopped" | "stop";
+  private uncertainReason?: "expired" | "stopped" | "stop" | "input";
   private origin?: string;
   private targetId?: string;
   private lastRelease?: {
@@ -138,7 +138,8 @@ export class Takeover {
         ...(await this.page(signal, targetId)),
       };
     }
-    if (this.uncertainReason === "stop") throw Error("browser_stop_uncertain");
+    if (this.uncertainReason === "stop" || this.uncertainReason === "input")
+      throw Error("browser_stop_uncertain");
     if (request.op === "acquire") {
       if (
         typeof request.actorId !== "string" ||
@@ -367,6 +368,22 @@ export class Takeover {
       )
         throw Error("browser_frame_stale");
       this.frame = undefined;
+      const input = async (...args: Parameters<typeof cdp.call>) => {
+        signal?.throwIfAborted();
+        try {
+          await cdp.call(...args);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            ["browser_cdp_closed", "browser_cdp_timeout"].includes(error.message)
+          ) {
+            this.state = "uncertain";
+            this.uncertainReason = "input";
+            throw Error("browser_stop_uncertain", { cause: error });
+          }
+          throw error;
+        }
+      };
       if (
         ["pointer", "scroll"].includes(request.op) &&
         Number.isFinite(request.x) &&
@@ -392,7 +409,7 @@ export class Takeover {
             Math.abs(request.deltaY) > 2000
           )
             throw Error("browser_pointer_invalid");
-          await cdp.call(
+          await input(
             "Input.dispatchMouseEvent",
             {
               type: "mouseWheel",
@@ -405,7 +422,7 @@ export class Takeover {
           );
         } else
           for (const type of ["mousePressed", "mouseReleased"])
-            await cdp.call(
+            await input(
               "Input.dispatchMouseEvent",
               { type, x: request.x, y: request.y, button: "left", clickCount: 1 },
               sessionId,
@@ -416,15 +433,15 @@ export class Takeover {
         const url = new URL(request.url);
         if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
           throw Error("browser_navigation_invalid");
-        await cdp.call("Page.navigate", { url: url.href }, sessionId);
+        await input("Page.navigate", { url: url.href }, sessionId);
       } else if (request.op === "reload") {
-        await cdp.call("Page.reload", {}, sessionId);
+        await input("Page.reload", {}, sessionId);
       } else if (
         request.op === "text" &&
         typeof request.text === "string" &&
         request.text.length <= 2000
       ) {
-        await cdp.call("Input.insertText", { text: request.text }, sessionId);
+        await input("Input.insertText", { text: request.text }, sessionId);
       } else if (
         request.op === "key" &&
         [
@@ -452,7 +469,7 @@ export class Takeover {
           const history = await cdp.call("Page.getNavigationHistory", {}, sessionId);
           const index = history.currentIndex + (request.key === "Back" ? -1 : 1);
           if (index >= 0 && index < history.entries.length)
-            await cdp.call(
+            await input(
               "Page.navigateToHistoryEntry",
               { entryId: history.entries[index].id },
               sessionId,
@@ -460,7 +477,7 @@ export class Takeover {
           return {};
         }
         for (const type of ["keyDown", "keyUp"])
-          await cdp.call(
+          await input(
             "Input.dispatchKeyEvent",
             {
               type,

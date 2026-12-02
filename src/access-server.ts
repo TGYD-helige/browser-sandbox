@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
 import { attachCdpProxy } from "./cdp-proxy.js";
 import { createHttpHandler } from "./http-routes.js";
+import { viewerReleaseIntentToken } from "./worker-protocol.js";
 
 export type { AutomationCoordinator } from "./automation-control.js";
 export interface AccessOptions {
@@ -767,22 +768,24 @@ export async function createAccessServer({
               throw Error("browser_human_operation_invalid");
             const { frameRevision, origin: pageOrigin, targetId } = interaction;
             interaction = undefined;
-            result = await control(
-              {
-                op: action.op,
-                x: action.x,
-                y: action.y,
-                deltaX: action.deltaX,
-                deltaY: action.deltaY,
-                text: action.text,
-                key: action.key,
-                modifiers: action.modifiers,
-                url: action.url,
-                frameRevision,
-                origin: pageOrigin,
-                targetId,
-              },
-              opSignal,
+            result = await automationControl.run(grant.entry, opSignal, () =>
+              control(
+                {
+                  op: action.op,
+                  x: action.x,
+                  y: action.y,
+                  deltaX: action.deltaX,
+                  deltaY: action.deltaY,
+                  text: action.text,
+                  key: action.key,
+                  modifiers: action.modifiers,
+                  url: action.url,
+                  frameRevision,
+                  origin: pageOrigin,
+                  targetId,
+                },
+                opSignal,
+              ),
             );
             await frame(opSignal);
           } else if (message.type === "refresh") {
@@ -881,13 +884,16 @@ export async function createAccessServer({
     },
     viewerReleaseRecovery(token: unknown) {
       if (token === undefined) return {};
+      const current = references.get("view")?.token;
+      if (current && token === viewerReleaseIntentToken(current))
+        return { viewerReleasePreparing: true, viewerReleaseCurrentToken: current };
       if (token === rejectedViewerToken)
         return {
           viewerReleasePending: true,
           viewerReleaseCurrentToken: references.get("view").token,
         };
       if (token === pendingViewerToken) return { viewerReleasePending: true };
-      if (pendingViewerToken && token === references.get("view")?.token)
+      if (pendingViewerToken && token === current)
         return { viewerReleasePreparing: true };
       return {};
     },

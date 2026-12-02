@@ -25,6 +25,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
   const calls = [];
   const extraTargets = [];
   let targetsGate, notifyTargets;
+  let blockedCommand;
   let captureFailures = 0;
   let launchError;
   let closeBrowser = async () => {};
@@ -44,6 +45,10 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
       if (request.method === "Target.getTargets" && targetsGate) {
         notifyTargets();
         await targetsGate;
+      }
+      if (request.method === blockedCommand?.method) {
+        blockedCommand.entered.resolve(socket);
+        await blockedCommand.gate.promise;
       }
       if (request.method === "Page.startScreencast" && captureFailures > 0) {
         captureFailures--;
@@ -178,9 +183,16 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
                   await gateway.workerCommand(request, signal).catch(() => {});
                   throw Error("browser_control_disconnected");
                 }
+                if (
+                  request.op === "takeover_prepare_release" &&
+                  lostPrepareReply === "before"
+                ) {
+                  lostPrepareReply = undefined;
+                  throw Error("browser_control_disconnected");
+                }
                 const result = await gateway.workerCommand(request, signal);
                 if (request.op === "takeover_prepare_release" && lostPrepareReply) {
-                  lostPrepareReply = false;
+                  lostPrepareReply = undefined;
                   throw Error("browser_control_disconnected");
                 }
                 if (legacyWorker && ["register", "worker_status"].includes(request.op))
@@ -277,8 +289,8 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     failNextViewerRelease() {
       releaseError = Error("browser_control_disconnected");
     },
-    loseNextViewerPrepareReply() {
-      lostPrepareReply = true;
+    loseNextViewerPrepareReply(when = "after") {
+      lostPrepareReply = when;
     },
     loseNextViewerReleaseReply() {
       lostReleaseReply = true;
@@ -320,6 +332,12 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
       for (const socket of upstream.clients) socket.terminate();
     },
     executionId,
+    blockBrowserCommand(method) {
+      const entered = Promise.withResolvers();
+      const gate = Promise.withResolvers();
+      blockedCommand = { method, entered, gate };
+      return { entered: entered.promise, release: gate.resolve };
+    },
     blockTargetReads() {
       let release, entered;
       targetsGate = new Promise((resolve) => {
@@ -1614,6 +1632,109 @@ test("a legacy worker handshake completes an interrupted release after controlle
   assert.equal(legacy.client.readyState, WebSocket.OPEN);
 });
 
+for (const [managed, loseAck] of [
+  [false, false],
+  [true, false],
+  [true, true],
+]) {
+  test(`host release ${loseAck ? "fails closed when input acknowledgement is lost" : "waits for accepted viewer input to settle"} (${managed ? "managed" : "standalone"})`, {
+    timeout: 5000,
+  }, async (t) => {
+    const f = await fixture(t, {}, {}, managed);
+    const access = await f.issue({ control: true });
+    await f.agent(access.cdpUrl);
+    const view = await f.viewer(access.viewerUrl);
+    await view.wait((message) => message.type === "frame");
+    await f.host({
+      op: "access_confirm_stopped",
+      executionId: f.executionId,
+      automationStopped: true,
+    });
+    assert.equal((await view.command("acquire")).result.state, "human");
+    const { generation, targetId, frameRevision } = await view.wait(
+      (message) => message.interactive,
+    );
+    const input = f.blockBrowserCommand("Input.insertText");
+    t.after(input.release);
+    const edit = view.command("input", {
+      generation,
+      targetId,
+      frameRevision,
+      action: { op: "text", text: "fixture" },
+    });
+    edit.catch(() => {});
+    const chrome = await input.entered;
+    const release = { op: "takeover_release", executionId: f.executionId };
+    try {
+      await assert.rejects(f.host(release), /browser_control_busy/);
+      if (loseAck) chrome.terminate();
+    } finally {
+      input.release();
+    }
+    if (loseAck) {
+      assert.equal((await edit).error, "browser_stop_uncertain");
+      await assert.rejects(f.host(release), /browser_stop_uncertain/);
+    } else {
+      assert.equal((await edit).type, "result");
+      await f.host(release);
+      await f.agent(access.cdpUrl);
+    }
+  });
+}
+
+test("revocation during viewer input preflight prevents the browser mutation", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t);
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  await f.host({
+    op: "access_confirm_stopped",
+    executionId: f.executionId,
+    automationStopped: true,
+  });
+  assert.equal((await view.command("acquire")).result.state, "human");
+  const { generation, targetId, frameRevision } = await view.wait(
+    (message) => message.interactive,
+  );
+  const preflight = f.blockBrowserCommand("Page.getFrameTree");
+  const closed = once(view.client, "close");
+  view.client.send(
+    JSON.stringify({
+      type: "input",
+      id: 50,
+      generation,
+      targetId,
+      frameRevision,
+      action: { op: "text", text: "fixture" },
+    }),
+  );
+  await preflight.entered;
+  try {
+    await f.host({ op: "access_revoke", executionId: f.executionId });
+    await closed;
+  } finally {
+    preflight.release();
+  }
+  const deadline = AbortSignal.timeout(1000);
+  const release = { op: "takeover_release", executionId: f.executionId };
+  for (;;) {
+    try {
+      await f.host(release);
+      break;
+    } catch (error) {
+      if (error.message !== "browser_control_busy") throw error;
+      await delay(10, undefined, { signal: deadline });
+    }
+  }
+  assert.equal(
+    f.calls.some((call) => call.method === "Input.insertText"),
+    false,
+  );
+});
+
 test("explicit managed release revokes viewers connected after legacy release completion", {
   timeout: 5000,
 }, async (t) => {
@@ -1647,8 +1768,12 @@ test("an unguarded host retry confirms a completed release without preparing aga
   await f.agent(access.cdpUrl);
 });
 
-for (const rollback of [false, true]) {
-  test(`a lost release preparation reply fences the viewer after ${rollback ? "rollback and re-upgrade" : "controller restart"}`, {
+for (const [rollback, lostPrepare] of [
+  [false, "after"],
+  [true, "after"],
+  [true, "before"],
+]) {
+  test(`an interrupted release ${lostPrepare} worker preparation fences the viewer after ${rollback ? "rollback and re-upgrade" : "controller restart"}`, {
     timeout: 5000,
   }, async (t) => {
     const f = await fixture(t, {}, {}, true);
@@ -1663,7 +1788,7 @@ for (const rollback of [false, true]) {
     const connected = await f.viewer(access.viewerUrl);
     await connected.wait((message) => message.type === "state");
     const release = { op: "takeover_release", executionId: f.executionId };
-    f.loseNextViewerPrepareReply();
+    f.loseNextViewerPrepareReply(lostPrepare);
     await assert.rejects(f.host(release), /browser_control_disconnected/);
     assert.equal((await connected.command("refresh")).error, "browser_control_busy");
     const legacy = await f.legacyViewer(f.workerViewerToken(), { control: true });
@@ -1680,6 +1805,7 @@ for (const rollback of [false, true]) {
             delete record.data.viewerReleaseGrants;
             delete record.data.viewerReleasePending;
             delete record.data.viewerReleasePreparing;
+            delete record.data.viewerReleasePreviousToken;
             return record;
           }
         : undefined,

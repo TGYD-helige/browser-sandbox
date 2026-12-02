@@ -43,6 +43,7 @@ import type { SessionStatus } from "./session.js";
 import { createWorkerAdmission, type WorkerSlot } from "./worker-admission.js";
 import {
   LEGACY_WORKER_PROTOCOL,
+  viewerReleaseIntentToken,
   WORKER_PROTOCOL,
   type WorkerStatus,
   type WorkerViewerReleaseResult,
@@ -1018,6 +1019,8 @@ export async function createController(options: ControllerOptions) {
     await persist(binding);
     const worker = await waitForControl(starting, signal);
     if (binding.viewerReleasePreparing) {
+      const current =
+        binding.viewerReleasePreviousToken ?? binding.endpoint.viewerToken;
       let prepared: { viewerToken: string };
       try {
         prepared = await worker.runtime.request<{ viewerToken: string }>(
@@ -1033,6 +1036,8 @@ export async function createController(options: ControllerOptions) {
         ) {
           binding.viewerReleasePending = undefined;
           binding.viewerReleasePreparing = undefined;
+          binding.viewerReleasePreviousToken = undefined;
+          binding.endpoint = { ...binding.endpoint, viewerToken: current };
           await persist(binding);
           throw Error("browser_takeover_release_unsupported");
         }
@@ -1040,10 +1045,11 @@ export async function createController(options: ControllerOptions) {
       }
       if (
         !validWorkerViewerToken(prepared.viewerToken) ||
+        prepared.viewerToken === current ||
         prepared.viewerToken === binding.endpoint.viewerToken
       )
         throw Error("browser_worker_status_invalid");
-      binding.viewerReleasePreviousToken = binding.endpoint.viewerToken;
+      binding.viewerReleasePreviousToken = current;
       binding.endpoint = { ...binding.endpoint, viewerToken: prepared.viewerToken };
       binding.viewerReleasePreparing = undefined;
       await persist(binding);
@@ -1498,6 +1504,11 @@ export async function createController(options: ControllerOptions) {
         // Store the intent before contacting the worker, so an uncertain prepare can be retried.
         binding.viewerReleasePending = true;
         binding.viewerReleasePreparing = true;
+        binding.viewerReleasePreviousToken = binding.endpoint.viewerToken;
+        binding.endpoint = {
+          ...binding.endpoint,
+          viewerToken: viewerReleaseIntentToken(binding.viewerReleasePreviousToken),
+        };
         for (const grant of grants.values()) {
           if (grant.binding !== binding || grant.kind !== "view") continue;
           for (const connection of grant.connections)
@@ -2025,23 +2036,32 @@ export async function createController(options: ControllerOptions) {
           );
           binding.viewerReplacementSupported =
             status.viewerReplacementSupported === true;
-          // Rollback can replace the pending record with active grants using the rejected reference.
           if (
-            binding.endpoint &&
-            !data.viewerReleasePending &&
-            validWorkerViewerToken(status.viewerReleaseCurrentToken)
-          )
-            binding.endpoint = {
-              ...binding.endpoint,
-              viewerToken: status.viewerReleaseCurrentToken,
-            };
-          else if (
             binding.endpoint &&
             !data.viewerReleasePending &&
             status.viewerReleasePreparing === true
           ) {
+            const current =
+              status.viewerReleaseCurrentToken ?? binding.endpoint.viewerToken;
+            if (!validWorkerViewerToken(current))
+              throw Error("browser_worker_status_invalid");
             binding.viewerReleasePending = true;
             binding.viewerReleasePreparing = true;
+            binding.viewerReleasePreviousToken = current;
+            binding.endpoint = {
+              ...binding.endpoint,
+              viewerToken: viewerReleaseIntentToken(current),
+            };
+          } else if (
+            binding.endpoint &&
+            !data.viewerReleasePending &&
+            validWorkerViewerToken(status.viewerReleaseCurrentToken)
+          ) {
+            // Rollback can replace the pending record with active grants using the rejected reference.
+            binding.endpoint = {
+              ...binding.endpoint,
+              viewerToken: status.viewerReleaseCurrentToken,
+            };
           } else if (status.viewerReleasePending === true)
             binding.viewerReleasePending = true;
           if (!supportedProtocol(status.protocol))
@@ -2964,9 +2984,7 @@ export function validateControllerRecord(data: any) {
     invalid();
   if (
     data.viewerReleasePreparing !== undefined &&
-    (data.viewerReleasePreparing !== true ||
-      data.viewerReleasePending !== true ||
-      data.viewerReleasePreviousToken !== undefined)
+    (data.viewerReleasePreparing !== true || data.viewerReleasePending !== true)
   )
     invalid();
   if (data.endpoint !== undefined) {
@@ -2995,7 +3013,10 @@ export function validateControllerRecord(data: any) {
     data.viewerReleasePreviousToken !== undefined &&
     (data.viewerReleasePending !== true ||
       !validWorkerViewerToken(data.viewerReleasePreviousToken) ||
-      data.viewerReleasePreviousToken === data.endpoint.viewerToken)
+      data.viewerReleasePreviousToken === data.endpoint.viewerToken ||
+      (data.viewerReleasePreparing &&
+        viewerReleaseIntentToken(data.viewerReleasePreviousToken) !==
+          data.endpoint.viewerToken))
   )
     invalid();
   if (
