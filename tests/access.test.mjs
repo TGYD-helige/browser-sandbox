@@ -2329,7 +2329,7 @@ test("standalone same-actor reconnection transfers viewport control to a fresh l
 });
 
 for (const rollback of [false, true]) {
-  test(`a rejected release with a lost reply preserves viewer access after ${rollback ? "rollback and re-upgrade" : "restart"}`, {
+  test(`a rejected release with a lost reply restores recorded grants after ${rollback ? "rollback and re-upgrade" : "restart"}`, {
     timeout: 8000,
   }, async (t) => {
     const f = await fixture(
@@ -2418,12 +2418,22 @@ for (const rollback of [false, true]) {
         : undefined,
     );
     if (!rollback) await assert.rejects(f.issue(), /browser_control_busy/);
-    assert.equal(f.workerViewerToken() === originalToken, true);
+    assert.equal(f.workerViewerToken(), originalToken);
+    if (rollback) {
+      const discarded = await f.viewer(access.viewerUrl);
+      assert.equal(
+        (
+          await once(discarded.client, "close", { signal: AbortSignal.timeout(1000) })
+        )[0],
+        1008,
+      );
+    }
     const restored = await f.viewer(
       rollback ? `${f.origin}/view#${olderToken}` : access.viewerUrl,
     );
     await restored.wait((message) => message.type === "state");
-    await f.issue();
+    const reissued = await f.viewer((await f.issue()).viewerUrl);
+    await reissued.wait((message) => message.type === "state");
     f.loseNextViewerPrepareReply("before");
     await assert.rejects(f.host(release), /browser_control_disconnected/);
     const freshIntent = f.workerViewerToken();
