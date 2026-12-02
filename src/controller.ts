@@ -1420,11 +1420,10 @@ export async function createController(options: ControllerOptions) {
         }
         binding.cleanupUnconfirmed = false;
       }
+      await persist(binding);
       let finalizationError: Error | undefined;
       let result = binding.finalResult ?? { used: false, stopped: true };
       if (binding.worker) {
-        // Record the decision before a worker can be stopped or removed.
-        await persist(binding);
         if (!binding.stopConfirmed) {
           try {
             result = await binding.worker.runtime.request(

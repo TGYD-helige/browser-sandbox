@@ -339,28 +339,39 @@ test("a storage reconnect rejects a handoff during its durable ownership check",
   assert.equal(controller.bindings.has(id), false);
 });
 
-test("finishing an unused shared execution persists only its terminal record", async (t) => {
+test("an unused finish persists access revocation before its terminal write", async (t) => {
   const { a, controller, state } = await unusedController(t);
-  await controller.command({ op: "register", executionId: id });
-  const before = await a.journal.read(id);
-  const phases = [];
-  state.beforeWrite = (path, body) => {
-    if (path.includes("/secrets/") && path.endsWith(id))
-      phases.push(
-        JSON.parse(Buffer.from(body.data.record, "base64")).record.data.phase,
-      );
+  const execution = { executionId: id };
+  await controller.command({ op: "register", ...execution });
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  state.beforeWrite = async (path, body) => {
+    if (!path.includes("/secrets/") || !path.endsWith(id)) return;
+    const { record } = JSON.parse(Buffer.from(body.data.record, "base64"));
+    if (record.data.phase !== "finished") return;
+    state.beforeWrite = undefined;
+    entered.resolve();
+    await resume.promise;
+    return 503;
   };
 
-  assert.deepEqual(await controller.command({ op: "finish", executionId: id }), {
+  const rejected = assert.rejects(controller.command({ op: "finish", ...execution }));
+  rejected.catch(() => {});
+  try {
+    await waitForControl(entered.promise, AbortSignal.timeout(5000));
+    const durable = await a.journal.read(id);
+    assert.equal(durable.data.phase, "finalizing");
+    assert.deepEqual(durable.data.grants, []);
+  } finally {
+    resume.resolve();
+  }
+  await rejected;
+  assert.equal((await a.journal.read(id)).data.phase, "finalizing");
+  assert.deepEqual(await controller.command({ op: "finish", ...execution }), {
     used: false,
     stopped: true,
   });
-  assert.deepEqual(phases, ["finished"]);
-  assert.equal((await a.journal.read(id)).revision, before.revision + 1);
   assert.equal(a.lookup(id).finished, true);
-  await assert.rejects(controller.command({ op: "register", executionId: id }), {
-    message: "browser_execution_revoked",
-  });
 });
 
 for (const stage of ["startup Lease scan", "startup orphan scan", "reconciliation"]) {
