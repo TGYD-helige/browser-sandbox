@@ -1825,6 +1825,69 @@ for (const loseAck of [false, true]) {
   });
 }
 
+test("a separate viewer acquires control only after revoked presentation cleanup settles", {
+  timeout: 5000,
+}, async (t) => {
+  const paused = Promise.withResolvers();
+  const f = await fixture(t, {
+    automation: {
+      async pause() {
+        paused.resolve();
+      },
+      async resume() {},
+    },
+  });
+  const sizing = await f.issue({ resize: true });
+  await f.agent(sizing.cdpUrl);
+  await f.host({
+    op: "session",
+    executionId: f.executionId,
+    action: "retain",
+    durationMs: 15000,
+  });
+  const view = await f.viewer(sizing.viewerUrl);
+  const { generation } = await view.wait(
+    (message) => message.type === "state" && message.generation,
+  );
+  const { targetId } = await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (await view.command("resize", { generation, targetId, width: 1000, height: 700 }))
+      .type,
+    "result",
+  );
+  const clear = f.blockBrowserCommand("Emulation.clearDeviceMetricsOverride");
+  t.after(clear.release);
+  await f.host({ op: "access_revoke", executionId: f.executionId });
+  const chrome = await clear.entered;
+  const observer = await f.issue({ control: true, actorId: "separate-viewer" });
+  const control = await f.viewer(observer.viewerUrl);
+  await control.wait((message) => message.type === "frame");
+  const acquire = control.command("acquire");
+  acquire.catch(() => {});
+  try {
+    await paused.promise;
+    await f.agent(observer.cdpUrl);
+    assert.equal(
+      (
+        await f.gateway.command(
+          { op: "worker_status", executionId: f.executionId },
+          true,
+        )
+      ).takeover,
+      "automation",
+    );
+    chrome.terminate();
+  } finally {
+    clear.release();
+  }
+  assert.equal((await acquire).result.state, "human");
+  assert.equal(
+    (await f.host({ op: "takeover_release", executionId: f.executionId })).state,
+    "automation",
+  );
+  await f.agent(observer.cdpUrl);
+});
+
 test("a lost resize-only reset leaves automation and replacement sizing usable", {
   timeout: 5000,
 }, async (t) => {

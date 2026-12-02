@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type WebSocket from "ws";
 import { requestArchive } from "./archive-channel.js";
+import { waitForControl } from "./automation-control.js";
 import {
   BrowserCleanupUnconfirmed,
   VerifiedBrowserCheckpointFailure,
@@ -437,6 +438,17 @@ export async function createExecutions({
       const browser = await starting;
       signal?.throwIfAborted();
       if (entry.revoked || entry.starting !== starting) fail("browser_view_lost");
+      const { viewport } = entry;
+      if (
+        viewport?.closed &&
+        ["acquire", "readback", "release", "completeRequest", "frame"].includes(
+          request.action?.op,
+        )
+      ) {
+        const cleanup = viewport.close();
+        await (signal ? waitForControl(cleanup, signal) : cleanup);
+        if (entry.revoked || entry.starting !== starting) fail("browser_view_lost");
+      }
       const takeover = takeoverFor(entry, browser.endpoint);
       clearTimeout(entry.idle);
       entry.idle = null;
