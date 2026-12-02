@@ -27,7 +27,20 @@ export class BrowserViewport {
     this.signal.removeEventListener("abort", this.stop);
     this.closing = (async () => {
       try {
-        if (this.applying) await this.applying;
+        if (this.applying) {
+          try {
+            await this.applying;
+          } catch (error) {
+            // Chrome rejected this size; earlier acknowledged overrides still need clearing.
+            if (
+              !(
+                error instanceof Error &&
+                error.message === "browser_cdp_operation_failed"
+              )
+            )
+              throw error;
+          }
+        }
         if (this.signal.aborted || !this.sessions.size) return;
         const cdp = await this.connecting;
         await Promise.all(

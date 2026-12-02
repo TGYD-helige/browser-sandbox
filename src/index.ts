@@ -15,6 +15,7 @@ export { createDockerBackend } from "./docker-backend.js";
 export { createGateway } from "./gateway.js";
 export type {
   BrowserAccess,
+  BrowserCdpAccess,
   Endpoint,
   Registration,
   StorageAdapter,

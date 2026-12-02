@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket, { WebSocketServer } from "ws";
 import { connectCdp } from "../dist/cdp.js";
+import { createExecutions } from "../dist/executions.js";
 import { createGateway } from "../dist/gateway.js";
 import { attachStorage, hostRequest } from "../dist/host-client.js";
 import {
@@ -24,6 +25,44 @@ const ids = [
   "11111111-1111-4111-8111-111111111111",
   "22222222-2222-4222-8222-222222222222",
 ];
+
+test("takeover awaiting launch cannot attach to a retired generation", {
+  timeout: 3000,
+}, async (t) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), "retired-takeover-"));
+  const entered = Promise.withResolvers();
+  const launch = Promise.withResolvers();
+  const executions = await createExecutions({
+    dataRoot,
+    getPort: () => 0,
+    maxBrowsers: 1,
+    startupTimeoutMs: 1000,
+    maxSessionMs: 30000,
+    launch: async () => {
+      entered.resolve();
+      return launch.promise;
+    },
+  });
+  t.after(async () => {
+    launch.resolve({ endpoint: "invalid", async close() {} });
+    await executions.stop();
+    await rm(dataRoot, { recursive: true, force: true });
+  });
+  const executionId = ids[0];
+  await executions.command({ op: "register", executionId }, true);
+  const entry = executions.get(executionId);
+  const started = executions.ensureStarted(entry);
+  await entered.promise;
+  const status = executions.command(
+    { op: "takeover", executionId, action: { op: "status" } },
+    true,
+  );
+  const retired = executions.retire(entry);
+  launch.resolve({ endpoint: "invalid", async close() {} });
+  await assert.rejects(status, /browser_view_lost/);
+  await Promise.all([retired, started]);
+  assert.equal(entry.takeover, null);
+});
 
 test("startup cancellation reaches Profile acquisition and prevents a late launch", async () => {
   let signal,

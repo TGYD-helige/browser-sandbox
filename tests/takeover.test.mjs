@@ -352,6 +352,62 @@ test("human input consumes one fresh frame and rejects navigation and out-of-bou
   );
 });
 
+for (const [op, fail] of [
+  ["readback", false],
+  ["acquire", false],
+  ["acquire", true],
+  ["release", false],
+]) {
+  test(`uncertain viewport cleanup keeps ${op} fenced after ${fail ? "failed" : "successful"} browser reply`, async () => {
+    const b = browser();
+    const entered = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    let block = false,
+      reads = 0;
+    const control = new Takeover(
+      "ws://unused",
+      async () => {},
+      async () => {
+        const cdp = await b.connect();
+        return {
+          ...cdp,
+          async call(method, params) {
+            if (
+              block &&
+              method === "Target.getTargets" &&
+              ++reads === (op === "acquire" ? 2 : 1)
+            ) {
+              entered.resolve();
+              await reply.promise;
+              if (fail) throw Error("browser_cdp_operation_failed");
+            }
+            return cdp.call(method, params);
+          },
+        };
+      },
+    );
+    const identity = { actorId: "viewer", leaseId: "viewer", automationStopped: true };
+    const lease =
+      op === "release"
+        ? await control.command({ op: "acquire", ...identity })
+        : undefined;
+    block = true;
+    const transition = control.command({
+      op,
+      ...identity,
+      epoch: lease?.epoch,
+      origin: "https://example.com",
+      url: "https://example.com/api/me",
+    });
+    await entered.promise;
+    control.uncertainMutation(Error("browser_cdp_closed"));
+    reply.resolve();
+    await assert.rejects(transition, /browser_stop_uncertain/);
+    assert.equal(control.state, "uncertain");
+    assert.throws(() => control.releaseFromHost(), /browser_stop_uncertain/);
+  });
+}
+
 test("same-origin JSON readback fences automation and rejects cross-origin or credentialed URLs", async () => {
   const b = browser();
   const control = new Takeover("ws://unused", async () => {}, b.connect);

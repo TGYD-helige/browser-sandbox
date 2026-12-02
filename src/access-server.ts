@@ -6,8 +6,8 @@ import { type AutomationCoordinator, waitForControl } from "./automation-control
 import { attachCdpProxy } from "./cdp-proxy.js";
 import { createHttpHandler } from "./http-routes.js";
 import {
-  previousViewerReleaseIntentToken,
-  viewerReleaseIntentToken,
+  savedViewerReleaseIntent,
+  validViewerReleaseIntent,
 } from "./worker-protocol.js";
 
 export type { AutomationCoordinator } from "./automation-control.js";
@@ -96,10 +96,10 @@ export async function createAccessServer({
   const worker = options.workerExecutionId as string | undefined;
   let workerEntry: any;
   let pendingViewerToken: string;
-  let rejectedViewerToken: string;
+  let pendingViewerIntent: string | undefined;
+  let rejectedViewerRelease: { token: string; intent?: string } | undefined;
   let completedViewerRelease: {
     token: string;
-    intentToken?: string;
     error?: Error;
     completedByHost?: true;
   };
@@ -335,7 +335,7 @@ export async function createAccessServer({
       return { entry: grant.entry, signal: grant.life.signal };
     },
   });
-  function rejectedViewerRelease(reportViewerToken: boolean | undefined) {
+  function reportRejectedRelease(reportViewerToken: boolean | undefined) {
     if (!reportViewerToken) throw Error("browser_viewer_release_rejected_busy");
     return { rejectedBusy: true, viewerToken: references.get("view").token };
   }
@@ -344,12 +344,11 @@ export async function createAccessServer({
     viewerToken: string,
     signal: AbortSignal,
     reportRejectedViewerToken?: boolean,
-    intentToken?: string,
   ) {
     signal.throwIfAborted();
     if (worker) {
-      if (viewerToken === rejectedViewerToken && rejectedViewerToken)
-        return rejectedViewerRelease(reportRejectedViewerToken);
+      if (viewerToken === rejectedViewerRelease?.token)
+        return reportRejectedRelease(reportRejectedViewerToken);
       if (
         completedViewerRelease &&
         completedViewerRelease.token === viewerToken &&
@@ -367,58 +366,61 @@ export async function createAccessServer({
         throw Error("browser_access_request_invalid");
     }
     if (releasingViewers.has(entry)) throw Error("browser_viewer_release_in_progress");
-    releasingViewers.add(entry);
     try {
-      // Release after queued input. A rejected transition leaves the current viewers intact.
       return await automationControl.run(entry, signal, async () => {
-        let result: { state: string; revoked: boolean };
-        let stopFailure: Error | undefined;
+        releasingViewers.add(entry);
         try {
-          result = await executions.dispatch(
-            { op: "takeover_release", executionId: entry.executionId },
-            signal,
-          );
-        } catch (error) {
-          if (errorCode(error) !== "browser_stop_uncertain") throw error;
-          stopFailure = error as Error;
+          let result: { state: string; revoked: boolean };
+          let stopFailure: Error | undefined;
+          try {
+            result = await executions.dispatch(
+              { op: "takeover_release", executionId: entry.executionId },
+              signal,
+            );
+          } catch (error) {
+            if (errorCode(error) !== "browser_stop_uncertain") throw error;
+            stopFailure = error as Error;
+          }
+          automationControl.clearConfirmation(entry);
+          viewerRevisions.delete(entry);
+          for (const grant of grants.values())
+            if (
+              grant.entry === entry &&
+              grant.kind === "view" &&
+              grant !== references.get("view")
+            )
+              grant.cleanup();
+          if (worker) {
+            references.get("view").token = viewerToken;
+            completedViewerRelease = {
+              token: viewerToken,
+              error: stopFailure,
+              completedByHost:
+                reportRejectedViewerToken !== undefined ? true : undefined,
+            };
+            pendingViewerToken = undefined;
+            pendingViewerIntent = undefined;
+            rejectedViewerRelease = undefined;
+          }
+          if (stopFailure) throw stopFailure;
+          return result;
+        } finally {
+          // A cancelled caller can return before the worker settles the release.
+          releasingViewers.delete(entry);
         }
-        automationControl.clearConfirmation(entry);
-        viewerRevisions.delete(entry);
-        for (const grant of grants.values())
-          if (
-            grant.entry === entry &&
-            grant.kind === "view" &&
-            grant !== references.get("view")
-          )
-            grant.cleanup();
-        if (worker) {
-          references.get("view").token = viewerToken;
-          completedViewerRelease = {
-            token: viewerToken,
-            intentToken,
-            error: stopFailure,
-            completedByHost: reportRejectedViewerToken !== undefined ? true : undefined,
-          };
-          pendingViewerToken = undefined;
-          rejectedViewerToken = undefined;
-        }
-        if (stopFailure) throw stopFailure;
-        return result;
       });
     } catch (error) {
-      // A legacy viewer handshake cannot update its controller's journal.
       if (
         worker &&
         reportRejectedViewerToken !== undefined &&
         errorCode(error) === "browser_control_busy"
       ) {
         pendingViewerToken = undefined;
-        rejectedViewerToken = viewerToken;
-        return rejectedViewerRelease(reportRejectedViewerToken);
+        rejectedViewerRelease = { token: viewerToken, intent: pendingViewerIntent };
+        pendingViewerIntent = undefined;
+        return reportRejectedRelease(reportRejectedViewerToken);
       }
       throw error;
-    } finally {
-      releasingViewers.delete(entry);
     }
   }
 
@@ -453,43 +455,16 @@ export async function createAccessServer({
         try {
           const auth = JSON.parse(String(raw));
           if (auth.type !== "authenticate") throw Error();
-          let viewerToken = auth.token;
-          const legacy = worker && auth.viewerId === undefined;
-          const current = references.get("view")?.token;
-          let intentToken: string | undefined;
-          if (
-            legacy &&
-            current &&
-            auth.token ===
-              viewerReleaseIntentToken(current, references.get("cdp").token)
-          ) {
-            // An older controller can retain the intent reference before prepare is delivered.
-            intentToken = auth.token;
-            pendingViewerToken ??= randomBytes(32).toString("hex");
-            viewerToken = pendingViewerToken;
-          }
-          if (worker && pendingViewerToken) {
-            if (viewerToken !== pendingViewerToken)
-              throw Error("browser_access_denied");
-            await releaseViewers(
-              workerEntry,
-              viewerToken,
-              AbortSignal.timeout(5000),
-              undefined,
-              intentToken,
-            ).catch((error) => {
-              if (errorCode(error) !== "browser_stop_uncertain") throw error;
-            });
-            if (client.readyState !== WebSocket.OPEN) return;
-          }
-          if (
-            legacy &&
-            typeof viewerToken === "string" &&
-            (viewerToken === rejectedViewerToken ||
-              viewerToken === completedViewerRelease?.intentToken)
-          ) {
-            viewerToken = references.get("view").token;
-          }
+          // Admission only resolves a terminal busy receipt. The host owns handback.
+          const rejected = rejectedViewerRelease;
+          const viewerToken =
+            worker &&
+            auth.viewerId === undefined &&
+            typeof auth.token === "string" &&
+            rejected &&
+            (auth.token === rejected.token || auth.token === rejected.intent)
+              ? references.get("view").token
+              : auth.token;
           grant = resolve(viewerToken, "view");
           if (!grant || pendingViewerToken || releasingViewers.has(grant.entry))
             throw Error();
@@ -903,6 +878,10 @@ export async function createAccessServer({
           cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${references.get("cdp").token}`,
           viewerToken: references.get("view").token,
         };
+      pendingViewerToken = undefined;
+      pendingViewerIntent = undefined;
+      rejectedViewerRelease = undefined;
+      completedViewerRelease = undefined;
       workerEntry = entry;
       references.set("cdp", issue(entry, "cdp", false, Number.MAX_SAFE_INTEGER));
       references.set("view", issue(entry, "view", false, Number.MAX_SAFE_INTEGER));
@@ -914,25 +893,24 @@ export async function createAccessServer({
     viewerReleaseRecovery(token: unknown) {
       if (token === undefined) return {};
       const current = references.get("view")?.token;
-      if (current && token === completedViewerRelease?.intentToken)
-        return { viewerReleaseCurrentToken: current };
-      if (
+      if (token === pendingViewerToken) return { viewerReleasePending: true };
+      const rejected =
+        rejectedViewerRelease &&
+        (token === rejectedViewerRelease.token ||
+          token === rejectedViewerRelease.intent);
+      const intent =
         current &&
-        (token === viewerReleaseIntentToken(current, references.get("cdp").token) ||
-          token === previousViewerReleaseIntentToken(current))
-      )
+        savedViewerReleaseIntent(token, current, references.get("cdp").token);
+      if (pendingViewerToken && (token === current || rejected || intent))
         return {
           viewerReleasePreparing: true,
           viewerReleaseCurrentToken: current,
+          viewerReleaseIntent: pendingViewerIntent,
         };
-      if (token === rejectedViewerToken)
-        return {
-          viewerReleasePending: true,
-          viewerReleaseCurrentToken: references.get("view").token,
-        };
-      if (token === pendingViewerToken) return { viewerReleasePending: true };
-      if (pendingViewerToken && token === current)
-        return { viewerReleasePreparing: true };
+      if (rejected)
+        return { viewerReleasePending: true, viewerReleaseCurrentToken: current };
+      if (intent)
+        return { viewerReleasePreparing: true, viewerReleaseCurrentToken: current };
       return {};
     },
     browserStarting(entry: any) {
@@ -952,8 +930,10 @@ export async function createAccessServer({
       const entry = executions.get(request.executionId);
       if (!entry || entry.revoked || executions.closing)
         throw Error("browser_execution_revoked");
-      if (request.op === "access_create") {
-        if (releasingViewers.has(entry)) throw Error("browser_control_busy");
+      if (request.op === "access_create" || request.op === "access_create_cdp") {
+        const viewerRequested = request.op === "access_create";
+        if (viewerRequested && releasingViewers.has(entry))
+          throw Error("browser_control_busy");
         const durationMs = request.durationMs ?? 600_000;
         if (
           !Number.isInteger(durationMs) ||
@@ -966,6 +946,7 @@ export async function createAccessServer({
           throw Error("browser_access_request_invalid");
         const viewport = viewportOwners.get(entry);
         if (
+          viewerRequested &&
           request.resize &&
           viewport &&
           !(
@@ -976,9 +957,16 @@ export async function createAccessServer({
           )
         )
           throw Error("browser_viewport_busy");
-        if (grants.size >= 2000) throw Error("browser_access_capacity_exceeded");
+        if (grants.size + (viewerRequested ? 2 : 1) > 2000)
+          throw Error("browser_access_capacity_exceeded");
         const expiresAt = Date.now() + durationMs;
         const agent = issue(entry, "cdp", false, expiresAt);
+        const cdp = {
+          executionId: entry.executionId,
+          cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${agent.token}`,
+          expiresAt,
+        };
+        if (!viewerRequested) return cdp;
         const viewer = issue(
           entry,
           "view",
@@ -991,15 +979,28 @@ export async function createAccessServer({
         const viewerRevision = randomUUID();
         viewerRevisions.set(entry, viewerRevision);
         return {
-          executionId: entry.executionId,
-          cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${agent.token}`,
+          ...cdp,
           viewerUrl: `${origin}/view#${viewer.token}`,
           viewerRevision,
-          expiresAt,
         };
       }
       if (worker && request.op === "takeover_prepare_release") {
         signal.throwIfAborted();
+        if (request.intentToken !== undefined) {
+          if (
+            !validViewerReleaseIntent(
+              request.intentToken,
+              references.get("view").token,
+              references.get("cdp").token,
+            )
+          )
+            throw Error("browser_access_request_invalid");
+          if (rejectedViewerRelease?.intent === request.intentToken)
+            return { viewerToken: rejectedViewerRelease.token };
+          if (pendingViewerIntent && pendingViewerIntent !== request.intentToken)
+            throw Error("browser_viewer_release_in_progress");
+          pendingViewerIntent = request.intentToken;
+        }
         pendingViewerToken ??= randomBytes(32).toString("hex");
         return { viewerToken: pendingViewerToken };
       }

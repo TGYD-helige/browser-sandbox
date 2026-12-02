@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { ControlPeer } from "./network-control.js";
 import type { SessionStatus } from "./session.js";
 import type { ControlState } from "./takeover.js";
@@ -6,16 +6,40 @@ import type { ControlState } from "./takeover.js";
 export const LEGACY_WORKER_PROTOCOL = "browser-sandbox.worker/v1";
 export const WORKER_PROTOCOL = "browser-sandbox.worker/v2";
 
-/** Only the controller and worker hold both private execution references. */
-export function viewerReleaseIntentToken(current: string, cdpReference: string) {
+/** Bind each release intent to its operation and both private execution references. */
+function intentMac(current: string, cdpReference: string, nonce?: string) {
   const cdpToken = cdpReference.slice(cdpReference.lastIndexOf("/") + 1);
-  return createHmac("sha256", cdpToken)
-    .update(`viewer-release-intent:${current}`)
-    .digest("hex");
+  const mac = createHmac("sha256", cdpToken).update(`viewer-release-intent:${current}`);
+  return (nonce === undefined ? mac : mac.update(`:${nonce}`)).digest("hex");
 }
-/** Pre-upgrade journals used this marker only for private status reconciliation. */
-export function previousViewerReleaseIntentToken(current: string) {
-  return createHmac("sha256", current).update("viewer-release-intent").digest("hex");
+export function viewerReleaseIntentToken(current: string, cdpReference: string) {
+  const nonce = randomBytes(16).toString("hex");
+  return nonce + intentMac(current, cdpReference, nonce).slice(0, 32);
+}
+export function validViewerReleaseIntent(
+  token: unknown,
+  current: string,
+  cdpReference: string,
+) {
+  if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) return false;
+  const nonce = token.slice(0, 32);
+  return timingSafeEqual(
+    Buffer.from(token.slice(32), "hex"),
+    Buffer.from(intentMac(current, cdpReference, nonce).slice(0, 32), "hex"),
+  );
+}
+/** Legacy preparing journals are recoverable through private status only. */
+export function savedViewerReleaseIntent(
+  token: unknown,
+  current: string,
+  cdpReference: string,
+) {
+  return (
+    validViewerReleaseIntent(token, current, cdpReference) ||
+    token === intentMac(current, cdpReference) ||
+    token ===
+      createHmac("sha256", current).update("viewer-release-intent").digest("hex")
+  );
 }
 export interface WorkerStatus {
   protocol: typeof WORKER_PROTOCOL;
@@ -26,6 +50,7 @@ export interface WorkerStatus {
   viewerReleasePending?: true;
   viewerReleasePreparing?: true;
   viewerReleaseCurrentToken?: string;
+  viewerReleaseIntent?: string;
 }
 
 export type WorkerViewerReleaseResult =

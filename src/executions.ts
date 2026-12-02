@@ -433,7 +433,11 @@ export async function createExecutions({
       if (!host) fail("browser_host_authority_required");
       const entry = executions.get(request.executionId);
       if (!entry?.starting || entry.revoked) fail("browser_page_unavailable");
-      const takeover = takeoverFor(entry, (await entry.starting).endpoint);
+      const starting = entry.starting;
+      const browser = await starting;
+      signal?.throwIfAborted();
+      if (entry.revoked || entry.starting !== starting) fail("browser_view_lost");
+      const takeover = takeoverFor(entry, browser.endpoint);
       clearTimeout(entry.idle);
       entry.idle = null;
       try {

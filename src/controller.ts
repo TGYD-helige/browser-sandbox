@@ -43,7 +43,8 @@ import type { SessionStatus } from "./session.js";
 import { createWorkerAdmission, type WorkerSlot } from "./worker-admission.js";
 import {
   LEGACY_WORKER_PROTOCOL,
-  previousViewerReleaseIntentToken,
+  savedViewerReleaseIntent,
+  validViewerReleaseIntent,
   viewerReleaseIntentToken,
   WORKER_PROTOCOL,
   type WorkerStatus,
@@ -1025,7 +1026,17 @@ export async function createController(options: ControllerOptions) {
       let prepared: { viewerToken: string };
       try {
         prepared = await worker.runtime.request<{ viewerToken: string }>(
-          { op: "takeover_prepare_release", executionId: binding.executionId },
+          {
+            op: "takeover_prepare_release",
+            executionId: binding.executionId,
+            intentToken: validViewerReleaseIntent(
+              binding.endpoint.viewerToken,
+              current,
+              binding.endpoint.cdpUrl,
+            )
+              ? binding.endpoint.viewerToken
+              : undefined,
+          },
           { signal, timeoutMs: 10000 },
         );
       } catch (error) {
@@ -1445,7 +1456,8 @@ export async function createController(options: ControllerOptions) {
       await persist(binding);
       return result;
     }
-    if (request.op === "access_create") {
+    if (request.op === "access_create" || request.op === "access_create_cdp") {
+      const viewerRequested = request.op === "access_create";
       const durationMs = request.durationMs ?? 600000;
       if (
         !Number.isInteger(durationMs) ||
@@ -1457,9 +1469,20 @@ export async function createController(options: ControllerOptions) {
       )
         throw Error("browser_access_request_invalid");
       if (binding.worker && binding.generation) await checkGeneration(binding, signal);
-      if (binding.viewerReleasePending) await finishViewerRelease(binding, signal);
-      if (grants.size >= 1999) throw Error("browser_access_capacity_exceeded");
+      if (viewerRequested && binding.viewerReleasePending)
+        await finishViewerRelease(binding, signal);
+      if (grants.size + (viewerRequested ? 2 : 1) > 2000)
+        throw Error("browser_access_capacity_exceeded");
       const agent = issue(binding, "cdp", durationMs);
+      const cdp = {
+        executionId: id,
+        cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${scopedCapability(id, agent.token, "/")}`,
+        expiresAt: agent.expiresAt,
+      };
+      if (!viewerRequested) {
+        await persist(binding);
+        return cdp;
+      }
       const viewer = issue(
         binding,
         "view",
@@ -1471,11 +1494,9 @@ export async function createController(options: ControllerOptions) {
       binding.viewerRevision = randomUUID();
       await persist(binding);
       return {
-        executionId: id,
-        cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${scopedCapability(id, agent.token, "/")}`,
+        ...cdp,
         viewerUrl: `${origin}/view#${scopedCapability(id, viewer.token, ".")}`,
         viewerRevision: binding.viewerRevision,
-        expiresAt: agent.expiresAt,
       };
     }
     if (
@@ -2049,12 +2070,19 @@ export async function createController(options: ControllerOptions) {
               status.viewerReleaseCurrentToken ?? binding.endpoint.viewerToken;
             if (!validWorkerViewerToken(current))
               throw Error("browser_worker_status_invalid");
+            const marker = status.viewerReleaseIntent ?? binding.endpoint.viewerToken;
             binding.viewerReleasePending = true;
             binding.viewerReleasePreparing = true;
             binding.viewerReleasePreviousToken = current;
             binding.endpoint = {
               ...binding.endpoint,
-              viewerToken: viewerReleaseIntentToken(current, binding.endpoint.cdpUrl),
+              viewerToken: savedViewerReleaseIntent(
+                marker,
+                current,
+                binding.endpoint.cdpUrl,
+              )
+                ? marker
+                : viewerReleaseIntentToken(current, binding.endpoint.cdpUrl),
             };
           } else if (
             binding.endpoint &&
@@ -3019,12 +3047,11 @@ export function validateControllerRecord(data: any) {
       !validWorkerViewerToken(data.viewerReleasePreviousToken) ||
       data.viewerReleasePreviousToken === data.endpoint.viewerToken ||
       (data.viewerReleasePreparing &&
-        previousViewerReleaseIntentToken(data.viewerReleasePreviousToken) !==
-          data.endpoint.viewerToken &&
-        viewerReleaseIntentToken(
+        !savedViewerReleaseIntent(
+          data.endpoint.viewerToken,
           data.viewerReleasePreviousToken,
           data.endpoint.cdpUrl,
-        ) !== data.endpoint.viewerToken))
+        )))
   )
     invalid();
   if (

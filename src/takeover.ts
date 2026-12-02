@@ -39,8 +39,10 @@ export class Takeover {
 
   async confirmMutation(signal: AbortSignal | undefined, send: () => Promise<unknown>) {
     signal?.throwIfAborted();
+    this.checkMutation();
     try {
       await send();
+      this.checkMutation();
     } catch (error) {
       if (
         error instanceof Error &&
@@ -56,6 +58,10 @@ export class Takeover {
     this.state = "uncertain";
     this.uncertainReason = "mutation";
     return Error("browser_stop_uncertain", { cause });
+  }
+
+  private checkMutation() {
+    if (this.uncertainReason === "mutation") throw Error("browser_stop_uncertain");
   }
 
   private expireLease() {
@@ -142,6 +148,7 @@ export class Takeover {
           cdp.close();
         }
       } finally {
+        this.checkMutation();
         this.uncertainReason = stopped ? undefined : "stop";
         this.state = stopped ? "automation" : "uncertain";
       }
@@ -154,6 +161,8 @@ export class Takeover {
         (typeof targetId !== "string" || !targetId || targetId.length > 128)
       )
         throw Error("browser_page_unavailable");
+      const page = await this.page(signal, targetId);
+      this.expireLease();
       return {
         state: this.state,
         expiresAt: this.expiresAt || undefined,
@@ -161,7 +170,7 @@ export class Takeover {
         ...(request.actorId === this.actorId
           ? { epoch: this.epoch, leaseId: this.leaseId }
           : {}),
-        ...(await this.page(signal, targetId)),
+        ...page,
       };
     }
     if (this.uncertainReason === "stop" || this.uncertainReason === "mutation")
@@ -176,13 +185,16 @@ export class Takeover {
       )
         throw Error("browser_takeover_request_invalid");
       const same = request.actorId === this.actorId && request.leaseId === this.leaseId;
-      if (this.state === "human" && same && Date.now() < this.expiresAt)
+      if (this.state === "human" && same && Date.now() < this.expiresAt) {
+        const page = await this.page(signal);
+        this.checkMutation();
         return {
           state: this.state,
           epoch: this.epoch,
           expiresAt: this.expiresAt,
-          ...(await this.page(signal)),
+          ...page,
         };
+      }
       if (
         this.state !== "automation" &&
         !(
@@ -205,6 +217,7 @@ export class Takeover {
         stopped = true;
         const page = await this.page(signal, request.targetId ?? this.targetId);
         signal?.throwIfAborted();
+        this.checkMutation();
         this.origin = page.origin;
         this.targetId = page.targetId;
         this.expiresAt = Date.now() + 10 * 60_000;
@@ -217,6 +230,7 @@ export class Takeover {
           ...page,
         };
       } catch (error) {
+        this.checkMutation();
         this.uncertainReason = stopped ? "stopped" : "stop";
         this.state = "uncertain";
         if (stopped) throw error;
@@ -256,6 +270,7 @@ export class Takeover {
       this.state = "stopping";
       try {
         const page = await this.page(signal);
+        this.checkMutation();
         if (
           page.origin !== this.origin ||
           request.origin !== page.origin ||
@@ -276,6 +291,7 @@ export class Takeover {
         };
         return result;
       } catch (error) {
+        this.checkMutation();
         this.state = "uncertain";
         throw error;
       }
@@ -286,6 +302,7 @@ export class Takeover {
     }
     if (request.op === "renew") {
       const page = await this.page(signal);
+      this.checkMutation();
       if (page.origin !== this.origin || page.targetId !== this.targetId)
         throw Error("browser_origin_mismatch");
       this.expiresAt = Date.now() + 10 * 60_000;
