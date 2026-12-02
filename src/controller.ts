@@ -2323,6 +2323,8 @@ export async function createController(options: ControllerOptions) {
         await loadOwned(id, workers, orphan);
         takenOver.delete(id);
       } catch (error) {
+        if (isOwnershipChange(errorCode(error)) && ownership.owns(id))
+          takenOver.add(id);
         recordFailure(error);
       }
     };

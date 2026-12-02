@@ -41,6 +41,11 @@ async function proxyFixture(t, origin, observe = () => {}) {
     observe(res);
     forwardControllerRequest(req, res, origin);
   });
+  const connections = new Set();
+  server.on("connection", (socket) => {
+    connections.add(socket);
+    socket.once("close", () => connections.delete(socket));
+  });
   server.on("upgrade", (req, socket, head) =>
     forwardControllerRequest(req, socket, origin, head),
   );
@@ -48,7 +53,7 @@ async function proxyFixture(t, origin, observe = () => {}) {
   t.after(
     () =>
       new Promise((resolve) => {
-        server.closeAllConnections();
+        for (const socket of connections) socket.destroy();
         server.close(resolve);
       }),
   );

@@ -397,7 +397,9 @@ for (const mutation of [
             allowedDomains: [],
             registeredAt: Date.now(),
             lastActivityAt: Date.now(),
-            grants: [{ kind: "cdp", token: "a".repeat(64) }],
+            grants: [
+              { kind: "cdp", token: "a".repeat(64), control: false, resize: false },
+            ],
           }
         : { phase: "finished", registrationAborted: mutation === "execution deletion" };
     if (profileId) {
@@ -436,6 +438,94 @@ for (const mutation of [
     assert.equal(b.epoch(id), previous.epoch + 1);
     assert.deepEqual((await b.journal.read(id)).data, data);
   });
+
+for (const [mutation, renewals] of [
+  ["execution release", 1],
+  ["execution deletion", 1],
+  ["grant indexing", 1],
+  ["grant indexing", 2],
+])
+  test(`startup recovers ${mutation} after ${renewals} same-owner Lease renewal(s)`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const { a, state, cleanups } = await fixture(t);
+    const previous = await a.resolve(id, true);
+    const token = "b".repeat(64);
+    await a.journal.create(
+      id,
+      mutation === "grant indexing"
+        ? {
+            phase: "registered",
+            incarnation: other,
+            allowedDomains: [],
+            registeredAt: Date.now(),
+            lastActivityAt: Date.now(),
+            grants: [{ kind: "cdp", token, control: false, resize: false }],
+          }
+        : { phase: "finished", registrationAborted: mutation === "execution deletion" },
+    );
+    let remaining = renewals;
+    const renew = async (path) => {
+      if (!path.includes("/leases/") || !path.endsWith(id)) return;
+      state.beforeWrite = state.beforeDelete = undefined;
+      const version = a.leaseMetadata(id).resourceVersion;
+      t.mock.timers.tick(1);
+      await a.renew();
+      assert.notEqual(a.leaseMetadata(id).resourceVersion, version);
+      assert.equal(a.lookup(id).uid, previous.uid);
+      assert.equal(a.lookup(id).epoch, previous.epoch);
+      if (--remaining) state.beforeWrite = renew;
+    };
+    if (mutation === "execution deletion") state.beforeDelete = renew;
+    else state.beforeWrite = renew;
+
+    const controller = await createController({
+      ownership: a,
+      port: 0,
+      peerPort: 0,
+      reconciliationMs: 60000,
+      backend: { list: async () => [] },
+    });
+    cleanups.unshift(() => controller.stop({ finalize: false }));
+    assert.equal(remaining, 0);
+    if (renewals > 1) {
+      assert.equal(controller.bindings.has(id), false);
+      await controller.reconcile();
+    }
+    if (mutation === "grant indexing") {
+      assert.equal(controller.bindings.get(id)?.phase, "registered");
+      assert.equal(a.findCapability(token), id);
+    } else if (mutation === "execution release") {
+      assert.equal(a.lookup(id)?.replica, "");
+      assert.equal(a.lookup(id)?.finished, true);
+    } else {
+      assert.equal(a.lookup(id), undefined);
+      assert.equal(await a.journal.read(id), undefined);
+    }
+  });
+
+test("a renewal conflict does not let stale completion delete a newer execution record", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { a, state } = await fixture(t);
+  const owner = await a.resolve(id, true);
+  const terminal = await a.journal.create(id, {
+    phase: "finished",
+    registrationAborted: true,
+  });
+  const active = { phase: "registered", incarnation: other };
+  state.beforeDelete = async (path) => {
+    if (!path.includes("/leases/") || !path.endsWith(id)) return;
+    state.beforeDelete = undefined;
+    await a.journal.update(id, terminal.revision, active);
+    t.mock.timers.tick(1);
+    await a.renew();
+  };
+  await assert.rejects(a.complete(id), {
+    message: "browser_kubernetes_operation_failed",
+    status: 409,
+  });
+  assert.equal(a.lookup(id)?.uid, owner.uid);
+  assert.deepEqual((await a.journal.read(id)).data, active);
+});
 
 test("startup reports an orphan claim API failure without attempting later orphan claims", async (t) => {
   const { a, state, objects } = await fixture(t);
