@@ -1,5 +1,11 @@
 import { execFile } from "node:child_process";
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import {
+  type CipherGCM,
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+} from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -43,25 +49,24 @@ function compatibleVersion(saved, current) {
   }
   return true;
 }
-const digest = async (file, signal?: AbortSignal) => {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file, { signal })) hash.update(chunk);
-  return hash.digest("hex");
-};
 const transient = (name) =>
   /^(profile\/)?(Singleton(?:Socket|Lock|Cookie)|DevToolsActivePort)$/.test(name) ||
   /^(profile\/)?Default\/(Sessions|Session Storage|Cache|Code Cache|GPUCache)(\/|$)/.test(
     name,
   ) ||
   /^(profile\/)?(GPUCache|ShaderCache|GrShaderCache)(\/|$)/.test(name);
-function bounded(limit) {
-  let bytes = 0;
-  return new Transform({
-    transform(chunk, _, cb) {
-      bytes += chunk.length;
-      cb(bytes > limit ? Error("browser_profile_capacity_exceeded") : null, chunk);
+function measureArchive(limit: number) {
+  let byteSize = 0;
+  const hash = createHash("sha256");
+  const stream = new Transform({
+    transform(chunk: Buffer, _, callback) {
+      byteSize += chunk.length;
+      if (byteSize > limit) return callback(Error("browser_profile_capacity_exceeded"));
+      hash.update(chunk);
+      callback(null, chunk);
     },
   });
+  return { stream, result: () => ({ byteSize, sha256: hash.digest("hex") }) };
 }
 function safeName(name) {
   return (
@@ -132,11 +137,18 @@ async function extract(plain, root, uid, gid = uid, signal?: AbortSignal) {
   signal?.throwIfAborted();
   await fs.chown(path.join(root, "profile"), uid, gid);
 }
-async function pack(root, output, signal?: AbortSignal) {
+async function pack(
+  root: string,
+  output: string,
+  cipher: CipherGCM,
+  measurement: Transform,
+  signal?: AbortSignal,
+) {
   const archive = tar().pack();
   const writing = pipeline(
     archive,
-    bounded(MAX_PROFILE_BYTES + 64 * 1024 * 1024),
+    cipher,
+    measurement,
     createWriteStream(output, { flags: "wx", mode: 0o600 }),
     { signal },
   );
@@ -233,10 +245,17 @@ export function createProfileArchive({
           seed.byteSize > MAX_ARCHIVE_BYTES)
       )
         throw Error("browser_profile_restore_incompatible");
-      const encrypted = path.join(root, "restore.bin"),
-        plain = path.join(root, "restore.tar");
+      const plain = path.join(root, "restore.tar");
       try {
         if (seed) {
+          const measurement = measureArchive(seed.byteSize);
+          const decipher = createDecipheriv(
+            "aes-256-gcm",
+            Buffer.from(seed.key, "hex"),
+            Buffer.from(seed.iv, "hex"),
+          );
+          decipher.setAAD(Buffer.from(entry.profileId + "\n" + seed.browserVersion));
+          decipher.setAuthTag(Buffer.from(seed.tag, "hex"));
           const response = await fetchImpl(seed.url, {
             redirect: "error",
             signal: AbortSignal.any([
@@ -246,33 +265,20 @@ export function createProfileArchive({
           });
           if (!response.ok || !response.body)
             throw Error("browser_profile_download_failed");
+          // GCM emits plaintext before it verifies the tag. Keep it private until
+          // the pipeline authenticates it and the ciphertext matches the seed.
           await pipeline(
             Readable.fromWeb(
               response.body as import("node:stream/web").ReadableStream<Uint8Array>,
             ),
-            bounded(seed.byteSize),
-            createWriteStream(encrypted, { flags: "wx", mode: 0o600 }),
-            ...(signal ? [{ signal }] : []),
-          );
-          if (
-            (await fs.stat(encrypted)).size !== seed.byteSize ||
-            (await digest(encrypted, signal)) !== seed.sha256
-          )
-            throw Error("browser_profile_digest_mismatch");
-          const decipher = createDecipheriv(
-            "aes-256-gcm",
-            Buffer.from(seed.key, "hex"),
-            Buffer.from(seed.iv, "hex"),
-          );
-          decipher.setAAD(Buffer.from(entry.profileId + "\n" + seed.browserVersion));
-          decipher.setAuthTag(Buffer.from(seed.tag, "hex"));
-          await pipeline(
-            createReadStream(encrypted),
+            measurement.stream,
             decipher,
-            bounded(MAX_PROFILE_BYTES + 64 * 1024 * 1024),
             createWriteStream(plain, { flags: "wx", mode: 0o600 }),
-            ...(signal ? [{ signal }] : []),
+            { signal },
           );
+          const { byteSize, sha256 } = measurement.result();
+          if (byteSize !== seed.byteSize || sha256 !== seed.sha256)
+            throw Error("browser_profile_digest_mismatch");
         }
         signal?.throwIfAborted();
         await removeTree(entry.profileDir, signal);
@@ -287,7 +293,8 @@ export function createProfileArchive({
       } catch {
         throw Error("browser_profile_restore_failed");
       } finally {
-        await fs.rm(encrypted, { force: true });
+        // Older runtimes also staged the ciphertext.
+        await fs.rm(path.join(root, "restore.bin"), { force: true });
         await fs.rm(plain, { force: true });
       }
     },
@@ -296,26 +303,19 @@ export function createProfileArchive({
       if (!target || !/^[a-f0-9]{64}$/.test(target.key ?? ""))
         throw Error("browser_profile_source_unavailable");
       const root = entry.journalDir,
-        plain = path.join(root, "checkpoint.tar"),
         encrypted = path.join(root, "checkpoint.bin");
       try {
         signal?.throwIfAborted();
-        await fs.rm(plain, { force: true });
+        // Remove any checkpoint left by an older runtime.
+        await fs.rm(path.join(root, "checkpoint.tar"), { force: true });
         await fs.rm(encrypted, { force: true });
         await clearWindowState(entry.profileDir, signal);
-        await pack(root, plain, signal);
         const iv = randomBytes(12),
           cipher = createCipheriv("aes-256-gcm", Buffer.from(target.key, "hex"), iv);
         cipher.setAAD(Buffer.from(entry.profileId + "\n" + entry.profileVersion));
-        await pipeline(
-          createReadStream(plain),
-          cipher,
-          bounded(MAX_ARCHIVE_BYTES),
-          createWriteStream(encrypted, { flags: "wx", mode: 0o600 }),
-          ...(signal ? [{ signal }] : []),
-        );
-        const sha256 = await digest(encrypted, signal),
-          byteSize = (await fs.stat(encrypted)).size;
+        const measurement = measureArchive(MAX_ARCHIVE_BYTES);
+        await pack(root, encrypted, cipher, measurement.stream, signal);
+        const { byteSize, sha256 } = measurement.result();
         signal?.throwIfAborted();
         const uploadSignal = AbortSignal.any([
           AbortSignal.timeout(120000),
@@ -346,7 +346,6 @@ export function createProfileArchive({
           },
         };
       } finally {
-        await fs.rm(plain, { force: true });
         await fs.rm(encrypted, { force: true });
       }
     },
