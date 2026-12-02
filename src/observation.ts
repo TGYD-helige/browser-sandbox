@@ -1,11 +1,20 @@
+import { waitForControl } from "./automation-control.js";
 import { connectCdp } from "./cdp.js";
 
 export const viewablePage = (target: any) =>
   target.type === "page" &&
   (/^https?:/.test(target.url) || target.url === "about:blank");
 
+type ViewedTarget = { targetId: string; title: string; url: string };
+
 /** One capture per target; observation never starts or retains a browser. */
 export class Observation {
+  private targetSnapshot?: { queriedAt: number; targets: ViewedTarget[] };
+  private targetPoll?: {
+    abort: AbortController;
+    waiters: number;
+    result: Promise<ViewedTarget[]>;
+  };
   private streams = new Map<
     string,
     {
@@ -20,11 +29,15 @@ export class Observation {
     private signal: AbortSignal,
   ) {}
 
-  async targets(signal: AbortSignal) {
+  async targets(signal: AbortSignal): Promise<ViewedTarget[]> {
+    signal = AbortSignal.any([this.signal, signal]);
+    signal.throwIfAborted();
+    const queriedAt = performance.now();
     const cdp = await connectCdp(this.endpoint, signal);
     try {
       const { targetInfos } = await cdp.call("Target.getTargets");
-      return targetInfos
+      signal.throwIfAborted();
+      const targets = targetInfos
         .filter(viewablePage)
         .slice(0, 64)
         .map(({ targetId, title, url }) => {
@@ -39,8 +52,35 @@ export class Observation {
             url: displayUrl.href.slice(0, 2048),
           };
         });
+      // An older poll may finish after a fresh target selection has updated the list.
+      if (!this.targetSnapshot || queriedAt >= this.targetSnapshot.queriedAt)
+        this.targetSnapshot = { queriedAt, targets };
+      return targets;
     } finally {
       cdp.close();
+    }
+  }
+
+  async pollTargets(signal: AbortSignal): Promise<ViewedTarget[]> {
+    const life = AbortSignal.any([this.signal, signal]);
+    life.throwIfAborted();
+    // Keep the snapshot shorter than the viewer's one-second poll interval.
+    if (this.targetSnapshot && performance.now() - this.targetSnapshot.queriedAt < 750)
+      return this.targetSnapshot.targets;
+    if (!this.targetPoll) {
+      const abort = new AbortController();
+      this.targetPoll = { abort, waiters: 0, result: this.targets(abort.signal) };
+    }
+    const poll = this.targetPoll;
+    poll.waiters++;
+    try {
+      const targets = await waitForControl(poll.result, life);
+      return this.targetSnapshot?.targets ?? targets;
+    } finally {
+      if (--poll.waiters === 0) {
+        this.targetPoll = undefined;
+        poll.abort.abort();
+      }
     }
   }
 

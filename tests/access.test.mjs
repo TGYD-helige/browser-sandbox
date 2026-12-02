@@ -43,8 +43,9 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
       const request = JSON.parse(String(raw));
       calls.push(request);
       if (request.method === "Target.getTargets" && targetsGate) {
-        notifyTargets();
+        notifyTargets(socket);
         await targetsGate;
+        if (socket.readyState !== WebSocket.OPEN) return;
       }
       if (request.method === blockedCommand?.method) {
         blockedCommand.entered.resolve(socket);
@@ -334,6 +335,10 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
       return client;
     },
     addTarget: (target) => extraTargets.push(target),
+    removeTarget: (id) => {
+      const index = extraTargets.findIndex((target) => target.targetId === id);
+      if (index >= 0) extraTargets.splice(index, 1);
+    },
     failNextCapture: () => {
       captureFailures++;
     },
@@ -656,8 +661,77 @@ test("observers share capture and a late viewer receives a static page without a
   const b = await f.viewer(second.viewerUrl);
   await b.wait((message) => message.type === "frame");
   assert.equal(
+    f.calls.filter((call) => call.method === "Target.getTargets").length,
+    2,
+    "the later viewer reuses the recent tab list alongside the shared capture",
+  );
+  assert.equal(
     f.calls.filter((call) => call.method === "Page.startScreencast").length,
     1,
+  );
+});
+
+test("viewers share tab discovery without sharing caller cancellation", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t);
+  const access = await f.issue();
+  await f.agent(access.cdpUrl);
+  const gate = f.blockTargetReads();
+  try {
+    const first = await f.viewer(access.viewerUrl);
+    const shared = await gate.entered;
+    const queryClosed = once(shared, "close");
+    const second = await f.viewer(access.viewerUrl);
+    await second.wait((message) => message.type === "state");
+    const firstClosed = once(first.client, "close");
+    first.client.terminate();
+    await firstClosed;
+    gate.release();
+    await second.wait((message) => message.type === "frame");
+    assert.equal(
+      f.calls.filter((call) => call.method === "Target.getTargets").length,
+      2,
+      "the shared poll and the capture's fresh validation each query once",
+    );
+    await queryClosed;
+    const last = f.blockTargetReads();
+    try {
+      const query = await last.entered;
+      const closed = once(query, "close");
+      second.client.terminate();
+      await closed;
+    } finally {
+      last.release();
+    }
+  } finally {
+    gate.release();
+  }
+});
+
+test("selecting a tab validates it against the current targets", async (t) => {
+  const f = await fixture(t);
+  const access = await f.issue();
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  f.addTarget({
+    targetId: "second",
+    type: "page",
+    title: "Second tab",
+    url: "https://example.com/other",
+  });
+  assert.equal(
+    (await view.command("selectTarget", { targetId: "second" })).type,
+    "result",
+  );
+  await view.wait(
+    (message) => message.type === "frame" && message.targetId === "second",
+  );
+  f.removeTarget("second");
+  assert.equal(
+    (await view.command("selectTarget", { targetId: "second" })).error,
+    "browser_page_unavailable",
   );
 });
 

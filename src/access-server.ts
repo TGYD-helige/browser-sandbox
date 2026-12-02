@@ -607,7 +607,7 @@ export async function createAccessServer({
         if (busy) return;
         const observation = await executions.observe(grant.entry, signal);
         if (!observation) return;
-        const targets = await observation.targets(signal);
+        const targets = await observation.pollTargets(signal);
         const encoded = JSON.stringify(targets);
         if (encoded !== lastTargets) {
           lastTargets = encoded;

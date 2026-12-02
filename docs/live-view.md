@@ -145,7 +145,7 @@ A Worker does not gain reachability to a laptop, Docker bridge, or cluster-priva
 
 ## Limits and failure behavior
 
-The access listener bounds grants, viewers, per-execution CDP peers, input messages, frames, and capture targets. Streaming is outside serialized lifecycle control. Slow viewers are disconnected or skip obsolete frames. One target capture is shared among its observers; independent targets are limited to four per browser. No audio or video frame-rate guarantee is made. Session hard deadlines still apply while a human holds control. An access link's expiry does not finalize or delete a persistent Profile.
+The access listener bounds grants, viewers, per-execution CDP peers, input messages, frames, and capture targets. Streaming is outside serialized lifecycle control. Slow viewers are disconnected or skip obsolete frames. Viewers of the same browser share periodic tab discovery, and selecting a tab checks the current browser targets. One target capture is shared among its observers; independent targets are limited to four per browser. No audio or video frame-rate guarantee is made. Session hard deadlines still apply while a human holds control. An access link's expiry does not finalize or delete a persistent Profile.
 
 After a disconnected or expired link, request a new authorized link or reopen an unexpired one. Commands and input are never replayed automatically. Keep observation, human lease, browser retention, and agent task status separate when reporting outcomes. Verify the intended client/harness and deployment before production use.
 
