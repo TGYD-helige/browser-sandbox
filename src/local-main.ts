@@ -85,7 +85,6 @@ const backend = new Browserless({
   monitoring,
   webhooks,
 });
-const browserlessStarted = performance.now();
 await backend.start();
 const browserlessFinished = performance.now();
 const healthUrl = new URL("/active", base);
@@ -200,7 +199,7 @@ export const workerStartupTimings = {
   storageEgressResolutionMs: policyStarted - resolveStarted,
   networkPolicyInstallMs: policyFinished - policyStarted,
   browserlessImportMs: importFinished - importStarted,
-  browserlessStartMs: browserlessFinished - browserlessStarted,
+  browserlessStartMs: browserlessFinished - importFinished,
   gatewayStartMs: gatewayFinished - gatewayStarted,
 };
 for (const signal of ["SIGINT", "SIGTERM"])
