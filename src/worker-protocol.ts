@@ -16,7 +16,12 @@ export interface WorkerStatus {
 }
 
 export type WorkerViewerReleaseResult =
-  | { state: "automation"; revoked: true; alreadyReleased?: true }
+  | {
+      state: "automation";
+      revoked: true;
+      alreadyReleased?: true;
+      completedByHost?: true;
+    }
   | { rejectedBusy: true; viewerToken: string };
 
 export type IdleProtection = "unknown" | "auth" | "takeover" | "clients" | "retention";

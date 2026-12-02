@@ -93,7 +93,7 @@ export async function createAccessServer({
   let workerEntry: any;
   let pendingViewerToken: string;
   let rejectedViewerToken: string;
-  let completedViewerRelease: { token: string; error?: Error };
+  let completedViewerRelease: { token: string; error?: Error; completedByHost?: true };
   const releasingViewers = new WeakSet<object>();
   const viewerRevisions = new WeakMap<object, string>();
   const references = new Map<string, Grant>();
@@ -346,7 +346,12 @@ export async function createAccessServer({
         references.get("view").token === viewerToken
       ) {
         if (completedViewerRelease.error) throw completedViewerRelease.error;
-        return { state: "automation", revoked: true, alreadyReleased: true };
+        return {
+          state: "automation",
+          revoked: true,
+          alreadyReleased: true,
+          completedByHost: completedViewerRelease.completedByHost,
+        };
       }
       if (!pendingViewerToken || viewerToken !== pendingViewerToken)
         throw Error("browser_access_request_invalid");
@@ -378,7 +383,11 @@ export async function createAccessServer({
             grant.cleanup();
         if (worker) {
           references.get("view").token = viewerToken;
-          completedViewerRelease = { token: viewerToken, error: stopFailure };
+          completedViewerRelease = {
+            token: viewerToken,
+            error: stopFailure,
+            completedByHost: reportRejectedViewerToken !== undefined ? true : undefined,
+          };
           pendingViewerToken = undefined;
           rejectedViewerToken = undefined;
         }
@@ -434,7 +443,8 @@ export async function createAccessServer({
           const auth = JSON.parse(String(raw));
           if (auth.type !== "authenticate") throw Error();
           // A rolled-back controller can recover a persisted release using the prepared token.
-          if (worker && pendingViewerToken && auth.token === pendingViewerToken) {
+          if (worker && pendingViewerToken) {
+            if (auth.token !== pendingViewerToken) throw Error("browser_access_denied");
             await releaseViewers(
               workerEntry,
               auth.token,
@@ -453,7 +463,8 @@ export async function createAccessServer({
               ? references.get("view").token
               : auth.token;
           grant = resolve(viewerToken, "view");
-          if (!grant || releasingViewers.has(grant.entry)) throw Error();
+          if (!grant || pendingViewerToken || releasingViewers.has(grant.entry))
+            throw Error();
           if (worker) {
             if (auth.viewerId !== undefined && !validWorkerViewerToken(auth.viewerId))
               throw Error("browser_access_denied");

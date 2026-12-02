@@ -1631,6 +1631,22 @@ test("explicit managed release revokes viewers connected after legacy release co
   await f.agent(access.cdpUrl);
 });
 
+test("an unguarded host retry confirms a completed release without preparing again", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t, {}, {}, true);
+  const access = await f.issue();
+  await f.agent(access.cdpUrl);
+  const release = { op: "takeover_release", executionId: f.executionId };
+  f.loseNextViewerReleaseReply();
+  await assert.rejects(f.host(release), /browser_control_disconnected/);
+  const completedToken = f.workerViewerToken();
+  f.loseNextViewerPrepareReply();
+  assert.deepEqual(await f.host(release), { state: "automation", revoked: true });
+  assert.equal(f.workerViewerToken(), completedToken);
+  await f.agent(access.cdpUrl);
+});
+
 for (const rollback of [false, true]) {
   test(`a lost release preparation reply fences the viewer after ${rollback ? "rollback and re-upgrade" : "controller restart"}`, {
     timeout: 5000,
@@ -1638,12 +1654,23 @@ for (const rollback of [false, true]) {
     const f = await fixture(t, {}, {}, true);
     const access = await f.issue({ control: true });
     await f.agent(access.cdpUrl);
+    await f.host({
+      op: "session",
+      executionId: f.executionId,
+      action: "retain",
+      durationMs: 15_000,
+    });
     const connected = await f.viewer(access.viewerUrl);
     await connected.wait((message) => message.type === "state");
     const release = { op: "takeover_release", executionId: f.executionId };
     f.loseNextViewerPrepareReply();
     await assert.rejects(f.host(release), /browser_control_disconnected/);
     assert.equal((await connected.command("refresh")).error, "browser_control_busy");
+    const legacy = await f.legacyViewer(f.workerViewerToken(), { control: true });
+    assert.equal(
+      (await once(legacy.client, "close", { signal: AbortSignal.timeout(1000) }))[0],
+      1008,
+    );
     const rollbackToken = randomBytes(32).toString("hex");
     await f.restartController(
       rollback

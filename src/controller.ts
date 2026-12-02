@@ -1013,7 +1013,7 @@ export async function createController(options: ControllerOptions) {
     if (!starting) {
       revokeViewerGrants(binding);
       await persist(binding);
-      return { alreadyReleased: false };
+      return { alreadyReleased: false, completedByHost: false };
     }
     await persist(binding);
     const worker = await waitForControl(starting, signal);
@@ -1485,8 +1485,11 @@ export async function createController(options: ControllerOptions) {
         checkViewerRevision(request.expectedViewerRevision, binding.viewerRevision);
       const released = { state: "automation", revoked: true };
       if (binding.viewerReleasePending) {
-        const { alreadyReleased } = await finishViewerRelease(binding, signal);
-        if (guarded || !alreadyReleased) return released;
+        const { alreadyReleased, completedByHost } = await finishViewerRelease(
+          binding,
+          signal,
+        );
+        if (guarded || !alreadyReleased || completedByHost) return released;
       }
       if (binding.starting) {
         await waitForControl(binding.starting, signal);
