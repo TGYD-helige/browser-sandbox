@@ -458,8 +458,26 @@ export async function createKubernetesOwnership(
             try {
               await deleteExecutionLease(id, lease.metadata);
             } catch (cleanup) {
+              const failures = [error, cleanup];
+              if (conflict(cleanup)) {
+                // A newer owner can claim the Lease before the conditional delete.
+                let moved = false;
+                try {
+                  const remaining = await get(`${leases}/${name(id)}`);
+                  const owner = remaining && observe(remaining);
+                  if (!owner) evict(id, local.uid);
+                  moved =
+                    !owner ||
+                    owner.uid !== local.uid ||
+                    owner.epoch !== local.epoch ||
+                    owner.replica !== options.replica;
+                } catch (verification) {
+                  failures.push(verification);
+                }
+                if (moved) throw error;
+              }
               throw Error("browser_registration_cleanup_unconfirmed", {
-                cause: new AggregateError([error, cleanup]),
+                cause: new AggregateError(failures),
               });
             }
           }

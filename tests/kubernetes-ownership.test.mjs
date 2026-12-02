@@ -329,6 +329,56 @@ for (const stage of ["startup Lease scan", "startup orphan scan", "reconciliatio
   });
 }
 
+test("startup continues when a new orphan Lease moves before handoff completes", {
+  timeout: 5000,
+}, async (t) => {
+  const { a, b, state, ports, cleanups, advance } = await fixture(t);
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  state.beforeGet = async (path) => {
+    if (!path.includes("/secrets/") || !path.endsWith(id)) return;
+    state.beforeGet = undefined;
+    entered.resolve();
+    await resume.promise;
+  };
+  const starting = createController({
+    ownership: a,
+    port: 0,
+    peerPort: ports[0],
+    reconciliationMs: 60000,
+    backend: {
+      list: async () =>
+        [id, other].map((executionId) => ({
+          executionId,
+          incarnation: executionId,
+          id: `${executionId}/pod-uid`,
+          infrastructureOnly: true,
+        })),
+      create: async () => assert.fail("unexpected create"),
+      remove: async () => assert.fail("unexpected remove"),
+    },
+  });
+  cleanups.unshift(async () => {
+    resume.resolve();
+    const controller = await starting.catch(() => undefined);
+    await controller?.stop({ finalize: false });
+  });
+  starting.catch(() => {});
+  await waitForControl(entered.promise, AbortSignal.timeout(4000));
+  const previous = await b.resolve(id);
+  advance(15001);
+  const current = await b.resolve(id);
+  assert.equal(current.epoch, previous.epoch + 1);
+  assert.equal(current.uid, previous.uid);
+  resume.resolve();
+
+  const controller = await starting;
+  assert.equal(controller.bindings.has(id), false);
+  assert.equal(controller.bindings.has(other), true);
+  assert.equal(a.lookup(id)?.replica, "b");
+  assert.equal(b.owns(id), true);
+});
+
 test("conditional ownership selects one replica and fences old journal and Profile writes after takeover", async (t) => {
   const { a, b, advance } = await fixture(t);
   const owners = await Promise.all([a.resolve(id, true), b.resolve(id, true)]);
@@ -581,6 +631,27 @@ test("a rejected fresh handoff does not leave a Lease for reconciliation to rene
   assert(![...objects.keys()].some((path) => path.endsWith(id)));
   assert((await controller.command(registration)).wsEndpoint);
 });
+
+for (const verificationFails of [false, true])
+  test(`a fresh handoff cleanup stays unconfirmed when ${verificationFails ? "the Lease reread fails" : "the Lease owner stays the same"}`, async (t) => {
+    const { a, state, objects } = await fixture(t);
+    state.failSecretCreate = true;
+    state.beforeDelete = (path) => {
+      if (!path.includes("/leases/") || !path.endsWith(id)) return;
+      objects.get(path).metadata.resourceVersion = "1000";
+      if (verificationFails) state.failGet = id;
+    };
+    await assert.rejects(a.resolve(id, true), (error) => {
+      assert.equal(error.message, "browser_registration_cleanup_unconfirmed");
+      assert.deepEqual(
+        error.cause.errors.map((cause) => cause.status),
+        verificationFails ? [503, 409, 503] : [503, 409],
+      );
+      return true;
+    });
+    assert.equal(a.lookup(id)?.replica, "a");
+    assert.equal(a.lookup(id)?.epoch, 1);
+  });
 
 test("registration retry survives a committed cleanup whose Lease DELETE response was lost", async (t) => {
   const { a, cleanups, state } = await fixture(t);

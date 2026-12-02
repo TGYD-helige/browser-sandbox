@@ -86,7 +86,7 @@ for (const failure of ["refused connection", "TCP reset"])
 test("a client TCP reset during a forwarded upgrade closes the pending peer handshake", {
   timeout: 5000,
 }, async (t) => {
-  const owner = createServer((_req, res) => res.end("ready"));
+  const owner = createServer();
   let client, ownerSocket;
   t.after(async () => {
     client?.destroy();
@@ -112,8 +112,25 @@ test("a client TCP reset during a forwarded upgrade closes the pending peer hand
   client.resetAndDestroy();
   await peerClosed;
 
-  const response = await fetch(proxy);
-  assert.equal(await response.text(), "ready");
+  owner.once("upgrade", (_req, socket) => {
+    ownerSocket = socket;
+    socket.on("error", () => socket.destroy());
+    socket.end(
+      "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    );
+  });
+  const status = await new Promise((resolve, reject) => {
+    const req = request(proxy, {
+      headers: { Connection: "Upgrade", Upgrade: "websocket" },
+    });
+    req.once("error", reject);
+    req.once("upgrade", (response, socket) => {
+      socket.destroy();
+      resolve(response.statusCode);
+    });
+    req.end();
+  });
+  assert.equal(status, 101);
 });
 
 test("WebSocket forwarding preserves repeated raw 101 response headers", {
