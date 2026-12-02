@@ -529,7 +529,7 @@ for (const managed of [false, true]) {
   }, async (t) => {
     const f = await fixture(t, {}, {}, managed);
     const access = await f.issue();
-    await f.agent(access.cdpUrl);
+    const original = await f.agent(access.cdpUrl);
     const viewer = await f.viewer(access.viewerUrl);
     await viewer.wait((message) => message.type === "state");
     const release = () =>
@@ -560,6 +560,9 @@ for (const managed of [false, true]) {
     assert.equal((await release()).state, "automation");
     await viewerClosed;
     assert.equal(client.readyState, WebSocket.OPEN);
+    const reply = once(original, "message", { signal: AbortSignal.timeout(2000) });
+    original.send(JSON.stringify({ id: 2, method: "Browser.getVersion" }));
+    assert.deepEqual(JSON.parse(String((await reply)[0])), { id: 2, result: {} });
     await f.agent(access.cdpUrl);
   });
 }
@@ -1766,29 +1769,20 @@ test("revocation clears the last applied viewport after Chrome rejects a pending
   await f.host({ op: "access_revoke", executionId: f.executionId });
   pending.release("reject");
   const deadline = AbortSignal.timeout(1000);
-  for (;;) {
-    try {
-      await f.host({ op: "takeover_release", executionId: f.executionId });
-      break;
-    } catch (error) {
-      assert.match(error.message, /browser_control_busy/);
-      await delay(5, undefined, { signal: deadline });
-    }
-  }
-  assert.equal(
-    f.calls.filter((call) => call.method === "Emulation.clearDeviceMetricsOverride")
-      .length,
-    1,
-  );
+  while (
+    !f.calls.some((call) => call.method === "Emulation.clearDeviceMetricsOverride")
+  )
+    await delay(5, undefined, { signal: deadline });
+  await f.host({ op: "takeover_release", executionId: f.executionId });
 });
 
 for (const loseAck of [false, true]) {
-  test(`resize-only viewer disconnect keeps release fenced until Chrome ${loseAck ? "drops" : "confirms"} the override`, {
+  test(`resize-only viewer disconnect keeps CDP usable when Chrome ${loseAck ? "drops" : "confirms"} the override`, {
     timeout: 5000,
   }, async (t) => {
     const f = await fixture(t);
     const access = await f.issue({ resize: true });
-    await f.agent(access.cdpUrl);
+    const agent = await f.agent(access.cdpUrl);
     const view = await f.viewer(access.viewerUrl);
     const { generation } = await view.wait(
       (message) => message.type === "state" && message.generation,
@@ -1808,7 +1802,7 @@ for (const loseAck of [false, true]) {
     );
     const chrome = await resize.entered;
     const closed = once(view.client, "close");
-    await f.host({ op: "access_revoke", executionId: f.executionId });
+    view.client.close();
     await closed;
     const release = { op: "takeover_release", executionId: f.executionId };
     await assert.rejects(f.host(release), /browser_control_busy/);
@@ -1818,16 +1812,61 @@ for (const loseAck of [false, true]) {
     for (;;) {
       try {
         await f.host(release);
-        assert.equal(loseAck, false);
         break;
       } catch (error) {
-        if (loseAck && error.message === "browser_stop_uncertain") break;
         assert.match(error.message, /browser_control_busy/);
         await delay(5, undefined, { signal: deadline });
       }
     }
+    const reply = once(agent, "message", { signal: deadline });
+    agent.send(JSON.stringify({ id: 2, method: "Browser.getVersion" }));
+    assert.equal(JSON.parse(String((await reply)[0])).id, 2);
+    await f.agent(access.cdpUrl);
   });
 }
+
+test("a lost resize-only reset leaves automation and replacement sizing usable", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t);
+  const access = await f.issue({ resize: true });
+  const agent = await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  const { generation } = await view.wait(
+    (message) => message.type === "state" && message.generation,
+  );
+  const { targetId } = await view.wait((message) => message.type === "frame");
+  const dimensions = { generation, targetId, width: 1024, height: 700 };
+  assert.equal((await view.command("resize", dimensions)).type, "result");
+  const clear = f.blockBrowserCommand("Emulation.clearDeviceMetricsOverride");
+  t.after(clear.release);
+  const handback = f.host({ op: "takeover_release", executionId: f.executionId });
+  handback.catch(() => {});
+  const chrome = await clear.entered;
+  chrome.terminate();
+  clear.release();
+  assert.equal((await handback).state, "automation");
+  const reply = once(agent, "message", { signal: AbortSignal.timeout(1000) });
+  agent.send(JSON.stringify({ id: 2, method: "Browser.getVersion" }));
+  assert.equal(JSON.parse(String((await reply)[0])).id, 2);
+  await f.agent(access.cdpUrl);
+  const next = await f.viewer((await f.issue({ resize: true })).viewerUrl);
+  const state = await next.wait(
+    (message) => message.type === "state" && message.generation,
+  );
+  const frame = await next.wait((message) => message.type === "frame");
+  assert.equal(
+    (
+      await next.command("resize", {
+        ...dimensions,
+        generation: state.generation,
+        targetId: frame.targetId,
+        width: 1280,
+      })
+    ).type,
+    "result",
+  );
+});
 
 test("revocation during viewer input preflight prevents the browser mutation", {
   timeout: 5000,

@@ -37,7 +37,11 @@ export class Takeover {
     this.frame = undefined;
   }
 
-  async confirmMutation(signal: AbortSignal | undefined, send: () => Promise<unknown>) {
+  async confirmMutation(
+    signal: AbortSignal | undefined,
+    send: () => Promise<unknown>,
+    presentationWhileAutomating = false,
+  ) {
     signal?.throwIfAborted();
     this.checkMutation();
     try {
@@ -48,13 +52,16 @@ export class Takeover {
         error instanceof Error &&
         ["browser_cdp_closed", "browser_cdp_timeout"].includes(error.message)
       ) {
-        throw this.uncertainMutation(error);
+        throw this.uncertainMutation(error, presentationWhileAutomating);
       }
       throw error;
     }
   }
 
-  uncertainMutation(cause: unknown) {
+  uncertainMutation(cause: unknown, presentationWhileAutomating = false) {
+    if (presentationWhileAutomating && this.state === "automation")
+      return Error("browser_view_lost", { cause });
+
     this.state = "uncertain";
     this.uncertainReason = "mutation";
     return Error("browser_stop_uncertain", { cause });
@@ -302,7 +309,14 @@ export class Takeover {
     }
     if (request.op === "renew") {
       const page = await this.page(signal);
+      signal?.throwIfAborted();
       this.checkMutation();
+      if (!this.heldBy(request.actorId, request.leaseId, request.epoch))
+        throw Error(
+          this.uncertainReason === "expired"
+            ? "browser_control_expired"
+            : "browser_control_stale",
+        );
       if (page.origin !== this.origin || page.targetId !== this.targetId)
         throw Error("browser_origin_mismatch");
       this.expiresAt = Date.now() + 10 * 60_000;

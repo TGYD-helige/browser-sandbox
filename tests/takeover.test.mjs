@@ -208,6 +208,49 @@ test("lease expiry fences input and replacement requires another confirmed autom
   await assert.rejects(control.command({ ...identity, op: "renew" }), /control_stale/);
 });
 
+test("renewal preserves the lease deadline when it expires during the page lookup", {
+  timeout: 3000,
+}, async (t) => {
+  const b = browser();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const entered = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  t.after(reply.resolve);
+  let renewing = false;
+  const control = new Takeover(
+    "ws://unused",
+    async () => {},
+    async () => {
+      const cdp = await b.connect();
+      return {
+        ...cdp,
+        async call(method, params) {
+          if (renewing && method === "Target.getTargets") {
+            entered.resolve();
+            await reply.promise;
+          }
+          return cdp.call(method, params);
+        },
+      };
+    },
+  );
+  const grant = { actorId: "human", leaseId: "lease", automationStopped: true };
+  const lease = await control.command({ ...grant, op: "acquire" });
+  renewing = true;
+  const identity = { ...grant, epoch: lease.epoch };
+  const renewal = control.command({ ...identity, op: "renew" });
+  const rejected = assert.rejects(renewal, /browser_control_expired/);
+  await entered.promise;
+  now = lease.expiresAt;
+  assert.equal(control.heldBy(grant.actorId, grant.leaseId, lease.epoch), false);
+  reply.resolve();
+  await rejected;
+  assert.equal(control.leaseExpiresAt, lease.expiresAt);
+  const next = await control.command({ ...grant, actorId: "next", op: "acquire" });
+  assert.equal(next.state, "human");
+});
+
 test("host release recovers an expired lease and keeps an unconfirmed stop fenced", async (t) => {
   const b = browser();
   let now = Date.now();
@@ -358,10 +401,13 @@ for (const [op, fail] of [
   ["acquire", true],
   ["release", false],
 ]) {
-  test(`uncertain viewport cleanup keeps ${op} fenced after ${fail ? "failed" : "successful"} browser reply`, async () => {
+  test(`uncertain viewport cleanup keeps ${op} fenced after ${fail ? "failed" : "successful"} browser reply`, {
+    timeout: 3000,
+  }, async (t) => {
     const b = browser();
     const entered = Promise.withResolvers();
     const reply = Promise.withResolvers();
+    t.after(reply.resolve);
     let block = false,
       reads = 0;
     const control = new Takeover(
@@ -399,7 +445,10 @@ for (const [op, fail] of [
       origin: "https://example.com",
       url: "https://example.com/api/me",
     });
-    await entered.promise;
+    await Promise.race([
+      entered.promise,
+      transition.then(() => assert.fail("The expected CDP query was not issued")),
+    ]);
     control.uncertainMutation(Error("browser_cdp_closed"));
     reply.resolve();
     await assert.rejects(transition, /browser_stop_uncertain/);

@@ -23,6 +23,7 @@ export class BrowserViewport {
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;
+    const automationOwned = this.takeover.state === "automation";
     this.closed = true;
     this.signal.removeEventListener("abort", this.stop);
     this.closing = (async () => {
@@ -31,11 +32,13 @@ export class BrowserViewport {
           try {
             await this.applying;
           } catch (error) {
-            // Chrome rejected this size; earlier acknowledged overrides still need clearing.
+            // Clear earlier overrides even if the pending size was rejected or its presentation session was lost.
             if (
               !(
                 error instanceof Error &&
-                error.message === "browser_cdp_operation_failed"
+                ["browser_cdp_operation_failed", "browser_view_lost"].includes(
+                  error.message,
+                )
               )
             )
               throw error;
@@ -62,7 +65,10 @@ export class BrowserViewport {
           }),
         );
       } catch (error) {
-        if (!this.signal.aborted) throw this.takeover.uncertainMutation(error);
+        if (!this.signal.aborted) {
+          const failure = this.takeover.uncertainMutation(error, automationOwned);
+          if (failure.message !== "browser_view_lost") throw failure;
+        }
       } finally {
         this.life.abort();
         this.sessions.clear();
@@ -119,15 +125,22 @@ export class BrowserViewport {
       if (this.closed) throw Error("browser_view_lost");
       this.sessions.set(targetId, sessionId);
       // Once sent, keep the session alive until Chrome replies, even if the viewer disconnects.
-      this.applying = this.takeover.confirmMutation(signal, () =>
-        cdp.call(
-          "Emulation.setDeviceMetricsOverride",
-          { width, height, deviceScaleFactor: 1, mobile: false },
-          sessionId,
-        ),
+      this.applying = this.takeover.confirmMutation(
+        signal,
+        () =>
+          cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            { width, height, deviceScaleFactor: 1, mobile: false },
+            sessionId,
+          ),
+        this.takeover.state === "automation",
       );
       try {
         await this.applying;
+      } catch (error) {
+        if (error instanceof Error && error.message === "browser_view_lost")
+          await this.close();
+        throw error;
       } finally {
         this.applying = undefined;
       }
