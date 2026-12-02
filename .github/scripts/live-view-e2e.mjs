@@ -140,6 +140,33 @@ try {
   const viewer = await viewerBrowser.newPage({
     viewport: { width: 1440, height: 1050 },
   });
+  let fixedResizeRequests = 0;
+  await viewer.routeWebSocket(
+    (url) => url.pathname === "/view/socket",
+    (client) => {
+      const worker = client.connectToServer();
+      client.onMessage((raw) => {
+        const request = JSON.parse(String(raw));
+        if (
+          request.type === "resize" &&
+          request.width === 1280 &&
+          request.height === 720
+        ) {
+          if (++fixedResizeRequests === 1) {
+            client.send(
+              JSON.stringify({
+                type: "error",
+                id: request.id,
+                error: "browser_control_busy",
+              }),
+            );
+            return;
+          }
+        }
+        worker.send(raw);
+      });
+    },
+  );
   async function waitForFill() {
     await viewer.waitForFunction(() => {
       const image = document.querySelector(".viewport img");
@@ -177,7 +204,15 @@ try {
   await viewer.evaluate(() =>
     document.querySelector("browser-viewer").setViewport({ width: 1280, height: 720 }),
   );
-  await page.waitForFunction(() => innerWidth === 1280 && innerHeight === 720);
+  await viewer.getByText(/control busy.*Refresh the view/).waitFor();
+  assert.equal(fixedResizeRequests, 1);
+  await viewer.evaluate(() =>
+    document.querySelector("browser-viewer").setViewport({ width: 1280, height: 720 }),
+  );
+  await page.waitForFunction(() => innerWidth === 1280 && innerHeight === 720, null, {
+    timeout: 5000,
+  });
+  assert.equal(fixedResizeRequests, 2);
   await viewer.evaluate(() =>
     document.querySelector("browser-viewer").setViewport("follow"),
   );
@@ -285,6 +320,60 @@ try {
   page = agent.contexts()[0].pages()[0];
   assert.equal(await page.locator("#name").inputValue(), "你好，browser live");
   assert.equal(await page.evaluate(() => document.activeElement.tagName), "BUTTON");
+  const alternate = await agent.contexts()[0].newPage();
+  await alternate.goto(`${siteOrigin}/alternate`);
+  const alternateSession = await alternate.context().newCDPSession(alternate);
+  const { targetInfo: alternateTarget } =
+    await alternateSession.send("Target.getTargetInfo");
+  await alternateSession.detach();
+  await viewer
+    .locator(`.tabs button[data-target-id="${alternateTarget.targetId}"]`)
+    .click();
+  await viewer.waitForFunction(() =>
+    document.querySelector(".url").value.endsWith("/alternate"),
+  );
+  await agent.close();
+  agent = undefined;
+  await gateway.command(
+    { op: "access_confirm_stopped", executionId, automationStopped: true },
+    true,
+  );
+  await sessionAction("Take over browser");
+  await viewer.getByText("You have control", { exact: true }).waitFor();
+  await viewer.evaluate(({ viewerUrl }) => {
+    const element = document.querySelector("browser-viewer");
+    const url = new URL(viewerUrl);
+    element.connect({
+      endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
+      token: url.hash.slice(1),
+      viewport: { width: 960, height: 640 },
+    });
+  }, access);
+  await viewer.waitForFunction(
+    () =>
+      document.querySelector(".url").value.endsWith("/alternate") &&
+      document.querySelector(".viewport img").naturalWidth === 960 &&
+      document.querySelector(".viewport img").naturalHeight === 640,
+  );
+  await sessionAction("Return to AI");
+  await viewer
+    .getByText("Control returned. Resume or reconnect your agent through the host.", {
+      exact: true,
+    })
+    .waitFor();
+  agent = await chromium.connectOverCDP(access.cdpUrl);
+  page = agent
+    .contexts()[0]
+    .pages()
+    .find((item) => item.url() === `${siteOrigin}/form`);
+  await agent
+    .contexts()[0]
+    .pages()
+    .find((item) => item.url() === `${siteOrigin}/alternate`)
+    .close();
+  await viewer.evaluate(() =>
+    document.querySelector("browser-viewer").setViewport("follow"),
+  );
   await page.goto(`${siteOrigin}/continued`);
   assert.equal(await page.title(), "Live view test");
   const authOrigin = `https://${container ? "host.docker.internal" : "127.0.0.1"}:${authSite.address().port}`;
@@ -463,9 +552,61 @@ try {
     });
     realSites.push({ url, title, status, error });
   }
-  await gateway.command({ op: "access_revoke", executionId }, true);
+  const managedAccess = await gateway.command(
+    { op: "access_create", executionId, control: true },
+    true,
+  );
+  const panel = await viewerBrowser.newPage();
+  await panel.goto(new URL("/view", managedAccess.viewerUrl).href);
+  await panel.evaluate(({ viewerUrl }) => {
+    const element = document.createElement("browser-viewer");
+    element.setAttribute("hide-lifecycle-controls", "");
+    document.querySelector("browser-viewer").replaceWith(element);
+    const url = new URL(viewerUrl);
+    element.connect({
+      endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
+      token: url.hash.slice(1),
+      autoAcquire: true,
+      readonlyAddressBar: true,
+    });
+  }, managedAccess);
+  await agent.close();
+  agent = undefined;
+  await gateway.command(
+    { op: "access_confirm_stopped", executionId, automationStopped: true },
+    true,
+  );
+  await panel.getByText("You have control", { exact: true }).waitFor();
+  const address = panel.getByRole("textbox", { name: "Page address" });
+  await panel.waitForFunction(() =>
+    document.querySelector(".url").value.startsWith("http"),
+  );
+  assert.equal(await address.isEditable(), false);
+  for (const action of ["release", "renew"])
+    assert.equal(
+      await panel.locator(`[data-action="${action}"]`).getAttribute("hidden"),
+      "",
+    );
+  assert.equal(
+    (await gateway.command({ op: "takeover_release", executionId }, true)).state,
+    "automation",
+  );
+  await panel.getByText("Disconnected", { exact: true }).waitFor();
   await viewer.getByText("Disconnected", { exact: true }).waitFor();
-  assert.equal(await viewer.locator("form.input button").isEnabled(), false);
+  agent = await chromium.connectOverCDP(access.cdpUrl);
+  assert.equal(agent.contexts()[0].pages().length > 0, true);
+  await panel.close();
+  const revokeAccess = await gateway.command(
+    { op: "access_create", executionId },
+    true,
+  );
+  const revokedViewer = await viewerBrowser.newPage();
+  await revokedViewer.goto(revokeAccess.viewerUrl);
+  await revokedViewer.getByText("Viewing", { exact: true }).waitFor();
+  await gateway.command({ op: "access_revoke", executionId }, true);
+  await revokedViewer.getByText("Disconnected", { exact: true }).waitFor();
+  assert.equal(await revokedViewer.locator("form.input button").isEnabled(), false);
+  await revokedViewer.close();
   assert.deepEqual(errors, []);
   const stopAccess = await gateway.command({ op: "access_create", executionId }, true);
   assert.equal((await sessionRequest(stopAccess.cdpUrl, "stop")).state, "stopped");
@@ -481,11 +622,12 @@ try {
         "real frames",
         "desktop/mobile layout",
         "fixed viewport and runtime follow switch",
-        "confirmed takeover",
+        "confirmed takeover and embedded auto-acquire",
+        "host release disconnects viewers and preserves CDP access",
         "direct Chinese text and queued typing",
         "remote Tab key",
         "handback",
-        "reconnect",
+        "resume the selected tab and resize after reconnect",
         "revocation",
         "remote stop response before generation-bound connection close",
         "authentication method selection, cancellation, timeout, invalid locator",

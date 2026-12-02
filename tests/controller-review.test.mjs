@@ -420,6 +420,172 @@ for (const [flags, limit] of [
   });
 }
 
+test("managed release fences viewer traffic when delivery to the worker fails", {
+  timeout: 4000,
+}, async (t) => {
+  const workerSockets = new WebSocketServer({ noServer: true });
+  const waitingForState = barrier();
+  const commands = [];
+  const frameAcknowledged = barrier();
+  let readyPeer;
+  let rejectRelease = false;
+  const f = await fixture(t, {
+    create: async (placement, _signal, makeWorker) => {
+      const worker = makeWorker(placement);
+      const request = worker.runtime.request;
+      worker.runtime.request = async (input) => {
+        if (input.op === "register")
+          return { ...(await request(input)), viewerReplacementSupported: true };
+        if (input.op === "takeover_prepare_release")
+          return { viewerToken: "c".repeat(64) };
+        if (input.op === "takeover_release") {
+          if (rejectRelease) return { rejectedBusy: true, viewerToken: "b".repeat(64) };
+          throw Error("browser_control_disconnected");
+        }
+        return request(input);
+      };
+      return worker;
+    },
+    workerUpgrade: (req, socket, head) =>
+      workerSockets.handleUpgrade(req, socket, head, (peer) => {
+        peer.on("error", () => {});
+        peer.on("message", (raw) => {
+          const message = JSON.parse(String(raw));
+          if (message.type === "authenticate" && message.control)
+            waitingForState.resolve(peer);
+          else if (message.type === "authenticate") {
+            readyPeer = peer;
+            peer.send(JSON.stringify({ type: "state" }));
+          } else if (message.type === "ack")
+            frameAcknowledged.resolve(message.sequence);
+          else {
+            commands.push(message.type);
+            peer.send(JSON.stringify({ type: "result", id: message.id }));
+          }
+        });
+      }),
+  });
+  t.after(async () => {
+    for (const peer of workerSockets.clients) peer.terminate();
+    await new Promise((resolve) => workerSockets.close(resolve));
+  });
+  const existing = await f.controller.command({
+    op: "access_create",
+    executionId: f.executionId,
+  });
+  const attached = await viewer(
+    t,
+    f.controller,
+    new URL(existing.viewerUrl).hash.slice(1),
+  );
+  await once(attached, "message");
+  const candidate = await f.controller.command({
+    op: "access_create",
+    executionId: f.executionId,
+    control: true,
+  });
+  const joining = await viewer(
+    t,
+    f.controller,
+    new URL(candidate.viewerUrl).hash.slice(1),
+  );
+  const workerPeer = await waitingForState.promise;
+  const closed = Promise.all([
+    once(joining, "close", { signal: AbortSignal.timeout(1000) }),
+    once(workerPeer, "close", { signal: AbortSignal.timeout(1000) }),
+  ]);
+  const delivered = [];
+  joining.on("message", (raw) => delivered.push(String(raw)));
+  joining.send(JSON.stringify({ type: "fixture" }));
+  await assert.rejects(
+    f.controller.command({ op: "takeover_release", executionId: f.executionId }),
+    /browser_control_disconnected/,
+  );
+  workerPeer.send(JSON.stringify({ type: "state" }));
+  await closed;
+  assert.deepEqual(delivered, []);
+  const state = { type: "state", generation: "fixture" };
+  const prompt = {
+    requestId: "fixture",
+    origin: "https://example.test",
+    targetId: "page",
+  };
+  const pendingState = once(attached, "message");
+  readyPeer.send(JSON.stringify({ ...state, authentication: prompt }));
+  assert.deepEqual(JSON.parse(String((await pendingState)[0])), state);
+  const pendingResult = once(attached, "message");
+  readyPeer.send(
+    JSON.stringify({
+      type: "result",
+      id: 5,
+      result: {
+        state: "human",
+        targetId: "page",
+        origin: "https://example.test",
+      },
+    }),
+  );
+  assert.deepEqual(JSON.parse(String((await pendingResult)[0])), {
+    type: "result",
+    id: 5,
+    result: { state: "human" },
+  });
+  const establishedMessages = [];
+  const blockedAuth = barrier();
+  const rejectedRequests = [];
+  attached.on("message", (raw) => {
+    const message = JSON.parse(String(raw));
+    establishedMessages.push(message.type);
+    if (message.type === "error") rejectedRequests.push([message.id, message.error]);
+    if (message.type === "error" && message.id === 4) blockedAuth.resolve();
+  });
+  readyPeer.send(
+    JSON.stringify({
+      type: "frame",
+      generation: "fixture",
+      sequence: 1,
+      data: "x".repeat(128 * 1024),
+    }),
+  );
+  assert.equal(await frameAcknowledged.promise, 1);
+  readyPeer.send(
+    JSON.stringify({
+      type: "targets",
+      targets: Array.from({ length: 64 }, () => ({ url: "x".repeat(2048) })),
+    }),
+  );
+  attached.send(JSON.stringify({ type: "input", id: 1 }));
+  attached.send(JSON.stringify({ type: "refresh", id: 2 }));
+  attached.send(JSON.stringify({ type: "resize", id: 3 }));
+  attached.send(JSON.stringify({ type: "authRespond", id: 4 }));
+  await blockedAuth.promise;
+  assert.deepEqual(commands, []);
+  assert.deepEqual(
+    rejectedRequests,
+    [1, 2, 3, 4].map((id) => [id, "browser_control_busy"]),
+  );
+  assert.deepEqual(establishedMessages, ["error", "error", "error", "error"]);
+  rejectRelease = true;
+  await assert.rejects(
+    f.controller.command({ op: "takeover_release", executionId: f.executionId }),
+    /browser_control_busy/,
+  );
+  const resumed = barrier();
+  attached.on("message", (raw) => {
+    const message = JSON.parse(String(raw));
+    if (message.type === "frame") resumed.resolve(message.data);
+  });
+  readyPeer.send(JSON.stringify({ type: "frame", data: "resumed" }));
+  assert.equal(await resumed.promise, "resumed");
+  assert.deepEqual(establishedMessages.slice(-2), ["targets", "frame"]);
+  const resumedState = once(attached, "message");
+  readyPeer.send(JSON.stringify({ ...state, authentication: prompt }));
+  assert.deepEqual(JSON.parse(String((await resumedState)[0])), {
+    ...state,
+    authentication: prompt,
+  });
+});
+
 for (const authenticated of [false, true]) {
   test(`managed viewer bounds ${authenticated ? "authenticated" : "waiting"} sockets to 64`, async (t) => {
     const release = barrier(),

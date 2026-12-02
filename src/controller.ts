@@ -2,9 +2,16 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, request as httpRequest, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
-import { pipeline, Transform } from "node:stream";
+import { pipeline, Transform, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import WebSocket, { createWebSocketStream, WebSocketServer } from "ws";
+import {
+  checkViewerRevision,
+  validViewerActor,
+  validViewerRevision,
+  validWorkerViewerToken,
+  viewerIdentity,
+} from "./access-server.js";
 import { waitForControl } from "./automation-control.js";
 import {
   createHostForwarding,
@@ -36,7 +43,12 @@ import type { SessionStatus } from "./session.js";
 import { createWorkerAdmission, type WorkerSlot } from "./worker-admission.js";
 import {
   LEGACY_WORKER_PROTOCOL,
+  savedViewerReleaseIntent,
+  validViewerReleaseIntent,
+  viewerReleaseIntentToken,
   WORKER_PROTOCOL,
+  type WorkerStatus,
+  type WorkerViewerReleaseResult,
   workerIdleProtection,
 } from "./worker-protocol.js";
 
@@ -76,6 +88,11 @@ export interface ExecutionBinding {
   recovered?: boolean;
   generation?: string;
   workerProtocol?: string;
+  viewerReplacementSupported?: boolean;
+  viewerRevision?: string;
+  viewerReleasePending?: true;
+  viewerReleasePreparing?: true;
+  viewerReleasePreviousToken?: string;
   cleanupUnconfirmed?: boolean;
   infrastructureOnly?: boolean;
   checkedAt?: number;
@@ -83,16 +100,21 @@ export interface ExecutionBinding {
   statusError?: string;
   reclaimReason?: "idle" | "maximum-lifetime" | "orphan" | "host-finish";
 }
+interface AccessConnection {
+  destroy(): void;
+  viewerReady?: true;
+}
 interface Access {
   token: string;
   binding: ExecutionBinding;
   kind: "cdp" | "view";
   control: boolean;
   resize: boolean;
+  actorId?: string;
   expiresAt?: number;
   life: AbortController;
   timer?: ReturnType<typeof setTimeout>;
-  connections: Set<{ destroy(): void }>;
+  connections: Set<AccessConnection>;
 }
 export interface ControllerOptions {
   backend: ManagedBackend;
@@ -265,6 +287,16 @@ export async function createController(options: ControllerOptions) {
     mode: "lifecycle" | "recovery-attempt" = "lifecycle",
   ) {
     if (!journal) return Promise.resolve();
+    const savedGrants = [...grants.values()]
+      .filter((grant) => grant.binding === binding)
+      .map(({ token, kind, control, resize, actorId, expiresAt }) => ({
+        token,
+        kind,
+        control,
+        resize,
+        actorId,
+        expiresAt,
+      }));
     const data = {
       profileId: binding.profileId,
       profileAcquired: binding.profileAcquired,
@@ -285,21 +317,22 @@ export async function createController(options: ControllerOptions) {
       confirmedCommit: binding.confirmedCommit,
       generation: binding.generation,
       workerProtocol: binding.workerProtocol ?? WORKER_PROTOCOL,
+      viewerRevision: binding.viewerRevision,
+      viewerReleasePending: binding.viewerReleasePending,
+      viewerReleasePreparing: binding.viewerReleasePreparing,
+      viewerReleasePreviousToken: binding.viewerReleasePreviousToken,
+      viewerReleaseGrants: binding.viewerReleasePending
+        ? savedGrants.filter((grant) => grant.kind === "view")
+        : undefined,
       cleanupUnconfirmed: binding.cleanupUnconfirmed,
       recoveryAttempts: binding.recoveryAttempts,
       recoveryError: binding.recoveryError,
       reclaimReason: binding.reclaimReason,
       endpoint: binding.endpoint,
       workerId: binding.worker?.id,
-      grants: [...grants.values()]
-        .filter((grant) => grant.binding === binding)
-        .map((grant) => ({
-          token: grant.token,
-          kind: grant.kind,
-          control: grant.control,
-          resize: grant.resize,
-          expiresAt: grant.expiresAt,
-        })),
+      grants: binding.viewerReleasePending
+        ? savedGrants.filter((grant) => grant.kind === "cdp")
+        : savedGrants,
     };
     const write = async () => {
       // Unknown compatibility must retain the last published binding for rollback.
@@ -534,6 +567,7 @@ export async function createController(options: ControllerOptions) {
     durationMs?: number,
     control = false,
     resize = false,
+    actorId?: string,
     restored?: { token: string; expiresAt?: number },
   ) {
     if (grants.size >= 2000) throw Error("browser_access_capacity_exceeded");
@@ -544,6 +578,7 @@ export async function createController(options: ControllerOptions) {
       kind,
       control,
       resize,
+      actorId,
       life: new AbortController(),
       connections: new Set(),
       expiresAt:
@@ -569,6 +604,7 @@ export async function createController(options: ControllerOptions) {
       !grant ||
       closing ||
       grant.kind !== kind ||
+      (kind === "view" && grant.binding.viewerReleasePending) ||
       (request.executionId && request.executionId !== grant.binding.executionId) ||
       grant.binding.revoked ||
       grant.life.signal.aborted ||
@@ -581,7 +617,13 @@ export async function createController(options: ControllerOptions) {
     } catch {
       throw Error("browser_access_denied");
     }
-    return grant.life.signal.aborted || grant.binding.revoked ? undefined : grant;
+    if (
+      grant.life.signal.aborted ||
+      grant.binding.revoked ||
+      (kind === "view" && grant.binding.viewerReleasePending)
+    )
+      return;
+    return grant;
   }
   const endpoint = (binding: ExecutionBinding) => {
     let grant = [...grants.values()].find(
@@ -767,9 +809,13 @@ export async function createController(options: ControllerOptions) {
     const live = new Set([...bindings.values()].map((binding) => binding.worker?.id));
     for (const worker of workers) if (!live.has(worker.id)) closeWorkerChannel(worker);
   }
-  const readWorkerStatus = (worker: ManagedWorker, signal?: AbortSignal) =>
-    worker.runtime.request<any>(
-      { op: "worker_status", executionId: worker.executionId },
+  const readWorkerStatus = (
+    worker: ManagedWorker,
+    signal?: AbortSignal,
+    releaseViewerToken?: string,
+  ) =>
+    worker.runtime.request<WorkerStatus>(
+      { op: "worker_status", executionId: worker.executionId, releaseViewerToken },
       { signal, timeoutMs: 10000 },
     );
   async function checkGeneration(binding: ExecutionBinding, signal?: AbortSignal) {
@@ -881,6 +927,7 @@ export async function createController(options: ControllerOptions) {
           const result = await worker.runtime.request<{
             cdpUrl: string;
             viewerToken: string;
+            viewerReplacementSupported?: boolean;
           }>(
             {
               op: "register",
@@ -895,7 +942,9 @@ export async function createController(options: ControllerOptions) {
           await attachWorkerStorage(binding, creationSignal);
           creationSignal.throwIfAborted();
           binding.slot.ready();
-          binding.endpoint = result;
+          const { viewerReplacementSupported, ...endpoint } = result;
+          binding.endpoint = endpoint;
+          binding.viewerReplacementSupported = viewerReplacementSupported === true;
         } catch (operation) {
           let failure = operation;
           binding.cleanupUnconfirmed =
@@ -957,6 +1006,120 @@ export async function createController(options: ControllerOptions) {
         attempt.abort.abort(Error("browser_worker_creation_cancelled"));
     }
   }
+  function revokeViewerGrants(binding: ExecutionBinding) {
+    binding.viewerRevision = undefined;
+    for (const grant of grants.values())
+      if (grant.binding === binding && grant.kind === "view") revoke(grant);
+  }
+  async function finishViewerRelease(binding: ExecutionBinding, signal: AbortSignal) {
+    const { starting } = binding;
+    if (!starting) {
+      revokeViewerGrants(binding);
+      await persist(binding);
+      return { alreadyReleased: false, completedByHost: false };
+    }
+    await persist(binding);
+    const worker = await waitForControl(starting, signal);
+    if (binding.viewerReleasePreparing) {
+      const current =
+        binding.viewerReleasePreviousToken ?? binding.endpoint.viewerToken;
+      let prepared: { viewerToken: string };
+      try {
+        prepared = await worker.runtime.request<{ viewerToken: string }>(
+          {
+            op: "takeover_prepare_release",
+            executionId: binding.executionId,
+            intentToken: validViewerReleaseIntent(
+              binding.endpoint.viewerToken,
+              current,
+              binding.endpoint.cdpUrl,
+            )
+              ? binding.endpoint.viewerToken
+              : undefined,
+          },
+          { signal, timeoutMs: 10000 },
+        );
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          ["browser_host_operation_invalid", "browser_request_invalid"].includes(
+            error.message,
+          )
+        ) {
+          binding.viewerReleasePending = undefined;
+          binding.viewerReleasePreparing = undefined;
+          binding.viewerReleasePreviousToken = undefined;
+          binding.endpoint = { ...binding.endpoint, viewerToken: current };
+          await persist(binding);
+          throw Error("browser_takeover_release_unsupported");
+        }
+        throw error;
+      }
+      if (
+        !validWorkerViewerToken(prepared.viewerToken) ||
+        prepared.viewerToken === current ||
+        prepared.viewerToken === binding.endpoint.viewerToken
+      )
+        throw Error("browser_worker_status_invalid");
+      binding.viewerReleasePreviousToken = current;
+      binding.endpoint = { ...binding.endpoint, viewerToken: prepared.viewerToken };
+      binding.viewerReleasePreparing = undefined;
+      await persist(binding);
+    }
+    const { viewerReleasePreviousToken } = binding;
+    // The worker closes active tunnels when it acts, even if this controller loses the reply.
+    try {
+      const result = await worker.runtime
+        .request<WorkerViewerReleaseResult>(
+          {
+            op: "takeover_release",
+            executionId: binding.executionId,
+            viewerToken: binding.endpoint.viewerToken,
+            reportRejectedViewerToken: true,
+          },
+          { signal },
+        )
+        .catch((error) => {
+          if (
+            error instanceof Error &&
+            error.message === "browser_viewer_release_rejected_busy" &&
+            viewerReleasePreviousToken
+          )
+            return {
+              rejectedBusy: true as const,
+              viewerToken: viewerReleasePreviousToken,
+            };
+          throw error;
+        });
+      if ("rejectedBusy" in result) {
+        if (
+          !validWorkerViewerToken(result.viewerToken) ||
+          (viewerReleasePreviousToken &&
+            result.viewerToken !== viewerReleasePreviousToken)
+        )
+          throw Error("browser_worker_status_invalid");
+        binding.endpoint = { ...binding.endpoint, viewerToken: result.viewerToken };
+        binding.viewerReleasePending = undefined;
+        binding.viewerReleasePreviousToken = undefined;
+        await persist(binding);
+        throw Error("browser_control_busy");
+      }
+      revokeViewerGrants(binding);
+      binding.viewerReleasePending = undefined;
+      binding.viewerReleasePreviousToken = undefined;
+      await persist(binding);
+      return result;
+    } catch (error) {
+      if (error instanceof Error && error.message === "browser_stop_uncertain") {
+        revokeViewerGrants(binding);
+        binding.viewerReleasePending = undefined;
+        binding.viewerReleasePreviousToken = undefined;
+        await persist(binding);
+      }
+      throw error;
+    }
+  }
+
   async function dispatch(
     request: any,
     peer?: ControlPeer,
@@ -1293,34 +1456,95 @@ export async function createController(options: ControllerOptions) {
       await persist(binding);
       return result;
     }
-    if (request.op === "access_create") {
-      if (binding.worker && binding.generation) await checkGeneration(binding, signal);
+    if (request.op === "access_create" || request.op === "access_create_cdp") {
+      const viewerRequested = request.op === "access_create";
       const durationMs = request.durationMs ?? 600000;
       if (
         !Number.isInteger(durationMs) ||
         durationMs < 1 ||
         durationMs > 1800000 ||
         (request.control !== undefined && typeof request.control !== "boolean") ||
-        (request.resize !== undefined && typeof request.resize !== "boolean")
+        (request.resize !== undefined && typeof request.resize !== "boolean") ||
+        (request.actorId !== undefined && !validViewerActor(request.actorId))
       )
         throw Error("browser_access_request_invalid");
+      if (binding.worker && binding.generation) await checkGeneration(binding, signal);
+      if (viewerRequested && binding.viewerReleasePending)
+        await finishViewerRelease(binding, signal);
+      if (grants.size + (viewerRequested ? 2 : 1) > 2000)
+        throw Error("browser_access_capacity_exceeded");
       const agent = issue(binding, "cdp", durationMs);
+      const cdp = {
+        executionId: id,
+        cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${scopedCapability(id, agent.token, "/")}`,
+        expiresAt: agent.expiresAt,
+      };
+      if (!viewerRequested) {
+        await persist(binding);
+        return cdp;
+      }
       const viewer = issue(
         binding,
         "view",
         durationMs,
         request.control === true,
         request.resize === true,
+        request.actorId,
       );
+      binding.viewerRevision = randomUUID();
       await persist(binding);
       return {
-        executionId: id,
-        cdpUrl: `${origin.replace(/^http/, "ws")}/execution/${scopedCapability(id, agent.token, "/")}`,
+        ...cdp,
         viewerUrl: `${origin}/view#${scopedCapability(id, viewer.token, ".")}`,
-        expiresAt: agent.expiresAt,
+        viewerRevision: binding.viewerRevision,
       };
     }
+    if (
+      request.op === "takeover_prepare_release" ||
+      (request.op === "worker_status" && request.releaseViewerToken !== undefined)
+    )
+      throw Error("browser_host_operation_invalid");
+    if (
+      request.op === "takeover_release" ||
+      request.op === "takeover_release_if_current"
+    ) {
+      const guarded = request.op === "takeover_release_if_current";
+      if (guarded)
+        checkViewerRevision(request.expectedViewerRevision, binding.viewerRevision);
+      const released = { state: "automation", revoked: true };
+      if (binding.viewerReleasePending) {
+        const { alreadyReleased, completedByHost } = await finishViewerRelease(
+          binding,
+          signal,
+        );
+        if (guarded || !alreadyReleased || completedByHost) return released;
+      }
+      if (binding.starting) {
+        await waitForControl(binding.starting, signal);
+        if (binding.viewerReplacementSupported === false)
+          throw Error("browser_takeover_release_unsupported");
+        // Store the intent before contacting the worker, so an uncertain prepare can be retried.
+        binding.viewerReleasePending = true;
+        binding.viewerReleasePreparing = true;
+        binding.viewerReleasePreviousToken = binding.endpoint.viewerToken;
+        binding.endpoint = {
+          ...binding.endpoint,
+          viewerToken: viewerReleaseIntentToken(
+            binding.viewerReleasePreviousToken,
+            binding.endpoint.cdpUrl,
+          ),
+        };
+        for (const grant of grants.values()) {
+          if (grant.binding !== binding || grant.kind !== "view") continue;
+          for (const connection of grant.connections)
+            if (!connection.viewerReady) connection.destroy();
+        }
+      }
+      await finishViewerRelease(binding, signal);
+      return released;
+    }
     if (request.op === "access_revoke") {
+      binding.viewerRevision = undefined;
       for (const grant of [...grants.values()])
         if (grant.binding === binding) revoke(grant);
       await persist(binding);
@@ -1437,7 +1661,7 @@ export async function createController(options: ControllerOptions) {
       handshakeTimeout: 30000,
       ...(auth ? { origin: grant.binding.worker.origin } : {}),
     });
-    const connection = {
+    const connection: AccessConnection = {
       destroy() {
         client.terminate();
         upstream.terminate();
@@ -1454,6 +1678,94 @@ export async function createController(options: ControllerOptions) {
       decodeStrings: false,
       highWaterMark: 1,
     });
+    const viewerRequests = auth
+      ? new Transform({
+          objectMode: true,
+          highWaterMark: 1,
+          transform(message, _encoding, done) {
+            if (!grant.binding.viewerReleasePending) return done(null, message);
+            let request: { type?: unknown; id?: unknown } | null;
+            try {
+              request = JSON.parse(String(message));
+            } catch {
+              return done();
+            }
+            if (request?.type === "ack") return done(null, message);
+            if (
+              !Number.isSafeInteger(request?.id) ||
+              client.readyState !== WebSocket.OPEN
+            )
+              return done();
+            client.send(
+              JSON.stringify({
+                type: "error",
+                id: request.id,
+                error: "browser_control_busy",
+              }),
+              (error) => done(error),
+            );
+          },
+        })
+      : undefined;
+    let withheldTargets: string | Buffer | undefined;
+    const workerReplies = auth
+      ? new Writable({
+          objectMode: true,
+          highWaterMark: 1,
+          write: function forward(message, encoding, done) {
+            if (!grant.binding.viewerReleasePending && !withheldTargets)
+              return client.send(message, done);
+            // The worker serializes the type and sequence before any frame data.
+            const header = message.slice(0, 256).toString();
+            const targets = header.startsWith('{"type":"targets",');
+            if (!grant.binding.viewerReleasePending) {
+              const previous = withheldTargets;
+              withheldTargets = undefined;
+              if (previous && !targets)
+                return client.send(previous, (error) =>
+                  error ? done(error) : forward.call(this, message, encoding, done),
+                );
+              return client.send(message, done);
+            }
+            if (targets) {
+              // The worker sends targets only when they change.
+              withheldTargets = message;
+              return done();
+            }
+            if (/^\{"type":"(?:state|result)"[,}]/.test(header)) {
+              try {
+                const reply: {
+                  authentication?: unknown;
+                  result?: { origin?: unknown; targetId?: unknown };
+                } = JSON.parse(String(message));
+                delete reply.authentication;
+                if (reply.result) {
+                  delete reply.result.origin;
+                  delete reply.result.targetId;
+                }
+                return client.send(JSON.stringify(reply), done);
+              } catch {
+                return done();
+              }
+            }
+            if (header.startsWith('{"type":"error",'))
+              return client.send(message, done);
+            const sequence = Number(
+              /^\{"type":"frame","generation":"[^"]*","sequence":(\d+),/.exec(
+                header,
+              )?.[1],
+            );
+            // Advance the worker's frame window without delivering the withheld frame.
+            if (
+              Number.isSafeInteger(sequence) &&
+              sequence > 0 &&
+              upstream.readyState === WebSocket.OPEN
+            )
+              upstream.send(JSON.stringify({ type: "ack", sequence }));
+            done();
+          },
+        })
+      : undefined;
     const alive = new Set([client, upstream]);
     const clientPong = () => alive.add(client);
     const upstreamPong = () => alive.add(upstream);
@@ -1462,7 +1774,8 @@ export async function createController(options: ControllerOptions) {
     const heartbeat = setInterval(() => {
       for (const peer of [client, upstream]) {
         if (peer.readyState !== WebSocket.OPEN) continue;
-        if (peer.isPaused) {
+        const stream = peer === client ? downstream : incoming;
+        if (peer.isPaused || (auth && stream.isPaused())) {
           alive.add(peer);
           continue;
         }
@@ -1483,10 +1796,14 @@ export async function createController(options: ControllerOptions) {
       grant.connections.delete(connection);
       downstream.destroy();
       incoming.destroy();
+      viewerRequests?.destroy();
+      workerReplies?.destroy();
       connection.destroy();
     };
     downstream.on("error", close);
     incoming.on("error", close);
+    viewerRequests?.on("error", close);
+    workerReplies?.on("error", close);
     client.once("close", close);
     upstream.once("close", close);
     upstream.on("open", async () => {
@@ -1494,8 +1811,19 @@ export async function createController(options: ControllerOptions) {
         if (grant.life.signal.aborted) return close();
         if (!auth) await checkGeneration(grant.binding, grant.life.signal);
         if (grant.life.signal.aborted) return close();
-        if (auth) upstream.send(JSON.stringify(auth));
-        downstream.pipe(incoming).pipe(downstream);
+        if (auth) {
+          if (grant.binding.viewerReleasePending) return close();
+          // Wait for worker authentication before forwarding any viewer traffic.
+          upstream.once("message", () => {
+            if (grant.life.signal.aborted || grant.binding.viewerReleasePending)
+              return close();
+            connection.viewerReady = true;
+            downstream.pipe(viewerRequests).pipe(incoming).pipe(workerReplies);
+          });
+          upstream.send(JSON.stringify(auth));
+        } else {
+          downstream.pipe(incoming).pipe(downstream);
+        }
       } catch {
         close();
       }
@@ -1550,10 +1878,15 @@ export async function createController(options: ControllerOptions) {
               grant =
                 auth?.type === "authenticate" &&
                 (await access(auth.token, "view", req));
-              if (
-                !grant ||
-                grant.connections.size >= (grant.control || grant.resize ? 1 : 4)
-              )
+              if (!grant) throw Error("browser_access_denied");
+              const { control, resize, connections } = grant;
+              // A replacement may overlap an authenticated control tunnel, not a startup.
+              const replacing =
+                control &&
+                grant.binding.viewerReplacementSupported &&
+                connections.size === 1 &&
+                connections.values().next().value?.viewerReady;
+              if (!replacing && connections.size >= (control || resize ? 1 : 4))
                 throw Error("browser_access_denied");
               grant.connections.add(reservation);
               client.once("close", () => grant.connections.delete(reservation));
@@ -1561,6 +1894,8 @@ export async function createController(options: ControllerOptions) {
                 grant.binding,
                 AbortSignal.any([life.signal, grant.life.signal]),
               );
+              if (grant.life.signal.aborted || grant.binding.viewerReleasePending)
+                throw Error("browser_access_denied");
               tunnel(
                 client,
                 `${grant.binding.worker.origin.replace(/^http/, "ws")}/view/socket`,
@@ -1570,6 +1905,7 @@ export async function createController(options: ControllerOptions) {
                   token: grant.binding.endpoint.viewerToken,
                   control: grant.control,
                   resize: grant.resize,
+                  viewerId: viewerIdentity(grant.token, grant.actorId),
                 },
               );
               client.resume();
@@ -1650,6 +1986,10 @@ export async function createController(options: ControllerOptions) {
       revision: record.revision,
       recovered: true,
       endpoint: data.endpoint,
+      viewerRevision: data.viewerRevision,
+      viewerReleasePending: data.viewerReleasePending,
+      viewerReleasePreparing: data.viewerReleasePreparing,
+      viewerReleasePreviousToken: data.viewerReleasePreviousToken,
       life: new AbortController(),
       revoked: false,
       stopConfirmed: data.stopConfirmed,
@@ -1714,7 +2054,48 @@ export async function createController(options: ControllerOptions) {
           !binding.stopConfirmed &&
           !["finalizing", "recovery-blocked"].includes(data.phase)
         ) {
-          const status = await readWorkerStatus(worker);
+          const status = await readWorkerStatus(
+            worker,
+            undefined,
+            binding.endpoint?.viewerToken,
+          );
+          binding.viewerReplacementSupported =
+            status.viewerReplacementSupported === true;
+          if (
+            binding.endpoint &&
+            !data.viewerReleasePending &&
+            status.viewerReleasePreparing === true
+          ) {
+            const current =
+              status.viewerReleaseCurrentToken ?? binding.endpoint.viewerToken;
+            if (!validWorkerViewerToken(current))
+              throw Error("browser_worker_status_invalid");
+            const marker = status.viewerReleaseIntent ?? binding.endpoint.viewerToken;
+            binding.viewerReleasePending = true;
+            binding.viewerReleasePreparing = true;
+            binding.viewerReleasePreviousToken = current;
+            binding.endpoint = {
+              ...binding.endpoint,
+              viewerToken: savedViewerReleaseIntent(
+                marker,
+                current,
+                binding.endpoint.cdpUrl,
+              )
+                ? marker
+                : viewerReleaseIntentToken(current, binding.endpoint.cdpUrl),
+            };
+          } else if (
+            binding.endpoint &&
+            !data.viewerReleasePending &&
+            validWorkerViewerToken(status.viewerReleaseCurrentToken)
+          ) {
+            // Rollback can replace the pending record with active grants using the rejected reference.
+            binding.endpoint = {
+              ...binding.endpoint,
+              viewerToken: status.viewerReleaseCurrentToken,
+            };
+          } else if (status.viewerReleasePending === true)
+            binding.viewerReleasePending = true;
           if (!supportedProtocol(status.protocol))
             throw Error("browser_worker_protocol_unsupported");
           if (
@@ -1746,7 +2127,9 @@ export async function createController(options: ControllerOptions) {
     )
       binding.revoked = true;
     if (binding.revoked) return;
-    for (const grant of data.grants) {
+    // Older controllers store grants issued during rollback in the main list.
+    const savedGrants = [...data.grants, ...(data.viewerReleaseGrants ?? [])];
+    for (const grant of savedGrants) {
       if (!grant.expiresAt || grant.expiresAt > Date.now())
         issue(
           binding,
@@ -1754,6 +2137,7 @@ export async function createController(options: ControllerOptions) {
           grant.expiresAt ? grant.expiresAt - Date.now() : undefined,
           grant.control,
           grant.resize,
+          grant.actorId,
           grant,
         );
     }
@@ -2623,11 +3007,23 @@ export function validateControllerRecord(data: any) {
     )
       invalid();
   }
+  if (data.viewerRevision !== undefined && !validViewerRevision(data.viewerRevision))
+    invalid();
+  if (
+    data.viewerReleasePending !== undefined &&
+    (data.viewerReleasePending !== true || !data.endpoint)
+  )
+    invalid();
+  if (
+    data.viewerReleasePreparing !== undefined &&
+    (data.viewerReleasePreparing !== true || data.viewerReleasePending !== true)
+  )
+    invalid();
   if (data.endpoint !== undefined) {
     if (
       !data.endpoint ||
       typeof data.endpoint !== "object" ||
-      !/^[a-f0-9]{64}$/.test(data.endpoint.viewerToken ?? "")
+      !validWorkerViewerToken(data.endpoint.viewerToken)
     )
       invalid();
     try {
@@ -2645,8 +3041,28 @@ export function validateControllerRecord(data: any) {
       invalid();
     }
   }
+  if (
+    data.viewerReleasePreviousToken !== undefined &&
+    (data.viewerReleasePending !== true ||
+      !validWorkerViewerToken(data.viewerReleasePreviousToken) ||
+      data.viewerReleasePreviousToken === data.endpoint.viewerToken ||
+      (data.viewerReleasePreparing &&
+        !savedViewerReleaseIntent(
+          data.endpoint.viewerToken,
+          data.viewerReleasePreviousToken,
+          data.endpoint.cdpUrl,
+        )))
+  )
+    invalid();
+  if (
+    data.viewerReleaseGrants !== undefined &&
+    (data.viewerReleasePending !== true ||
+      !Array.isArray(data.viewerReleaseGrants) ||
+      data.viewerReleaseGrants.some((grant) => grant?.kind !== "view"))
+  )
+    invalid();
   const tokens = new Set<string>();
-  for (const grant of data.grants) {
+  for (const grant of [...data.grants, ...(data.viewerReleaseGrants ?? [])]) {
     if (
       !grant ||
       !/^[a-f0-9]{64}$/.test(grant.token ?? "") ||
@@ -2654,6 +3070,7 @@ export function validateControllerRecord(data: any) {
       !["cdp", "view"].includes(grant.kind) ||
       typeof grant.control !== "boolean" ||
       typeof grant.resize !== "boolean" ||
+      (grant.actorId !== undefined && !validViewerActor(grant.actorId)) ||
       (grant.expiresAt !== undefined &&
         (!Number.isSafeInteger(grant.expiresAt) || grant.expiresAt < 1))
     )

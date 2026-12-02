@@ -208,6 +208,164 @@ test("lease expiry fences input and replacement requires another confirmed autom
   await assert.rejects(control.command({ ...identity, op: "renew" }), /control_stale/);
 });
 
+test("renewal preserves the lease deadline when it expires during the page lookup", {
+  timeout: 3000,
+}, async (t) => {
+  const b = browser();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const entered = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  t.after(reply.resolve);
+  let renewing = false;
+  const control = new Takeover(
+    "ws://unused",
+    async () => {},
+    async () => {
+      const cdp = await b.connect();
+      return {
+        ...cdp,
+        async call(method, params) {
+          if (renewing && method === "Target.getTargets") {
+            entered.resolve();
+            await reply.promise;
+          }
+          return cdp.call(method, params);
+        },
+      };
+    },
+  );
+  const grant = { actorId: "human", leaseId: "lease", automationStopped: true };
+  const lease = await control.command({ ...grant, op: "acquire" });
+  renewing = true;
+  const identity = { ...grant, epoch: lease.epoch };
+  const renewal = control.command({ ...identity, op: "renew" });
+  const rejected = assert.rejects(renewal, /browser_control_expired/);
+  await entered.promise;
+  now = lease.expiresAt;
+  assert.equal(control.heldBy(grant.actorId, grant.leaseId, lease.epoch), false);
+  reply.resolve();
+  await rejected;
+  assert.equal(control.leaseExpiresAt, lease.expiresAt);
+  const next = await control.command({ ...grant, actorId: "next", op: "acquire" });
+  assert.equal(next.state, "human");
+});
+
+test("host release recovers an expired lease and keeps an unconfirmed stop fenced", async (t) => {
+  const b = browser();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const grant = {
+    op: "acquire",
+    actorId: "viewer",
+    leaseId: "viewer",
+    automationStopped: true,
+  };
+  const control = new Takeover("ws://unused", async () => {}, b.connect);
+  const lease = await control.command(grant);
+  now = lease.expiresAt;
+  assert.equal(control.resumeViewer("viewer"), undefined);
+  assert.equal(control.state, "uncertain");
+  b.navigate("https://other.example/login");
+  await assert.rejects(
+    control.command({
+      ...grant,
+      op: "release",
+      epoch: lease.epoch,
+      origin: "https://other.example",
+    }),
+    /browser_origin_mismatch/,
+  );
+  control.releaseFromHost();
+  assert.equal(control.state, "automation");
+  assert.equal(control.leaseExpiresAt, undefined);
+
+  const failed = new Takeover(
+    "ws://unused",
+    async () => {
+      throw Error("unconfirmed stop");
+    },
+    b.connect,
+  );
+  await assert.rejects(failed.command(grant), /browser_stop_uncertain/);
+  now += 600_000;
+  assert.throws(() => failed.releaseFromHost(), /browser_stop_uncertain/);
+  await assert.rejects(failed.command(grant), /browser_stop_uncertain/);
+  assert.equal(failed.state, "uncertain");
+});
+
+test("confirmed stop remains recoverable when there is no HTTP page", async () => {
+  const b = browser();
+  b.navigate("about:blank");
+  const control = new Takeover("ws://unused", async () => {}, b.connect);
+  const acquire = {
+    op: "acquire",
+    actorId: "viewer",
+    leaseId: "viewer",
+    automationStopped: true,
+  };
+  await assert.rejects(control.command(acquire), /browser_page_unavailable/);
+  assert(b.calls.some((call) => call.method === "Page.stopLoading"));
+  assert.equal(control.state, "uncertain");
+  control.releaseFromHost();
+  assert.equal(control.state, "automation");
+  await assert.rejects(
+    control.command({ op: "readback", url: "https://example.com/api/me" }),
+    /browser_page_unavailable/,
+  );
+  assert.equal(control.state, "automation");
+  b.navigate("https://example.com/login");
+  assert.equal((await control.command(acquire)).state, "human");
+});
+
+test("the trusted host can release when the page disappears during viewer handback", async () => {
+  const b = browser();
+  const control = new Takeover("ws://unused", async () => {}, b.connect);
+  const grant = { actorId: "viewer", leaseId: "viewer" };
+  const lease = await control.command({
+    op: "acquire",
+    ...grant,
+    automationStopped: true,
+  });
+  b.navigate("about:blank");
+  await assert.rejects(
+    control.command({
+      op: "release",
+      ...grant,
+      epoch: lease.epoch,
+      origin: lease.origin,
+    }),
+    /browser_page_unavailable/,
+  );
+  assert.equal(control.state, "uncertain");
+  control.releaseFromHost();
+  assert.equal(control.state, "automation");
+});
+
+test("the trusted host can release after a viewer handback rejects a changed origin", async () => {
+  const b = browser();
+  const control = new Takeover("ws://unused", async () => {}, b.connect);
+  const grant = { actorId: "viewer", leaseId: "viewer" };
+  const lease = await control.command({
+    op: "acquire",
+    ...grant,
+    automationStopped: true,
+  });
+  const identity = { ...grant, epoch: lease.epoch };
+  b.navigate("https://other.example/login");
+  await assert.rejects(
+    control.command({ op: "release", ...identity, origin: "https://other.example" }),
+    /browser_origin_mismatch/,
+  );
+  assert.equal(control.state, "uncertain");
+  control.releaseFromHost();
+  assert.equal(control.state, "automation");
+  await assert.rejects(
+    control.command({ op: "renew", ...identity }),
+    /browser_control_stale/,
+  );
+});
+
 test("human input consumes one fresh frame and rejects navigation and out-of-bounds pointers", async () => {
   const b = browser();
   const control = new Takeover("ws://unused", async () => {}, b.connect);
@@ -236,6 +394,137 @@ test("human input consumes one fresh frame and rejects navigation and out-of-bou
     /frame_stale/,
   );
 });
+
+for (const [op, fail] of [
+  ["readback", false],
+  ["acquire", false],
+  ["acquire", true],
+  ["release", false],
+]) {
+  test(`uncertain viewport cleanup keeps ${op} fenced after ${fail ? "failed" : "successful"} browser reply`, {
+    timeout: 3000,
+  }, async (t) => {
+    const b = browser();
+    const entered = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    t.after(reply.resolve);
+    let block = false,
+      reads = 0;
+    const control = new Takeover(
+      "ws://unused",
+      async () => {},
+      async () => {
+        const cdp = await b.connect();
+        return {
+          ...cdp,
+          async call(method, params) {
+            if (
+              block &&
+              method === "Target.getTargets" &&
+              ++reads === (op === "acquire" ? 2 : 1)
+            ) {
+              entered.resolve();
+              await reply.promise;
+              if (fail) throw Error("browser_cdp_operation_failed");
+            }
+            return cdp.call(method, params);
+          },
+        };
+      },
+    );
+    const identity = { actorId: "viewer", leaseId: "viewer", automationStopped: true };
+    const lease =
+      op === "release"
+        ? await control.command({ op: "acquire", ...identity })
+        : undefined;
+    block = true;
+    const transition = control.command({
+      op,
+      ...identity,
+      epoch: lease?.epoch,
+      origin: "https://example.com",
+      url: "https://example.com/api/me",
+    });
+    await Promise.race([
+      entered.promise,
+      transition.then(() => assert.fail("The expected CDP query was not issued")),
+    ]);
+    control.uncertainMutation(Error("browser_cdp_closed"));
+    reply.resolve();
+    await assert.rejects(transition, /browser_stop_uncertain/);
+    assert.equal(control.state, "uncertain");
+    assert.throws(() => control.releaseFromHost(), /browser_stop_uncertain/);
+  });
+}
+
+for (const boundary of [
+  "Page.captureScreenshot",
+  "Page.getLayoutMetrics",
+  "Input.dispatchMouseEvent",
+]) {
+  test(`viewport invalidation during ${boundary} preserves interactive frame ordering`, {
+    timeout: 2000,
+  }, async (t) => {
+    const b = browser();
+    const entered = Promise.withResolvers();
+    const unblock = Promise.withResolvers();
+    t.after(unblock.resolve);
+    let armed = false;
+    const control = new Takeover(
+      "ws://unused",
+      async () => {},
+      async () => {
+        const cdp = await b.connect();
+        return {
+          ...cdp,
+          async call(method, params) {
+            if (armed && method === boundary) {
+              armed = false;
+              entered.resolve();
+              await unblock.promise;
+            }
+            return cdp.call(method, params);
+          },
+        };
+      },
+    );
+    const identity = { actorId: "human", leaseId: "lease" };
+    const lease = await control.command({
+      op: "acquire",
+      ...identity,
+      automationStopped: true,
+    });
+    const frame = {
+      op: "frame",
+      ...identity,
+      epoch: lease.epoch,
+      targetId: lease.targetId,
+    };
+    let action = frame;
+    if (boundary !== "Page.captureScreenshot")
+      action = {
+        ...frame,
+        ...(await control.command(frame)),
+        op: "pointer",
+        x: 10,
+        y: 10,
+      };
+    armed = true;
+    const result = control.command(action);
+    await entered.promise;
+    control.invalidateFrame();
+    unblock.resolve();
+    if (boundary === "Input.dispatchMouseEvent") await result;
+    else await assert.rejects(result, /browser_frame_stale/);
+    assert.deepEqual(
+      b.calls
+        .filter((call) => call.method === "Input.dispatchMouseEvent")
+        .map((call) => call.params.type),
+      boundary === "Input.dispatchMouseEvent" ? ["mousePressed", "mouseReleased"] : [],
+    );
+    assert.ok((await control.command(frame)).frameRevision);
+  });
+}
 
 test("same-origin JSON readback fences automation and rejects cross-origin or credentialed URLs", async () => {
   const b = browser();

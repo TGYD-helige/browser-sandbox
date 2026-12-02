@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type WebSocket from "ws";
 import { requestArchive } from "./archive-channel.js";
+import { waitForControl } from "./automation-control.js";
 import {
   BrowserCleanupUnconfirmed,
   VerifiedBrowserCheckpointFailure,
@@ -324,6 +325,16 @@ export async function createExecutions({
       pendingAuth: entry.authPending ? 1 : 0,
     };
   }
+  function takeoverFor(entry: Execution, endpoint: string) {
+    return (entry.takeover ??= new Takeover(endpoint, async () => {
+      const deadline = Date.now() + 10_000;
+      while ([...entry.peers].some((peer: any) => peer.inflight.size)) {
+        if (Date.now() > deadline) fail("browser_stop_uncertain");
+        await delay(10);
+      }
+      for (const peer of entry.peers) peer.cleanup();
+    }));
+  }
   async function command(request, host = false, fromSocket = false, signal) {
     if (closing) fail("browser_stopping");
     // Grants travel only through the attached storage channel, so a stale host fails loudly instead of skipping its upload.
@@ -382,11 +393,19 @@ export async function createExecutions({
         entry.viewportOwner !== request.ownerId
       )
         fail("browser_viewport_busy");
+      const takeover = takeoverFor(entry, browser.endpoint);
       if (!entry.viewport || entry.viewport.closed) {
-        entry.viewport = new BrowserViewport(browser.endpoint, entry.abort.signal);
+        if (entry.viewport) await entry.viewport.close();
+        signal?.throwIfAborted();
+        if (entry.revoked || entry.starting !== starting) fail("browser_view_lost");
+        entry.viewport = new BrowserViewport(
+          browser.endpoint,
+          entry.abort.signal,
+          takeover,
+        );
         entry.viewportOwner = request.ownerId;
       }
-      entry.takeover?.invalidateFrame();
+      takeover.invalidateFrame();
       return entry.viewport.resize(
         request.targetId,
         request.width,
@@ -394,25 +413,47 @@ export async function createExecutions({
         AbortSignal.any([entry.abort.signal, ...(signal ? [signal] : [])]),
       );
     }
+    if (request.op === "takeover_release") {
+      if (!host) fail("browser_host_authority_required");
+      const entry = executions.get(request.executionId);
+      if (!entry || entry.revoked) fail("browser_execution_revoked");
+      if (entry.authPending) fail("browser_control_busy");
+      const viewport = entry.viewport;
+      if (viewport) {
+        entry.takeover?.assertHostReleaseAllowed();
+        await viewport.close(true);
+        if (viewport !== entry.viewport || entry.revoked)
+          fail("browser_execution_revoked");
+        if (entry.authPending) fail("browser_control_busy");
+      }
+      entry.takeover?.releaseFromHost();
+      disconnected(entry);
+      return { state: "automation", revoked: true };
+    }
     if (request.op === "takeover") {
       if (!host) fail("browser_host_authority_required");
       const entry = executions.get(request.executionId);
       if (!entry?.starting || entry.revoked) fail("browser_page_unavailable");
-      if (!entry.takeover) {
-        const browser = await entry.starting;
-        entry.takeover = new Takeover(browser.endpoint, async () => {
-          const deadline = Date.now() + 10_000;
-          while ([...entry.peers].some((peer: any) => peer.inflight.size)) {
-            if (Date.now() > deadline) fail("browser_stop_uncertain");
-            await delay(10);
-          }
-          for (const peer of entry.peers) peer.cleanup();
-        });
+      const starting = entry.starting;
+      const browser = await starting;
+      signal?.throwIfAborted();
+      if (entry.revoked || entry.starting !== starting) fail("browser_view_lost");
+      const { viewport } = entry;
+      if (
+        viewport?.closed &&
+        ["acquire", "readback", "release", "completeRequest", "frame"].includes(
+          request.action?.op,
+        )
+      ) {
+        const cleanup = viewport.close();
+        await (signal ? waitForControl(cleanup, signal) : cleanup);
+        if (entry.revoked || entry.starting !== starting) fail("browser_view_lost");
       }
+      const takeover = takeoverFor(entry, browser.endpoint);
       clearTimeout(entry.idle);
       entry.idle = null;
       try {
-        return await entry.takeover.command(request.action, signal);
+        return await takeover.command(request.action, signal);
       } finally {
         if (entry.takeover?.state === "automation") disconnected(entry);
       }
@@ -742,10 +783,8 @@ export async function createExecutions({
     reclaimIdle,
     releaseViewport(entry: Execution, ownerId: string) {
       if (entry.viewportOwner !== ownerId) return;
-      entry.viewport?.close();
-      entry.viewport = undefined;
+      void entry.viewport?.close().catch(() => {});
       entry.viewportOwner = undefined;
-      entry.takeover?.invalidateFrame();
     },
     async observe(entry: Execution, signal: AbortSignal) {
       if (entry.revoked || !entry.starting) return null;

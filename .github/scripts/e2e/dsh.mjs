@@ -22,9 +22,10 @@ import {
 
 const home = await mkdtemp(join(tmpdir(), "browser-dsh-"));
 process.env.DSH_HOME = home;
-const site = await fixture();
 const endpoint = process.env.BROWSER_WS_ENDPOINT;
-const files = await prepareFiles(site, endpoint);
+const modelMode = process.env.E2E_MODE === "model";
+const site = await fixture({ requireOriginalPage: modelMode });
+const files = modelMode ? undefined : await prepareFiles(site, endpoint);
 const resolveCore = createRequire(import.meta.resolve("@deepseek-ai/dsh-sdk-minimal"));
 const plugin = (name) => {
   try {
@@ -103,13 +104,13 @@ try {
   ctx.tools.register({
     name: "browser_session",
     description:
-      "Manage the already-open browser for this execution. Retain requires a live browser: open a page and wait for success first. Renew requires retained state and cannot extend the hard deadline. Release ends retention. Stop ends the browser, preserving its Profile.",
+      "Manage retention for the already-open browser. Open a page before retaining. Renew requires an active retention period. Release ends retention.",
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "retain", "renew", "release", "stop"],
+          enum: ["status", "retain", "renew", "release"],
         },
         durationMs: { type: "integer", minimum: 1, maximum: 1800000 },
       },
@@ -156,7 +157,7 @@ try {
     assert(!result.isError, `DSH ${name} failed`);
     return result;
   };
-  if (process.env.E2E_MODE === "model") {
+  if (modelMode) {
     for (const key of ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL_NAME"])
       assert(process.env[key], `${key} is required`);
     const results = [];
@@ -164,25 +165,33 @@ try {
       if (session === handle.agent.session && event.type === "tool/result")
         results.push(event.data.message);
     });
-    const phase = async (prompt) => {
+    const phase = async (name, prompt) => {
       handle.agent.followup({
         id: randomUUID(),
         role: "user",
         source: { kind: "user" },
         content: [{ type: "text", text: prompt }],
       });
-      const deadline = setTimeout(
-        () => handle.agent.cancel({ kind: "user", reason: "E2E deadline" }),
-        150000,
-      );
+      let timedOut = false;
+      const deadline = setTimeout(() => {
+        timedOut = true;
+        handle.agent.cancel({ kind: "user", reason: "E2E deadline" });
+      }, 150000);
       try {
         await handle.agent.whenIdle();
+        if (timedOut) throw Error("DSH model phase timed out");
+      } catch (error) {
+        console.error(
+          `E2E_TOOL_FAILURE ${name} unknown ${timedOut ? "timeout" : "process_failed"}`,
+        );
+        throw error;
       } finally {
         clearTimeout(deadline);
       }
     };
     await phase(
-      `Call mcp__chrome-devtools-mcp__new_page to open ${site.url} and wait for success. Inspect that page, use mcp__chrome-devtools-mcp__upload_file to upload ${files.path} through the Upload test file input, and click Download test file. Then call browser_session action retain with durationMs ${HANDOFF_MS}. Verify retained state and finish this turn, leaving the original page ready for a handoff.`,
+      "retain",
+      `Call mcp__chrome-devtools-mcp__new_page with ${site.url}, then browser_session action retain with durationMs ${HANDOFF_MS}. End your response after retain succeeds.`,
     );
     assert(sessionCalls.some((call) => call.action === "retain"));
     const retained = await sessionRequest(endpoint);
@@ -197,16 +206,25 @@ try {
     assert.equal((await sessionRequest(endpoint)).connectedClients, 0);
     await new Promise((resolve) => setTimeout(resolve, 1150));
     handle = await create();
+    site.allowCompletion();
     await phase(
-      `First call browser_session action status, then action renew with durationMs ${HANDOFF_MS}. After those succeed, use browser tools to find and select the existing page at ${site.url}, copy its displayed challenge into the Answer field, and click Finish. Confirm Completed, then call browser_session action release.`,
+      "resume",
+      `Call browser_session action renew with durationMs ${HANDOFF_MS}. Find the existing page at ${site.url}. Call mcp__chrome-devtools-mcp__evaluate_script on that page with function ${complete} to submit its challenge. Then call browser_session action release and end your response.`,
     );
     assert(
       sessionCalls.some(
         (call) => call.action === "renew" && call.status.generation === generation,
       ),
     );
-    assert(sessionCalls.some((call) => call.action === "release"));
-    assert.equal((await sessionRequest(endpoint)).state, "live");
+    assert(
+      sessionCalls.some(
+        (call) =>
+          call.action === "release" &&
+          call.status.state === "live" &&
+          call.status.generation === generation,
+      ),
+      "DSH did not release retention on the original browser",
+    );
     assert(
       results.length > 0 && results.every((result) => !result.isError),
       "DSH model did not successfully execute browser tools",
@@ -234,9 +252,9 @@ try {
     await sessionRequest(endpoint, "release");
   }
   await site.verify();
-  await files.verify();
+  if (files) await files.verify();
   console.log(
-    `DSH ${process.env.E2E_MODE ?? "tools"}: real provider, browser tools, upload/download, and form submission passed`,
+    `DSH ${process.env.E2E_MODE ?? "tools"}: real provider, browser tools, session handoff, and form submission passed`,
   );
 } finally {
   await handle?.dispose();

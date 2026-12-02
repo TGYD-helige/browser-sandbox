@@ -21,6 +21,12 @@ def render(*arguments, release="trial", chart=ROOT / "charts/browser-sandbox"):
 
 
 class ChartTest(unittest.TestCase):
+    def test_unconfigured_storage_egress_is_an_empty_array(self):
+        deployment = next(item for item in render() if item["kind"] == "Deployment")
+        env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+        storage_egress = next(item["value"] for item in env if item["name"] == "BROWSER_STORAGE_EGRESS")
+        self.assertEqual(json.loads(storage_egress), [])
+
     def test_private_storage_domain_is_scoped_to_workers_and_configured_port(self):
         addresses = [{"address": "10.42.1.2", "port": 9083}]
         domains = [{"hostname": "s3.example.com", "port": 443}]

@@ -81,6 +81,14 @@ export function createAuthRequests(
       if (!entry.starting || entry.revoked || executions.closing)
         throw Error("browser_page_unavailable");
       const requestId = randomUUID();
+      // Publish pending auth only when it cannot invalidate an admitted handback.
+      if (automationControl.isTransitioning(entry))
+        return {
+          requestId,
+          status: caller.aborted ? "cancelled" : "unavailable",
+          controlReleased: false,
+          resumed: false,
+        };
       let answer: (response: BrowserAuthResponse) => void;
       const response = new Promise<BrowserAuthResponse>((resolve) => {
         answer = resolve;

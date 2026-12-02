@@ -11,6 +11,7 @@ export class Takeover {
   private actorId = "";
   private leaseId = "";
   private expiresAt = 0;
+  private uncertainReason?: "expired" | "stopped" | "stop" | "mutation";
   private origin?: string;
   private targetId?: string;
   private lastRelease?: {
@@ -19,6 +20,7 @@ export class Takeover {
     epoch: string;
     result: any;
   };
+  private viewportRevision = 0;
   private frame?: { revision: string; generation: string; capturedAt: number };
   constructor(
     private endpoint: string,
@@ -33,12 +35,82 @@ export class Takeover {
   }
 
   invalidateFrame() {
+    this.viewportRevision++;
     this.frame = undefined;
   }
 
-  heldBy(actorId: string, leaseId: string, epoch?: string) {
-    if (this.state === "human" && Date.now() >= this.expiresAt)
+  async confirmMutation(
+    signal: AbortSignal | undefined,
+    send: () => Promise<unknown>,
+    presentationOnly = false,
+  ) {
+    signal?.throwIfAborted();
+    this.checkMutation();
+    try {
+      await send();
+      this.checkMutation();
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        ["browser_cdp_closed", "browser_cdp_timeout"].includes(error.message)
+      ) {
+        throw this.uncertainMutation(error, presentationOnly);
+      }
+      throw error;
+    }
+  }
+
+  uncertainMutation(cause: unknown, presentationOnly = false) {
+    if (presentationOnly) return Error("browser_view_lost", { cause });
+
+    this.state = "uncertain";
+    this.uncertainReason = "mutation";
+    return Error("browser_stop_uncertain", { cause });
+  }
+
+  private checkMutation() {
+    if (this.uncertainReason === "mutation") throw Error("browser_stop_uncertain");
+  }
+
+  private expireLease() {
+    if (this.state === "human" && Date.now() >= this.expiresAt) {
       this.state = "uncertain";
+      this.uncertainReason = "expired";
+    }
+  }
+
+  resumeViewer(actorId: string) {
+    this.expireLease();
+    if (this.state === "human" && actorId === this.actorId && actorId === this.leaseId)
+      return { epoch: this.epoch, targetId: this.targetId };
+  }
+
+  assertHostReleaseAllowed() {
+    this.expireLease();
+    if (this.state === "automation") return;
+    if (this.state === "stopping") throw Error("browser_control_busy");
+    if (
+      this.state === "uncertain" &&
+      this.uncertainReason !== "expired" &&
+      this.uncertainReason !== "stopped"
+    )
+      throw Error("browser_stop_uncertain");
+  }
+
+  releaseFromHost() {
+    this.assertHostReleaseAllowed();
+    if (this.state === "automation") return;
+    this.epoch = randomUUID();
+    this.state = "automation";
+    this.expiresAt = 0;
+    this.uncertainReason = undefined;
+    this.frame = undefined;
+    this.targetId = undefined;
+    this.origin = undefined;
+  }
+
+  heldBy(actorId: string, leaseId: string, epoch?: string) {
+    this.expireLease();
     return (
       this.state === "human" &&
       this.actorId === actorId &&
@@ -54,8 +126,9 @@ export class Takeover {
       let stopped = false;
       try {
         await this.stopAutomation();
-        const page = await this.stopTargets(signal);
+        await this.stopTargets(signal);
         stopped = true;
+        const page = await this.page(signal);
         const url = new URL(request.url);
         if (
           url.protocol !== "https:" ||
@@ -83,12 +156,21 @@ export class Takeover {
           cdp.close();
         }
       } finally {
+        this.checkMutation();
+        this.uncertainReason = stopped ? undefined : "stop";
         this.state = stopped ? "automation" : "uncertain";
       }
     }
     if (request.op === "status") {
-      if (this.state === "human" && Date.now() >= this.expiresAt)
-        this.state = "uncertain";
+      this.expireLease();
+      const targetId = request.targetId;
+      if (
+        targetId !== undefined &&
+        (typeof targetId !== "string" || !targetId || targetId.length > 128)
+      )
+        throw Error("browser_page_unavailable");
+      const page = await this.page(signal, targetId);
+      this.expireLease();
       return {
         state: this.state,
         expiresAt: this.expiresAt || undefined,
@@ -96,9 +178,11 @@ export class Takeover {
         ...(request.actorId === this.actorId
           ? { epoch: this.epoch, leaseId: this.leaseId }
           : {}),
-        ...(await this.page(signal)),
+        ...page,
       };
     }
+    if (this.uncertainReason === "stop" || this.uncertainReason === "mutation")
+      throw Error("browser_stop_uncertain");
     if (request.op === "acquire") {
       if (
         typeof request.actorId !== "string" ||
@@ -109,13 +193,16 @@ export class Takeover {
       )
         throw Error("browser_takeover_request_invalid");
       const same = request.actorId === this.actorId && request.leaseId === this.leaseId;
-      if (this.state === "human" && same && Date.now() < this.expiresAt)
+      if (this.state === "human" && same && Date.now() < this.expiresAt) {
+        const page = await this.page(signal);
+        this.checkMutation();
         return {
           state: this.state,
           epoch: this.epoch,
           expiresAt: this.expiresAt,
-          ...(await this.page(signal)),
+          ...page,
         };
+      }
       if (
         this.state !== "automation" &&
         !(
@@ -125,15 +212,20 @@ export class Takeover {
         )
       )
         throw Error("browser_control_busy");
+      this.uncertainReason = undefined;
       this.actorId = request.actorId;
       this.leaseId = request.leaseId;
       this.epoch = randomUUID();
+      this.expiresAt = 0;
       this.state = "stopping";
+      let stopped = false;
       try {
         await this.stopAutomation();
-        this.targetId = request.targetId ?? this.targetId;
-        const page = await this.stopTargets(signal);
+        await this.stopTargets(signal);
+        stopped = true;
+        const page = await this.page(signal, request.targetId ?? this.targetId);
         signal?.throwIfAborted();
+        this.checkMutation();
         this.origin = page.origin;
         this.targetId = page.targetId;
         this.expiresAt = Date.now() + 10 * 60_000;
@@ -145,8 +237,11 @@ export class Takeover {
           expiresAt: this.expiresAt,
           ...page,
         };
-      } catch {
+      } catch (error) {
+        this.checkMutation();
+        this.uncertainReason = stopped ? "stopped" : "stop";
         this.state = "uncertain";
+        if (stopped) throw error;
         throw Error("browser_stop_uncertain");
       }
     }
@@ -178,9 +273,12 @@ export class Takeover {
       return { state: this.state };
     }
     if (request.op === "release") {
+      this.expireLease();
+      this.uncertainReason ??= "stopped";
       this.state = "stopping";
       try {
         const page = await this.page(signal);
+        this.checkMutation();
         if (
           page.origin !== this.origin ||
           request.origin !== page.origin ||
@@ -190,6 +288,7 @@ export class Takeover {
         const epoch = this.epoch;
         this.epoch = randomUUID();
         this.state = "automation";
+        this.uncertainReason = undefined;
         this.frame = undefined;
         const result = { state: this.state, epoch: this.epoch, ...page };
         this.lastRelease = {
@@ -200,16 +299,25 @@ export class Takeover {
         };
         return result;
       } catch (error) {
+        this.checkMutation();
         this.state = "uncertain";
         throw error;
       }
     }
     if (Date.now() >= this.expiresAt) {
-      this.state = "uncertain";
+      this.expireLease();
       throw Error("browser_control_expired");
     }
     if (request.op === "renew") {
       const page = await this.page(signal);
+      signal?.throwIfAborted();
+      this.checkMutation();
+      if (!this.heldBy(request.actorId, request.leaseId, request.epoch))
+        throw Error(
+          this.uncertainReason === "expired"
+            ? "browser_control_expired"
+            : "browser_control_stale",
+        );
       if (page.origin !== this.origin || page.targetId !== this.targetId)
         throw Error("browser_origin_mismatch");
       this.expiresAt = Date.now() + 10 * 60_000;
@@ -259,6 +367,7 @@ export class Takeover {
         cdp.close();
       }
     }
+    const viewportRevision = this.viewportRevision;
     const cdp = await this.connect(this.endpoint, signal);
     try {
       const { targetInfos } = await cdp.call("Target.getTargets");
@@ -289,17 +398,21 @@ export class Takeover {
           { format: "jpeg", quality: 70 },
           sessionId,
         );
-        if (before !== (await generation())) throw Error("browser_frame_stale");
-        this.frame = {
-          revision: randomUUID(),
-          generation: before,
-          capturedAt: Date.now(),
-        };
         const { cssVisualViewport } = await cdp.call(
           "Page.getLayoutMetrics",
           {},
           sessionId,
         );
+        if (
+          before !== (await generation()) ||
+          this.viewportRevision !== viewportRevision
+        )
+          throw Error("browser_frame_stale");
+        this.frame = {
+          revision: randomUUID(),
+          generation: before,
+          capturedAt: Date.now(),
+        };
         return {
           data,
           frameRevision: this.frame.revision,
@@ -318,6 +431,13 @@ export class Takeover {
       )
         throw Error("browser_frame_stale");
       this.frame = undefined;
+      let inputStarted = false;
+      const input = (...args: Parameters<typeof cdp.call>) => {
+        if (!inputStarted && this.viewportRevision !== viewportRevision)
+          throw Error("browser_frame_stale");
+        inputStarted = true;
+        return this.confirmMutation(signal, () => cdp.call(...args));
+      };
       if (
         ["pointer", "scroll"].includes(request.op) &&
         Number.isFinite(request.x) &&
@@ -343,7 +463,7 @@ export class Takeover {
             Math.abs(request.deltaY) > 2000
           )
             throw Error("browser_pointer_invalid");
-          await cdp.call(
+          await input(
             "Input.dispatchMouseEvent",
             {
               type: "mouseWheel",
@@ -356,7 +476,7 @@ export class Takeover {
           );
         } else
           for (const type of ["mousePressed", "mouseReleased"])
-            await cdp.call(
+            await input(
               "Input.dispatchMouseEvent",
               { type, x: request.x, y: request.y, button: "left", clickCount: 1 },
               sessionId,
@@ -367,15 +487,15 @@ export class Takeover {
         const url = new URL(request.url);
         if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
           throw Error("browser_navigation_invalid");
-        await cdp.call("Page.navigate", { url: url.href }, sessionId);
+        await input("Page.navigate", { url: url.href }, sessionId);
       } else if (request.op === "reload") {
-        await cdp.call("Page.reload", {}, sessionId);
+        await input("Page.reload", {}, sessionId);
       } else if (
         request.op === "text" &&
         typeof request.text === "string" &&
         request.text.length <= 2000
       ) {
-        await cdp.call("Input.insertText", { text: request.text }, sessionId);
+        await input("Input.insertText", { text: request.text }, sessionId);
       } else if (
         request.op === "key" &&
         [
@@ -403,7 +523,7 @@ export class Takeover {
           const history = await cdp.call("Page.getNavigationHistory", {}, sessionId);
           const index = history.currentIndex + (request.key === "Back" ? -1 : 1);
           if (index >= 0 && index < history.entries.length)
-            await cdp.call(
+            await input(
               "Page.navigateToHistoryEntry",
               { entryId: history.entries[index].id },
               sessionId,
@@ -411,7 +531,7 @@ export class Takeover {
           return {};
         }
         for (const type of ["keyDown", "keyUp"])
-          await cdp.call(
+          await input(
             "Input.dispatchKeyEvent",
             {
               type,
@@ -442,14 +562,14 @@ export class Takeover {
       cdp.close();
     }
   }
-  private async page(signal?: AbortSignal) {
+  private async page(signal?: AbortSignal, targetId = this.targetId) {
     const cdp = await this.connect(this.endpoint, signal);
     try {
       const { targetInfos } = await cdp.call("Target.getTargets");
       const target = targetInfos.find(
         (item: any) =>
           item.type === "page" &&
-          (!this.targetId || item.targetId === this.targetId) &&
+          (!targetId || item.targetId === targetId) &&
           /^https?:/.test(item.url),
       );
       if (!target || !/^https?:/.test(target.url))
@@ -475,7 +595,6 @@ export class Takeover {
           await cdp.call("Target.detachFromTarget", { sessionId });
         }
       }
-      return await this.page(signal);
     } finally {
       cdp.close();
     }

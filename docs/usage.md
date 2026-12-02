@@ -215,7 +215,7 @@ Hosts may also issue `{op: 'session', executionId, action, durationMs}` through 
 
 ## Additional browser controls
 
-Human takeover supports status, acquire, renew, frame, pointer, text, key, and release. Status reveals the epoch only to the matching actor. Acquire confirms target scripts and loading have stopped after the host has stopped automation workers. Repeated acquisition by the same holder is idempotent. An expired lease, or explicit replaceExisting by the same actor, requires another confirmed stop before replacement. Release requires the original target and origin and is idempotent for the released lease; origin changes fail closed.
+Human takeover supports status, acquire, renew, frame, pointer, text, key, and release. Status accepts an optional targetId to inspect the origin of a specific HTTP(S) page and reveals the epoch only to the matching actor. Acquire confirms target scripts and loading have stopped after the host has stopped automation workers. Repeated acquisition by the same holder is idempotent. An expired lease, or explicit replaceExisting by the same actor, requires another confirmed stop before replacement. Release requires the original target and origin and is idempotent for the released lease. Origin changes fail closed. The private host can also [release control and revoke viewers](live-view.md#human-takeover) while preserving CDP grants.
 
 The host can request `{op: 'takeover', executionId, action: {op: 'readback', url}}` while automation owns the browser. It stops concurrent automation, reads bounded JSON through the page's authenticated HTTPS origin in a fresh isolated world, and returns text, targetId, URL, and capture time. Redirects, embedded URL credentials, cross-origin requests, page-generation changes, and non-JSON responses fail. This is a generic browser operation; application login verification stays in the host.
 
@@ -240,7 +240,7 @@ A comma-separated list runs those harnesses at the same time against one runtime
 
 OpenCode runs its actual CLI and MCP tool loop in both modes. The secret-free tools check uses scripted OpenAI-compatible responses; the model check uses the configured provider. Both verify a zero-client handoff, renewal of the original browser generation, and form submission. Its test-only session MCP server exposes the same runtime session API used by the other harnesses.
 
-Each harness verifies real file upload and download bytes. The agent-browser job also checks screenshots, daemon reuse across CLI calls, daemon exit, and restart; it has no model step.
+The scripted harness checks verify real file upload and download bytes. Model runs focus on opening the page, handing off the live session, and submitting the challenge from the original document through browser tools. The agent-browser job also checks screenshots, daemon reuse across CLI calls, daemon exit, and restart; it has no model step.
 
 The model jobs use `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL_NAME`. Store the API key in a repository Actions secret; base URL and model name can be Actions variables or secrets. Model tests run on same-repository pull requests, master pushes, or a manual Browser integration dispatch with run_model enabled. Fork pull requests run without model secrets. Missing model configuration fails the model job explicitly. Local model runs use the same environment variables with `E2E_MODE=model`.
 

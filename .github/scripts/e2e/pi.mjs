@@ -27,16 +27,16 @@ const run = promisify(execFile);
 const home = await mkdtemp(join(tmpdir(), "browser-pi-"));
 process.env.PI_CODING_AGENT_DIR = home;
 process.env.PI_AGENT_HOME = home;
-const site = await fixture();
 const endpoint = process.env.BROWSER_WS_ENDPOINT;
-const files = await prepareFiles(site, endpoint);
+const modelMode = process.env.E2E_MODE === "model";
+const site = await fixture({ requireOriginalPage: modelMode });
+const files = modelMode ? undefined : await prepareFiles(site, endpoint);
 const config = {
   sessionMode: "existing",
   toolProfile: "full",
   wsEndpoint: endpoint,
   session: { enabled: true, key: home, retentionMs: HANDOFF_MS },
 };
-const modelMode = process.env.E2E_MODE === "model";
 const sessionOnly = process.env.E2E_SCENARIO === "session";
 let scripted;
 let plan = [];
@@ -155,10 +155,13 @@ try {
   const extension = fileURLToPath(import.meta.resolve("@amaster.ai/pi-browser-use"));
   let marker;
   let generation;
+  let retainedPage;
   for (const phase of ["retain", "resume"]) {
+    if (modelMode && phase === "resume") site.allowCompletion();
     step = 0;
-    plan =
-      phase === "retain"
+    plan = modelMode
+      ? []
+      : phase === "retain"
         ? [
             ["browser_new_page", { url: site.url }],
             ["browser_take_snapshot", {}],
@@ -180,10 +183,11 @@ try {
             ["browser_evaluate_script", { function: complete }],
             ["browser_session", { action: "release" }],
           ];
-    const prompt =
-      phase === "retain"
-        ? `Use browser tools to open ${site.url}. Inspect its page, upload the file at ${files.path} using browser_upload_file to the Upload test file input, and click Download test file. Then call browser_session action retain and finish. Leave the page unchanged for the next agent.`
-        : `Call browser_session action status, find the existing page at ${site.url}, copy its displayed challenge into the Answer field, and click Finish using browser tools. Then call browser_session action release. Do not open a new challenge page or navigate before completing the form.`;
+    const prompt = !modelMode
+      ? "Execute the scripted browser handoff."
+      : phase === "retain"
+        ? `Call browser_new_page with ${site.url}, then call browser_session with action retain. End your response after retain succeeds.`
+        : `Call browser_evaluate_script with pageId ${retainedPage} and function ${complete}. Then call browser_session with action release and end your response.`;
     let output;
     try {
       const task = run(
@@ -209,9 +213,13 @@ try {
           "--no-mcp",
           "--no-builtin-tools",
           "--tools",
-          phase === "retain"
-            ? "browser_list_pages,browser_new_page,browser_take_snapshot,browser_evaluate_script,browser_upload_file,browser_click,browser_session"
-            : "browser_list_pages,browser_take_snapshot,browser_evaluate_script,browser_fill,browser_click,browser_session",
+          modelMode
+            ? phase === "retain"
+              ? "browser_new_page,browser_session"
+              : "browser_evaluate_script,browser_session"
+            : phase === "retain"
+              ? "browser_list_pages,browser_new_page,browser_take_snapshot,browser_evaluate_script,browser_upload_file,browser_click,browser_session"
+              : "browser_list_pages,browser_take_snapshot,browser_evaluate_script,browser_fill,browser_click,browser_session",
           "-p",
           prompt,
         ],
@@ -296,6 +304,15 @@ try {
       ),
       "Pi did not manage its browser session",
     );
+    if (modelMode && phase === "retain") {
+      const opened = results.find(
+        (event) =>
+          event.toolName === "browser_new_page" &&
+          starts.get(event.toolCallId)?.args?.url === site.url,
+      );
+      assert(opened, "Pi did not open the challenge page");
+      retainedPage = pageId(opened.result, site.url);
+    }
     if (!modelMode) {
       assert.equal(step, plan.length, "Pi did not finish the scripted tool plan");
       const inspected = results.find(
@@ -325,7 +342,7 @@ try {
       );
   }
   await site.verify();
-  await files.verify();
+  if (files) await files.verify();
   if (!modelMode && !sessionOnly) {
     let client = new DevToolsClient(config);
     try {
@@ -379,9 +396,9 @@ try {
     }
   }
   await site.verify();
-  await files.verify();
+  if (files) await files.verify();
   console.log(
-    `Pi ${process.env.E2E_MODE ?? "tools"}${sessionOnly ? " session" : " full"}: real browser tools, session handoff, upload/download, and form submission passed`,
+    `Pi ${process.env.E2E_MODE ?? "tools"}${sessionOnly ? " session" : " full"}: real browser tools, session handoff and form submission passed`,
   );
 } catch (error) {
   failure = error;

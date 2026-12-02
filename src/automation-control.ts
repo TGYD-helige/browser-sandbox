@@ -32,6 +32,7 @@ export async function waitForControl<T>(
 export function createAutomationControl(automation?: AutomationCoordinator) {
   const transitions = new WeakMap<Execution, Promise<unknown>>();
   const confirmations = new WeakMap<Execution, string>();
+  const isTransitioning = (entry: Execution) => transitions.has(entry);
   const generation = (entry: Execution) =>
     entry.session.status(entry.peers.size).generation;
   const confirmed = (entry: Execution) =>
@@ -42,8 +43,10 @@ export function createAutomationControl(automation?: AutomationCoordinator) {
     confirm(entry: Execution) {
       confirmations.set(entry, generation(entry));
     },
+    clearConfirmation: (entry: Execution) => confirmations.delete(entry),
+    isTransitioning,
     canPause: (entry: Execution) =>
-      !transitions.has(entry) && (available(entry) || confirmed(entry)),
+      !isTransitioning(entry) && (available(entry) || confirmed(entry)),
     async pause(entry: Execution, signal: AbortSignal) {
       if (available(entry)) await automation.pause(entry.executionId, signal);
       else {
@@ -65,7 +68,7 @@ export function createAutomationControl(automation?: AutomationCoordinator) {
       operation: () => Promise<T>,
     ): Promise<T> {
       signal.throwIfAborted();
-      if (transitions.has(entry)) throw Error("browser_control_busy");
+      if (isTransitioning(entry)) throw Error("browser_control_busy");
       const work = Promise.resolve().then(() => {
         signal.throwIfAborted();
         return operation();

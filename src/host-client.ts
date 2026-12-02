@@ -9,11 +9,15 @@ export interface Registration {
   allowedDomains?: string[];
 }
 
-export interface BrowserAccess {
+export interface BrowserCdpAccess {
   executionId: string;
   cdpUrl: string;
-  viewerUrl: string;
   expiresAt: number;
+}
+
+export interface BrowserAccess extends BrowserCdpAccess {
+  viewerUrl: string;
+  viewerRevision?: string;
 }
 
 export interface Endpoint {
