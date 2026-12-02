@@ -213,6 +213,24 @@ export async function createKubernetesOwnership(
       caller?.throwIfAborted();
       if (!absent(error)) throw error;
     });
+  type LeaseFence = Pick<LocalOwner, "uid" | "epoch">;
+  const hasLostLease = async (id: string, fence: LeaseFence, caller?: AbortSignal) => {
+    const remaining = await get(`${leases}/${name(id)}`, caller);
+    const owner = remaining && observe(remaining);
+    if (!owner) evict(id, fence.uid);
+    return (
+      !owner ||
+      owner.uid !== fence.uid ||
+      owner.epoch !== fence.epoch ||
+      owner.replica !== options.replica
+    );
+  };
+  const rethrowOwnedMutationError =
+    (id: string, fence: LeaseFence, caller?: AbortSignal) => async (error: unknown) => {
+      if ((conflict(error) || absent(error)) && (await hasLostLease(id, fence, caller)))
+        throw Error("browser_controller_fenced", { cause: error });
+      throw error;
+    };
   const readOwnedLease = async (id: string, local = owned.get(id)) => {
     const lease =
       local &&
@@ -463,14 +481,7 @@ export async function createKubernetesOwnership(
                 // A newer owner can claim the Lease before the conditional delete.
                 let moved = false;
                 try {
-                  const remaining = await get(`${leases}/${name(id)}`);
-                  const owner = remaining && observe(remaining);
-                  if (!owner) evict(id, local.uid);
-                  moved =
-                    !owner ||
-                    owner.uid !== local.uid ||
-                    owner.epoch !== local.epoch ||
-                    owner.replica !== options.replica;
+                  moved = await hasLostLease(id, local);
                 } catch (verification) {
                   failures.push(verification);
                 }
@@ -599,7 +610,11 @@ export async function createKubernetesOwnership(
         return;
       } catch (error) {
         if (!conflict(error)) throw error;
-        if (action !== "fence") throw Error("browser_profile_busy");
+        if (action !== "fence") {
+          if (await hasLostLease(id, local))
+            throw Error("browser_controller_fenced", { cause: error });
+          throw Error("browser_profile_busy");
+        }
       }
     }
     throw Error("browser_controller_owner_moved");
@@ -607,7 +622,8 @@ export async function createKubernetesOwnership(
   const serializeProfile = createSerialWork();
   const indexLegacy = async (record: ExecutionRecord) => {
     const id = record.executionId;
-    const lease = await readOwnedLease(id);
+    const local = owned.get(id);
+    const lease = await readOwnedLease(id, local);
     const grants = Array.isArray(record.data.grants) ? record.data.grants : [];
     const hashes = grants.map((grant: any) => {
       if (!/^[a-f0-9]{64}$/.test(grant.token))
@@ -618,7 +634,7 @@ export async function createKubernetesOwnership(
       lease,
       { [prefix + "legacy-capabilities"]: JSON.stringify(hashes) },
       {},
-    );
+    ).catch(rethrowOwnedMutationError(id, local));
   };
   const complete = async (id: string) => {
     const { lease, record, local } = await readOwnedRecord(id);
@@ -627,7 +643,9 @@ export async function createKubernetesOwnership(
     if (record.data.profileId)
       await profile(id, String(record.data.profileId), "release", local);
     if (record.data.registrationAborted === true) {
-      await deleteExecutionLease(id, lease.metadata);
+      await deleteExecutionLease(id, lease.metadata).catch(
+        rethrowOwnedMutationError(id, local),
+      );
       return false;
     }
     await saveLease(
@@ -640,7 +658,7 @@ export async function createKubernetesOwnership(
           lease.metadata.annotations[prefix + "finished-at"] ?? String(Date.now()),
       },
       { holderIdentity: "" },
-    );
+    ).catch(rethrowOwnedMutationError(id, local));
     return true;
   };
   const discardRegistration = async (
@@ -772,6 +790,7 @@ export async function createKubernetesOwnership(
     leaseMetadata: (id: string) => observed.get(id)?.lease.metadata,
     resolve,
     assertOwned,
+    rethrowOwnedMutationError,
     discardRegistration,
     complete,
     compact,

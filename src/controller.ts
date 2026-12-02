@@ -2344,7 +2344,7 @@ export async function createController(options: ControllerOptions) {
           await ownership.resolve(id, true);
           if (ownership.owns(id)) candidates.add(id);
         } catch (error) {
-          recordFailure(error);
+          if (!isOwnershipChange(errorCode(error))) throw error;
         }
       }
       if (candidates.size) {

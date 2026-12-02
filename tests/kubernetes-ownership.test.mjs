@@ -379,6 +379,90 @@ test("startup continues when a new orphan Lease moves before handoff completes",
   assert.equal(b.owns(id), true);
 });
 
+for (const mutation of [
+  "execution release",
+  "execution deletion",
+  "grant indexing",
+  "Profile release",
+])
+  test(`startup tolerates an ownership takeover during ${mutation}`, async (t) => {
+    const { a, b, state, advance, cleanups } = await fixture(t);
+    const previous = await a.resolve(id, true);
+    const profileId = mutation === "Profile release" ? "account" : undefined;
+    const data =
+      mutation === "grant indexing"
+        ? {
+            phase: "registered",
+            incarnation: other,
+            allowedDomains: [],
+            registeredAt: Date.now(),
+            lastActivityAt: Date.now(),
+            grants: [{ kind: "cdp", token: "a".repeat(64) }],
+          }
+        : { phase: "finished", registrationAborted: mutation === "execution deletion" };
+    if (profileId) {
+      const registered = await a.journal.create(id, { phase: "registered", profileId });
+      await a.acquireProfile(id, profileId);
+      data.profileId = profileId;
+      await a.journal.update(id, registered.revision, data);
+    } else await a.journal.create(id, data);
+    await b.refresh();
+    const takeOver = async (path, body) => {
+      if (
+        profileId
+          ? body?.metadata.labels["browser-sandbox.io/state"] !== "profile" ||
+            body.spec?.holderIdentity !== ""
+          : !path.includes("/leases/") || !path.endsWith(id)
+      )
+        return;
+      state.beforeWrite = state.beforeDelete = undefined;
+      advance(15001);
+      await b.resolve(id);
+    };
+    if (mutation === "execution deletion") state.beforeDelete = takeOver;
+    else state.beforeWrite = takeOver;
+
+    const controller = await createController({
+      ownership: a,
+      port: 0,
+      peerPort: 0,
+      reconciliationMs: 60000,
+      backend: { list: async () => [] },
+    });
+    cleanups.unshift(() => controller.stop({ finalize: false }));
+    assert.equal(controller.bindings.has(id), false);
+    assert.equal(a.owns(id), false);
+    assert.equal(b.owns(id), true);
+    assert.equal(b.epoch(id), previous.epoch + 1);
+    assert.deepEqual((await b.journal.read(id)).data, data);
+  });
+
+test("startup reports an orphan claim API failure without attempting later orphan claims", async (t) => {
+  const { a, state, objects } = await fixture(t);
+  state.failGet = id;
+  await assert.rejects(
+    createController({
+      ownership: a,
+      port: 0,
+      peerPort: 0,
+      backend: {
+        list: async () =>
+          [id, other].map((executionId) => ({
+            id: `${executionId}/pod-uid`,
+            executionId,
+            incarnation: executionId,
+            infrastructureOnly: true,
+          })),
+      },
+    }),
+    { message: "browser_kubernetes_operation_failed", status: 503 },
+  );
+  assert.equal(
+    [...objects.keys()].some((path) => path.endsWith(other)),
+    false,
+  );
+});
+
 test("conditional ownership selects one replica and fences old journal and Profile writes after takeover", async (t) => {
   const { a, b, advance } = await fixture(t);
   const owners = await Promise.all([a.resolve(id, true), b.resolve(id, true)]);
@@ -1953,6 +2037,86 @@ test("takeover persists cleanup intent before reclaiming an unreachable temporar
   assert.equal(controller.capacity().workers, 0);
   assert.equal((await b.journal.read(id)).data.phase, "finished");
 });
+
+for (const moved of [false, true])
+  test(`startup handles a stale Pod deletion conflict with ${moved ? "a successor" : "the same owner"}`, {
+    timeout: 5000,
+  }, async (t) => {
+    const { a, b, createReplica, apiServer, state, objects, advance, ports, cleanups } =
+      await fixture(t);
+    const backendFor = (ownership) =>
+      createKubernetesBackend({
+        apiServer,
+        namespace: "test",
+        installation: "test",
+        ownerName: "workers",
+        image: `browser-sandbox@sha256:${"a".repeat(64)}`,
+        template: {
+          securityContext: {
+            seccompProfile: {
+              type: "Localhost",
+              localhostProfile: "browser-sandbox.json",
+            },
+          },
+        },
+        ownership,
+      });
+    await a.resolve(id, true);
+    await a.journal.create(id, {
+      phase: "registered",
+      incarnation: other,
+      allowedDomains: [],
+      registeredAt: Date.now(),
+      lastActivityAt: Date.now(),
+      grants: [],
+    });
+    const worker = await (await backendFor(a)).create(
+      { executionId: id, incarnation: other },
+      AbortSignal.timeout(3000),
+    );
+    cleanups.unshift(() => worker.runtime.close());
+    await b.refresh();
+    advance(15001);
+    const previous = await b.resolve(id);
+    await a.close();
+    const successor = await createReplica("c", ports[0]);
+    await successor.refresh();
+    const podPath = `/api/v1/namespaces/test/pods/${worker.id.split("/")[0]}`;
+    state.beforeDelete = async (path) => {
+      if (path !== podPath) return;
+      if (moved) {
+        state.beforeDelete = undefined;
+        advance(15001);
+        await successor.resolve(id);
+      }
+      const metadata = objects.get(path).metadata;
+      metadata.resourceVersion = String(Number(metadata.resourceVersion) + 1);
+    };
+    const starting = createController({
+      ownership: b,
+      port: 0,
+      peerPort: 0,
+      reconciliationMs: 60000,
+      backend: await backendFor(b),
+    });
+    cleanups.unshift(async () => {
+      const controller = await starting.catch(() => undefined);
+      await controller?.stop({ finalize: false });
+    });
+    if (moved) {
+      const controller = await starting;
+      assert.equal(controller.bindings.has(id), false);
+      assert.equal(successor.epoch(id), previous.epoch + 1);
+      assert.equal(successor.owns(id), true);
+    } else {
+      await assert.rejects(starting, {
+        message: "browser_kubernetes_operation_failed",
+        status: 409,
+      });
+      assert.equal(successor.owns(id), false);
+    }
+    assert.equal(objects.get(podPath)?.metadata.uid, worker.id.split("/")[1]);
+  });
 
 for (const deletionFails of [false, true])
   test(`post-takeover discovery rejects a late lower-epoch Pod (${deletionFails ? "retry deletion" : "normal deletion"})`, async (t) => {
@@ -3780,40 +3944,50 @@ test("recovering grants report owner movement on agent HTTP, CDP and both viewer
   }
 });
 
-test("reconciliation between relists reads only the watch cache and lists Pods once after a takeover", async (t) => {
-  const { a, b, ports, state, advance, cleanups } = await fixture(t);
-  let lists = 0;
-  const controller = await createController({
-    ownership: a,
-    peerPort: ports[0],
-    port: 0,
-    reconciliationMs: 60000,
-    backend: {
-      list: async () => {
-        lists++;
-        return [];
+for (const sameReplica of [false, true])
+  test(`reconciliation between relists handles a ${sameReplica ? "fenced local" : "peer"} Lease from the cache`, async (t) => {
+    const { a, b, createReplica, ports, state, advance, cleanups } = await fixture(t);
+    const previousOwner = sameReplica ? a : b;
+    const ownership = sameReplica ? await createReplica("a", ports[0]) : a;
+    let lists = 0;
+    const controller = await createController({
+      ownership,
+      peerPort: ports[0],
+      port: 0,
+      reconciliationMs: 60000,
+      backend: {
+        list: async () => {
+          lists++;
+          return [];
+        },
+        create: async () => {
+          throw Error("unexpected");
+        },
+        remove: async () => {},
       },
-      create: async () => {
-        throw Error("unexpected");
-      },
-      remove: async () => {},
-    },
+    });
+    cleanups.unshift(() => controller.stop({ finalize: false }));
+    const previous = await previousOwner.resolve(id, true);
+    if (sameReplica) await previousOwner.close();
+    await ownership.refresh();
+    assert.equal(ownership.owns(id), false);
+    lists = 0;
+    const before = state.requests;
+    for (let i = 0; i < 3; i++) await controller.reconcile();
+    assert.equal(
+      state.requests,
+      before,
+      "a cached reconciliation must not call the API",
+    );
+    assert.equal(lists, 0);
+    advance(15001);
+    await controller.reconcile();
+    assert.equal(ownership.owns(id), true);
+    assert.equal(ownership.epoch(id), previous.epoch + 1);
+    assert.equal(lists, 1);
+    await controller.reconcile();
+    assert.equal(lists, 1, "a loaded takeover is not rediscovered");
   });
-  cleanups.unshift(() => controller.stop({ finalize: false }));
-  await b.resolve(id, true);
-  await a.refresh();
-  lists = 0;
-  const before = state.requests;
-  for (let i = 0; i < 3; i++) await controller.reconcile();
-  assert.equal(state.requests, before, "a cached reconciliation must not call the API");
-  assert.equal(lists, 0);
-  advance(15001);
-  await controller.reconcile();
-  assert.equal(a.owns(id), true);
-  assert.equal(lists, 1);
-  await controller.reconcile();
-  assert.equal(lists, 1, "a loaded takeover is not rediscovered");
-});
 
 test("renewal writes the cached Lease without a preceding read", async (t) => {
   const { a, state } = await fixture(t);

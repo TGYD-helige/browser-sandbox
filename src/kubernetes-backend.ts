@@ -157,8 +157,10 @@ export async function createKubernetesBackend(
       return;
     }
     owned(pod, expected, uid);
-    const current = await options.ownership?.assertOwned(
-      expected[prefix + "execution"],
+    const ownership = options.ownership;
+    const executionId = expected[prefix + "execution"];
+    const current = await ownership?.assertOwned(
+      executionId,
       `${name}/${pod.metadata.uid}`,
     );
     if (current) needsFence(pod, current);
@@ -180,7 +182,16 @@ export async function createKubernetesBackend(
       },
       signal,
     ).catch((error) => {
-      if (!(error instanceof KubernetesError && error.status === 404)) throw error;
+      if (error instanceof KubernetesError) {
+        if (error.status === 404) return;
+        if (error.status === 409 && current)
+          return ownership.rethrowOwnedMutationError(
+            executionId,
+            current,
+            signal,
+          )(error);
+      }
+      throw error;
     });
     while (true) {
       const remaining = await getPod(name, signal);

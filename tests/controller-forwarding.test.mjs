@@ -124,6 +124,10 @@ test("a client TCP reset during a forwarded upgrade closes the pending peer hand
       headers: { Connection: "Upgrade", Upgrade: "websocket" },
     });
     req.once("error", reject);
+    req.once("response", (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
     req.once("upgrade", (response, socket) => {
       socket.destroy();
       resolve(response.statusCode);
