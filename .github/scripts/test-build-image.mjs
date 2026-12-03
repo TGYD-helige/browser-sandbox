@@ -51,6 +51,8 @@ function validation() {
 
 test("source tags may precede the workflow commit but must belong to its master history", async (t) => {
   const { root, env } = await fixture(t);
+  env.IMAGE_NAMES = workflow.match(/^ {2}IMAGE_NAMES: (.+)$/m)?.[1];
+  assert.equal(env.IMAGE_NAMES, "browser-sandbox");
   const git = (...args) =>
     run("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
       cwd: root,
@@ -98,6 +100,10 @@ test("source tags may precede the workflow commit but must belong to its master 
   assert.match(
     await readFile(env.GITHUB_OUTPUT, "utf8"),
     new RegExp(`source_sha=${sourceSha}`),
+  );
+  assert.match(
+    await readFile(env.GITHUB_OUTPUT, "utf8"),
+    /^image=registry\.example\.com\/example\/browser-sandbox$/m,
   );
   assert.notEqual(sourceSha, env.GITHUB_SHA);
   await assert.rejects(validate("unrelated"), /must be reachable/);
