@@ -4,37 +4,43 @@ import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { WORKER_UID } from "./managed-backend.js";
 
+const firewallFamilies = ["iptables", "ip6tables"] as const;
+const loopback = { iptables: "127.0.0.0/8", ip6tables: "::1/128" };
+
+function browserOutputRules(destination: string): string[][] {
+  const rules: string[][] = [];
+  for (const uid of ["20001", "100000-1999999999"])
+    for (const ports of ["3001", "42000:42999"])
+      rules.push([
+        "-d",
+        destination,
+        "-p",
+        "tcp",
+        "--dport",
+        ports,
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "NEW",
+        "-m",
+        "owner",
+        "--uid-owner",
+        uid,
+        "-j",
+        "REJECT",
+      ]);
+  return rules;
+}
+
 /** Run in the browser's private network namespace before admitting executions. */
 export function installBrowserNetworkPolicy(run = execFileSync) {
   if (process.getuid?.() !== 0) throw Error("browser_network_host_required");
-  for (const binary of ["iptables", "ip6tables"]) {
-    const destination = binary === "iptables" ? "127.0.0.0/8" : "::1/128";
-    for (const uid of ["20001", "100000-1999999999"]) {
-      for (const ports of ["3001", "42000:42999"]) {
-        const rule = [
-          "OUTPUT",
-          "-d",
-          destination,
-          "-p",
-          "tcp",
-          "--dport",
-          ports,
-          "-m",
-          "conntrack",
-          "--ctstate",
-          "NEW",
-          "-m",
-          "owner",
-          "--uid-owner",
-          uid,
-          "-j",
-          "REJECT",
-        ];
-        try {
-          run(binary, ["-w", "-C", ...rule], { stdio: "ignore" });
-        } catch {
-          run(binary, ["-w", "-I", ...rule], { stdio: "ignore" });
-        }
+  for (const binary of firewallFamilies) {
+    for (const rule of browserOutputRules(loopback[binary])) {
+      try {
+        run(binary, ["-w", "-C", "OUTPUT", ...rule], { stdio: "ignore" });
+      } catch {
+        run(binary, ["-w", "-I", "OUTPUT", ...rule], { stdio: "ignore" });
       }
     }
   }
@@ -143,111 +149,95 @@ export function installWorkerNetworkPolicy(
   ].map((match) => match[1]),
   storage: StorageDestination[] = [],
 ) {
-  for (const [binary, destination] of [
-    ["iptables", "127.0.0.0/8"],
-    ["ip6tables", "::1/128"],
-  ]) {
-    for (const uid of [20001, WORKER_UID]) {
-      run(
-        binary,
-        [
-          "-w",
-          "-I",
-          "OUTPUT",
-          "-d",
-          destination,
-          "-p",
-          "tcp",
-          "--dport",
-          "8081",
-          "-m",
-          "owner",
-          "--uid-owner",
-          String(uid),
-          "-j",
-          "REJECT",
-        ],
-        { stdio: "ignore" },
-      );
-    }
-  }
-  for (const [binary, destinations] of [
-    [
-      "iptables",
-      [
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "169.254.0.0/16",
-        "100.64.0.0/10",
-        "0.0.0.0/8",
-      ],
+  const rules = {
+    iptables: browserOutputRules(loopback.iptables),
+    ip6tables: browserOutputRules(loopback.ip6tables),
+  };
+  const privateDestinations = {
+    iptables: [
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "169.254.0.0/16",
+      "100.64.0.0/10",
+      "0.0.0.0/8",
     ],
-    ["ip6tables", ["fc00::/7", "fe80::/10", "::ffff:0:0/96"]],
-  ] as const) {
-    for (const destination of destinations)
-      run(
-        binary,
-        [
-          "-w",
-          "-I",
-          "OUTPUT",
-          "-d",
-          destination,
-          "-m",
-          "conntrack",
-          "--ctstate",
-          "NEW",
-          "-j",
-          "REJECT",
-        ],
-        { stdio: "ignore" },
-      );
+    ip6tables: ["fc00::/7", "fe80::/10", "::ffff:0:0/96"],
+  };
+  for (const binary of firewallFamilies) {
+    for (const uid of [20001, WORKER_UID])
+      rules[binary].push([
+        "-d",
+        loopback[binary],
+        "-p",
+        "tcp",
+        "--dport",
+        "8081",
+        "-m",
+        "owner",
+        "--uid-owner",
+        String(uid),
+        "-j",
+        "REJECT",
+      ]);
+    for (const destination of privateDestinations[binary])
+      rules[binary].push([
+        "-d",
+        destination,
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "NEW",
+        "-j",
+        "REJECT",
+      ]);
   }
   // Allow only configured DNS resolvers; destination connections stay subject to the private-network deny.
   for (const resolver of new Set(resolvers)) {
     const family = isIP(resolver);
     if (!family) throw Error("browser_dns_configuration_invalid");
     for (const protocol of ["udp", "tcp"])
-      run(
-        family === 6 ? "ip6tables" : "iptables",
-        [
-          "-w",
-          "-I",
-          "OUTPUT",
-          "-d",
-          resolver,
-          "-p",
-          protocol,
-          "--dport",
-          "53",
-          "-j",
-          "ACCEPT",
-        ],
-        { stdio: "ignore" },
-      );
-  }
-  // Archive access is limited to exact destinations and the current runtime identity.
-  for (const { address, port } of storage)
-    run(
-      isIP(address) === 6 ? "ip6tables" : "iptables",
-      [
-        "-w",
-        "-I",
-        "OUTPUT",
+      rules[family === 6 ? "ip6tables" : "iptables"].push([
         "-d",
-        address,
+        resolver,
         "-p",
-        "tcp",
+        protocol,
         "--dport",
-        String(port),
-        "-m",
-        "owner",
-        "--uid-owner",
-        String(process.getuid()),
+        "53",
         "-j",
         "ACCEPT",
-      ],
-      { stdio: "ignore" },
-    );
+      ]);
+  }
+  // Archive access is limited to exact destinations and the current runtime identity.
+  for (const { address, port } of storage) {
+    const family = isIP(address);
+    if (!family || !Number.isInteger(port) || port < 1 || port > 65535)
+      throw Error("browser_storage_egress_invalid");
+    rules[family === 6 ? "ip6tables" : "iptables"].push([
+      "-d",
+      address,
+      "-p",
+      "tcp",
+      "--dport",
+      String(port),
+      "-m",
+      "owner",
+      "--uid-owner",
+      String(process.getuid()),
+      "-j",
+      "ACCEPT",
+    ]);
+  }
+  // Each insert prepends a rule. Keep DNS and storage exceptions above our denies
+  // and leave existing CNI chains and rules intact.
+  for (const binary of firewallFamilies)
+    run(`${binary}-restore`, ["-w", "--noflush"], {
+      input: [
+        "*filter",
+        ...rules[binary].map((rule) => `-I OUTPUT ${rule.join(" ")}`),
+        "COMMIT",
+        "",
+      ].join("\n"),
+      stdio: ["pipe", "ignore", "ignore"],
+    });
 }

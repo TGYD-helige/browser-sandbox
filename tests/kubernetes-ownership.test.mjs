@@ -263,6 +263,117 @@ async function fixture(t, { relist = false, ...extra } = {}) {
 const id = "11111111-1111-4111-8111-111111111111";
 const other = "22222222-2222-4222-8222-222222222222";
 
+async function unusedController(t) {
+  const f = await fixture(t);
+  const controller = await createController({
+    ownership: f.a,
+    port: 0,
+    peerPort: f.ports[0],
+    reconciliationMs: 60000,
+    backend: {
+      list: async () => [],
+      create: async () => assert.fail("unexpected create"),
+      remove: async () => assert.fail("unexpected remove"),
+    },
+  });
+  f.cleanups.unshift(() => controller.stop({ finalize: false }));
+  return { ...f, controller };
+}
+
+test("an unchanged endpoint reuses its durable shared record after fresh ownership checks", async (t) => {
+  const { a, controller, state } = await unusedController(t);
+  const execution = { executionId: id };
+  const endpoint = await controller.command({ op: "register", ...execution });
+  const before = await a.journal.read(id);
+  const requests = state.requests;
+  assert.deepEqual(
+    await controller.command({ op: "endpoint", ...execution }),
+    endpoint,
+  );
+  assert.equal(state.requests - requests, 2, "read the record and Lease without a PUT");
+  assert.deepEqual(await a.journal.read(id), before);
+
+  await controller.command({ op: "access_revoke", ...execution });
+  const replacement = await controller.command({ op: "endpoint", ...execution });
+  assert.notEqual(replacement.wsEndpoint, endpoint.wsEndpoint);
+  assert.equal((await a.journal.read(id)).revision, before.revision + 2);
+});
+
+test("a storage reconnect rejects a handoff during its durable ownership check", async (t) => {
+  const { b, controller, objects, state } = await unusedController(t);
+  const initialPeer = new AbortController();
+  const profile = { executionId: id, profileId: "reconnect-profile" };
+  await controller.command(
+    { op: "register", ...profile, storage: true },
+    { signal: initialPeer.signal, callback: async () => {} },
+  );
+  initialPeer.abort();
+
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  state.beforeGet = async (path) => {
+    if (!path.includes("/leases/") || !path.endsWith(id)) return;
+    state.beforeGet = undefined;
+    entered.resolve(path);
+    await resume.promise;
+  };
+  const reconnect = controller.command(
+    { op: "storage_attach", ...profile },
+    { signal: new AbortController().signal, callback: async () => {} },
+  );
+  const rejected = assert.rejects(reconnect, /browser_controller_fenced/);
+  rejected.catch(() => {});
+  try {
+    const path = await waitForControl(entered.promise, AbortSignal.timeout(5000));
+    // The outgoing API read has the old snapshot. No watch event has arrived yet.
+    const lease = structuredClone(objects.get(path));
+    lease.spec.holderIdentity = "";
+    lease.metadata.resourceVersion += "-released";
+    objects.set(path, lease);
+    await b.refresh();
+    assert.equal((await b.resolve(id)).epoch, 2);
+  } finally {
+    resume.resolve();
+  }
+  await rejected;
+  assert.equal(controller.bindings.has(id), false);
+});
+
+test("an unused finish persists access revocation before its terminal write", async (t) => {
+  const { a, controller, state } = await unusedController(t);
+  const execution = { executionId: id };
+  await controller.command({ op: "register", ...execution });
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  state.beforeWrite = async (path, body) => {
+    if (!path.includes("/secrets/") || !path.endsWith(id)) return;
+    const { record } = JSON.parse(Buffer.from(body.data.record, "base64"));
+    if (record.data.phase !== "finished") return;
+    state.beforeWrite = undefined;
+    entered.resolve();
+    await resume.promise;
+    return 503;
+  };
+
+  const rejected = assert.rejects(controller.command({ op: "finish", ...execution }));
+  rejected.catch(() => {});
+  try {
+    await waitForControl(entered.promise, AbortSignal.timeout(5000));
+    const durable = await a.journal.read(id);
+    assert.equal(durable.data.phase, "finalizing");
+    assert.deepEqual(durable.data.grants, []);
+  } finally {
+    resume.resolve();
+  }
+  await rejected;
+  assert.equal((await a.journal.read(id)).data.phase, "finalizing");
+  assert.deepEqual(await controller.command({ op: "finish", ...execution }), {
+    used: false,
+    stopped: true,
+  });
+  assert.equal(a.lookup(id).finished, true);
+});
+
 for (const stage of ["startup Lease scan", "startup orphan scan", "reconciliation"]) {
   test(`a restarted replica skips a fenced execution during ${stage}`, {
     timeout: 5000,

@@ -183,12 +183,12 @@ export async function createExecutions({
           [...executions.values()].some((item) => item.uid === uid))
       )
         fail("browser_executor_uid_in_use");
+      const occupiedPorts = new Set(reservedPorts);
+      for (const execution of executions.values())
+        occupiedPorts.add(execution.debugPort);
       let debugPort: number;
       for (let port = 42000; port < 43000; port++)
-        if (
-          !reservedPorts.has(port) &&
-          ![...executions.values()].some((item) => item.debugPort === port)
-        ) {
+        if (!occupiedPorts.has(port)) {
           debugPort = port;
           break;
         }

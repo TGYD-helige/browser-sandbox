@@ -40,42 +40,80 @@ test("domain resolver policy accepts bounded host patterns and rejects launch-ar
     assert.throws(() => normalizeAllowedDomains(value), /domains_invalid/);
 });
 
-test("managed archive egress pins its destination, port and runtime identity", async () => {
+test("managed startup prepends both firewall families in two no-flush batches", async () => {
   const { installWorkerNetworkPolicy } = await import("../dist/network-policy.js");
   const { WORKER_UID } = await import("../dist/managed-backend.js");
   const calls = [];
   installWorkerNetworkPolicy(
-    (binary, args) => calls.push([binary, args]),
-    ["10.43.0.10"],
-    [{ address: "10.42.1.2", port: 9083 }],
+    (binary, args, options) => calls.push([binary, args, options.input]),
+    ["10.43.0.10", "fd00::53", "10.43.0.10"],
+    [
+      { address: "10.42.1.2", port: 9083 },
+      { address: "fd00::2", port: 9443 },
+    ],
   );
-  const allowed = calls.filter(
-    ([, args]) => args.includes("ACCEPT") && args.includes("9083"),
+  assert.deepEqual(
+    calls.map(([binary]) => binary),
+    ["iptables-restore", "ip6tables-restore"],
   );
-  assert.equal(allowed.length, 1);
-  const dns = calls.filter(
-    ([, args]) => args.includes("ACCEPT") && args.includes("53"),
-  );
-  assert.equal(dns.length, 2);
-  for (const [, args] of dns) assert.equal(args[args.indexOf("-d") + 1], "10.43.0.10");
-  for (const [, args] of allowed) {
-    assert.equal(args[args.indexOf("-d") + 1], "10.42.1.2");
-    assert.equal(args[args.indexOf("--uid-owner") + 1], String(process.getuid()));
-    assert.equal(args[args.indexOf("--dport") + 1], "9083");
+  for (const [binary, args, input] of calls) {
+    assert.deepEqual(args, ["-w", "--noflush"]);
+    const ipv6 = binary === "ip6tables-restore";
+    const [table, ...rules] = input.trimEnd().split("\n");
+    assert.equal(table, "*filter");
+    assert.equal(rules.pop(), "COMMIT");
+    assert(rules.every((rule) => rule.startsWith("-I OUTPUT ")));
+    const resolver = ipv6 ? "fd00::53" : "10.43.0.10";
+    const storage = ipv6 ? "fd00::2" : "10.42.1.2";
+    const port = ipv6 ? 9443 : 9083;
+    const loopback = ipv6 ? "::1/128" : "127.0.0.0/8";
+    assert.deepEqual(
+      rules.filter((rule) => rule.endsWith("-j ACCEPT")),
+      [
+        `-I OUTPUT -d ${resolver} -p udp --dport 53 -j ACCEPT`,
+        `-I OUTPUT -d ${resolver} -p tcp --dport 53 -j ACCEPT`,
+        `-I OUTPUT -d ${storage} -p tcp --dport ${port} -m owner --uid-owner ${process.getuid()} -j ACCEPT`,
+      ],
+    );
+    // Each insert is at the front, so storage and DNS must follow the deny rules in input.
+    assert(rules.slice(0, -3).every((rule) => rule.endsWith("-j REJECT")));
+    assert.equal(
+      rules.at(-4),
+      `-I OUTPUT -d ${ipv6 ? "::ffff:0:0/96" : "0.0.0.0/8"} -m conntrack --ctstate NEW -j REJECT`,
+    );
+    for (const uid of [20001, WORKER_UID]) {
+      assert(
+        rules.includes(
+          `-I OUTPUT -d ${loopback} -p tcp --dport 8081 -m owner --uid-owner ${uid} -j REJECT`,
+        ),
+      );
+    }
+    for (const uid of ["20001", "100000-1999999999"]) {
+      for (const ports of ["3001", "42000:42999"])
+        assert(
+          rules.includes(
+            `-I OUTPUT -d ${loopback} -p tcp --dport ${ports} -m conntrack --ctstate NEW -m owner --uid-owner ${uid} -j REJECT`,
+          ),
+        );
+    }
   }
-  assert(
-    calls.some(
-      ([, args]) =>
-        args.includes("20001") && args.includes("8081") && args.includes("REJECT"),
-    ),
+});
+
+test("managed startup rejects invalid rules before writing any firewall batch", async () => {
+  const { installWorkerNetworkPolicy } = await import("../dist/network-policy.js");
+  const run = () => assert.fail("Firewall should not be changed");
+  assert.throws(
+    () => installWorkerNetworkPolicy(run, ["not-an-address"]),
+    /browser_dns_configuration_invalid/,
   );
-  assert(
-    calls.some(
-      ([, args]) =>
-        args.includes(String(WORKER_UID)) &&
-        args.includes("8081") &&
-        args.includes("REJECT"),
-    ),
+  assert.throws(
+    () =>
+      installWorkerNetworkPolicy(
+        run,
+        [],
+        [{ address: "10.42.1.2\nCOMMIT", port: 9083 }],
+      ),
+    /browser_storage_egress_invalid/,
   );
 });
 

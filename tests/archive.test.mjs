@@ -96,16 +96,29 @@ test("restore keeps the new tree private until extraction and ownership transfer
   }
 });
 
-test("runtime saves encrypted immutable data and cold restores only the same Profile", async () => {
+test("runtime stages at most one archive copy and cold restores only the same Profile", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "profile-archive-")),
     objects = new Map();
+  let savingJournal, saveStagingBytes, restoreStagingBytes;
+  const stagedBytes = async (journalDir) => {
+    const files = (await fs.readdir(journalDir, { withFileTypes: true })).filter(
+      (entry) => entry.isFile(),
+    );
+    const stats = await Promise.all(
+      files.map((entry) => fs.stat(path.join(journalDir, entry.name))),
+    );
+    return stats.reduce((bytes, stat) => bytes + stat.size, 0);
+  };
   const archive = createProfileArchive({
     browserVersion: async () => "Google Chrome 146.0.7680.177",
     fetchImpl: async (url, options) => {
       if (options?.method === "PUT") {
+        saveStagingBytes = await stagedBytes(savingJournal);
         const chunks = [];
         for await (const chunk of options.body) chunks.push(chunk);
-        objects.set(url, Buffer.concat(chunks));
+        const encrypted = Buffer.concat(chunks);
+        assert.equal(options.headers["content-length"], String(encrypted.length));
+        objects.set(url, encrypted);
         return new Response("", { status: 200 });
       }
       return new Response(objects.get(url), {
@@ -133,6 +146,7 @@ test("runtime saves encrypted immutable data and cold restores only the same Pro
   };
   try {
     const a = await entry();
+    savingJournal = a.journalDir;
     await archive.restore(a, { seed: null });
     await fs.mkdir(path.join(a.profileDir, "Default", "IndexedDB"), {
       recursive: true,
@@ -147,12 +161,33 @@ test("runtime saves encrypted immutable data and cold restores only the same Pro
     );
     const result = await archive.save(a, { target });
     assert.equal(result.previousSha256, null);
-    assert(!objects.get("object-a").includes(Buffer.from("native-blob")));
+    const encrypted = objects.get("object-a");
+    assert.equal(result.archive.byteSize, encrypted.length);
+    assert.equal(
+      result.archive.sha256,
+      createHash("sha256").update(encrypted).digest("hex"),
+    );
+    assert(!encrypted.includes(Buffer.from("native-blob")));
     assert(!JSON.stringify(result).includes(target.key));
     await fs.rm(a.journalDir, { recursive: true });
     const seed = { ...result.archive, url: "object-a", key: target.key };
     const b = await entry();
-    await archive.restore(b, { seed });
+    await fs.writeFile(path.join(b.journalDir, "restore.bin"), encrypted);
+    await fs.writeFile(path.join(b.journalDir, "restore.tar"), "interrupted restore");
+    const mkdir = fs.mkdir.bind(fs);
+    const makeDirectory = t.mock.method(fs, "mkdir", async (name, ...options) => {
+      if (name === b.profileDir) restoreStagingBytes = await stagedBytes(b.journalDir);
+      return mkdir(name, ...options);
+    });
+    try {
+      await archive.restore(b, { seed });
+    } finally {
+      makeDirectory.mock.restore();
+    }
+    assert(
+      saveStagingBytes <= encrypted.length && restoreStagingBytes <= encrypted.length,
+      `staging held ${saveStagingBytes} save bytes and ${restoreStagingBytes} restore bytes for a ${encrypted.length}-byte archive`,
+    );
     assert.equal(
       await fs.readFile(
         path.join(b.profileDir, "Default", "IndexedDB", "blob"),
@@ -167,6 +202,30 @@ test("runtime saves encrypted immutable data and cold restores only the same Pro
       ),
       "retain",
     );
+    const journal = path.join(b.journalDir, "cookies.json");
+    await fs.writeFile(journal, "existing journal");
+    const wrongDigest = "0".repeat(64);
+    const wrongTag = (seed.tag[0] === "0" ? "1" : "0") + seed.tag.slice(1);
+    for (const alteredSeed of [
+      { ...seed, byteSize: seed.byteSize - 1 },
+      { ...seed, byteSize: seed.byteSize + 1 },
+      { ...seed, sha256: wrongDigest },
+      { ...seed, tag: wrongTag },
+    ]) {
+      await assert.rejects(archive.restore(b, { seed: alteredSeed }), /restore_failed/);
+      assert.equal(
+        await fs.readFile(
+          path.join(b.profileDir, "Default", "IndexedDB", "blob"),
+          "utf8",
+        ),
+        "native-blob",
+      );
+      assert.equal(await fs.readFile(journal, "utf8"), "existing journal");
+      assert.deepEqual((await fs.readdir(b.journalDir)).sort(), [
+        "cookies.json",
+        "profile",
+      ]);
+    }
     const foreign = await entry("generic:profile-b");
     await assert.rejects(archive.restore(foreign, { seed }), /restore_failed/);
     await assert.rejects(fs.stat(foreign.profileDir), { code: "ENOENT" });

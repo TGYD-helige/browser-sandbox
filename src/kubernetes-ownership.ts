@@ -576,15 +576,29 @@ export async function createKubernetesOwnership(
       throw Error("browser_worker_still_active");
     return { ...ownerOf(lease), name: lease.metadata.name };
   };
-  const write = async (id: string, revision: number, data: Record<string, unknown>) => {
+  const write = async (
+    id: string,
+    revision: number,
+    data: Record<string, unknown>,
+    purpose?: "read-endpoint",
+  ) => {
     const { lease, secret, record: previous, local } = await readOwnedRecord(id);
     if ((previous?.revision ?? 0) !== revision)
       throw Error(
         revision ? "browser_execution_record_changed" : "browser_execution_revoked",
       );
+    const fence = ownerOf(lease);
+    // Returning an existing endpoint cannot acknowledge a new local attachment.
+    if (
+      purpose === "read-endpoint" &&
+      previous &&
+      secret.metadata.annotations?.[prefix + "epoch"] === String(fence.epoch) &&
+      isDeepStrictEqual(previous.data, JSON.parse(JSON.stringify(data)))
+    )
+      return previous;
     const record = { executionId: id, revision: revision + 1, data };
     try {
-      await saveRecord(id, secret, record, ownerOf(lease));
+      await saveRecord(id, secret, record, fence);
     } catch (error) {
       if (conflict(error)) {
         forget(id, local);

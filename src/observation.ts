@@ -4,8 +4,11 @@ export const viewablePage = (target: any) =>
   target.type === "page" &&
   (/^https?:/.test(target.url) || target.url === "about:blank");
 
+type ViewedTarget = { targetId: string; title: string; url: string };
+
 /** One capture per target; observation never starts or retains a browser. */
 export class Observation {
+  private targetSnapshot?: { queriedAt: number; targets: ViewedTarget[] };
   private streams = new Map<
     string,
     {
@@ -20,11 +23,15 @@ export class Observation {
     private signal: AbortSignal,
   ) {}
 
-  async targets(signal: AbortSignal) {
+  async targets(signal: AbortSignal): Promise<ViewedTarget[]> {
+    signal = AbortSignal.any([this.signal, signal]);
+    signal.throwIfAborted();
+    const queriedAt = performance.now();
     const cdp = await connectCdp(this.endpoint, signal);
     try {
       const { targetInfos } = await cdp.call("Target.getTargets");
-      return targetInfos
+      signal.throwIfAborted();
+      const targets = targetInfos
         .filter(viewablePage)
         .slice(0, 64)
         .map(({ targetId, title, url }) => {
@@ -39,9 +46,26 @@ export class Observation {
             url: displayUrl.href.slice(0, 2048),
           };
         });
+      // An older read may finish after a newer one has updated the list.
+      if (!this.targetSnapshot || queriedAt >= this.targetSnapshot.queriedAt)
+        this.targetSnapshot = { queriedAt, targets };
+      return targets;
     } finally {
       cdp.close();
     }
+  }
+
+  async pollTargets(signal: AbortSignal): Promise<ViewedTarget[]> {
+    this.signal.throwIfAborted();
+    signal.throwIfAborted();
+    // Keep the snapshot shorter than the viewer's one-second poll interval.
+    if (this.targetSnapshot && performance.now() - this.targetSnapshot.queriedAt < 750)
+      return this.targetSnapshot.targets;
+    // Keep each viewer's commands independent of another viewer's pending read.
+    const targets = await this.targets(signal);
+    this.signal.throwIfAborted();
+    signal.throwIfAborted();
+    return this.targetSnapshot?.targets ?? targets;
   }
 
   async watch(targetId: string, listener: (frame: any) => void, signal: AbortSignal) {
