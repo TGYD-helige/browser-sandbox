@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { Observation } from "../dist/observation.js";
 
-async function fixture(t, start) {
+async function fixture(t, { start, list } = {}) {
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(server, "listening");
   let starts = 0;
@@ -14,7 +14,7 @@ async function fixture(t, start) {
     socket.on("message", (raw) => {
       const request = JSON.parse(String(raw));
       let result = {};
-      if (request.method === "Target.getTargets")
+      if (request.method === "Target.getTargets") {
         result = {
           targetInfos: [
             {
@@ -25,6 +25,13 @@ async function fixture(t, start) {
             },
           ],
         };
+        if (
+          list?.(socket, () =>
+            socket.send(JSON.stringify({ id: request.id, result })),
+          ) === false
+        )
+          return;
+      }
       if (request.method === "Target.attachToTarget") result = { sessionId: "session" };
       if (request.method === "Page.startScreencast") {
         starts++;
@@ -65,13 +72,58 @@ test("target metadata omits URL credentials, query and fragment", async (t) => {
   assert.equal(targets[0].url, "https://example.com/login");
 });
 
+test("tab discovery shares browser reads while each caller can cancel", {
+  timeout: 5000,
+}, async (t) => {
+  let now = performance.now();
+  t.mock.method(performance, "now", () => now);
+  const queries = [];
+  const { observation } = await fixture(t, {
+    list(socket, reply) {
+      queries.push({ closed: once(socket, "close"), reply });
+      return false;
+    },
+  });
+  const first = new AbortController();
+  const second = new AbortController();
+  const firstResult = assert.rejects(
+    observation.pollTargets(first.signal),
+    /browser_control_timeout/,
+  );
+  const secondResult = observation.pollTargets(second.signal);
+  await until(() => queries.length > 0);
+  first.abort();
+  await firstResult;
+  queries[0].reply();
+  const targets = await secondResult;
+  assert.deepEqual(
+    targets.map(({ targetId }) => targetId),
+    ["page"],
+  );
+  await queries[0].closed;
+  assert.deepEqual(await observation.pollTargets(second.signal), targets);
+  assert.equal(queries.length, 1);
+
+  now += 1000;
+  const lastResult = assert.rejects(
+    observation.pollTargets(second.signal),
+    /browser_control_timeout/,
+  );
+  await until(() => queries.length === 2);
+  second.abort();
+  await lastResult;
+  await queries[1].closed;
+});
+
 test("concurrent watchers share initialization failure and a later watch retries", async (t) => {
   let fail;
-  const f = await fixture(t, (socket, request, starts) => {
-    if (starts !== 1) return;
-    fail = () =>
-      socket.send(JSON.stringify({ id: request.id, error: { message: "failed" } }));
-    return false;
+  const f = await fixture(t, {
+    start(socket, request, starts) {
+      if (starts !== 1) return;
+      fail = () =>
+        socket.send(JSON.stringify({ id: request.id, error: { message: "failed" } }));
+      return false;
+    },
   });
   const first = f.observation.watch("page", () => {}, new AbortController().signal);
   const firstResult = first.catch((error) => error);
@@ -86,7 +138,7 @@ test("concurrent watchers share initialization failure and a later watch retries
 });
 
 test("last watcher disconnect cancels pending initialization and permits retry", async (t) => {
-  const f = await fixture(t, (_socket, _request, starts) => starts !== 1);
+  const f = await fixture(t, { start: (_socket, _request, starts) => starts !== 1 });
   const viewer = new AbortController();
   const watching = f.observation.watch("page", () => {}, viewer.signal);
   const result = watching.catch((error) => error);
@@ -100,9 +152,11 @@ test("last watcher disconnect cancels pending initialization and permits retry",
 
 test("one viewer disconnect leaves shared initialization alive for another", async (t) => {
   let finish;
-  const f = await fixture(t, (socket, request) => {
-    finish = () => socket.send(JSON.stringify({ id: request.id, result: {} }));
-    return false;
+  const f = await fixture(t, {
+    start(socket, request) {
+      finish = () => socket.send(JSON.stringify({ id: request.id, result: {} }));
+      return false;
+    },
   });
   const firstViewer = new AbortController();
   const secondViewer = new AbortController();

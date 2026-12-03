@@ -651,65 +651,61 @@ test("cross-origin viewer handshakes and unknown upgrade routes are rejected", a
   }
 });
 
-test("observers share capture and a late viewer receives a static page without another browser frame", async (t) => {
-  const now = performance.now();
-  t.mock.method(performance, "now", () => now);
-  const f = await fixture(t);
-  const first = await f.issue();
-  await f.agent(first.cdpUrl);
-  const a = await f.viewer(first.viewerUrl);
-  await a.wait((message) => message.type === "frame");
-  const second = await f.issue();
-  const b = await f.viewer(second.viewerUrl);
-  await b.wait((message) => message.type === "frame");
-  assert.equal(
-    f.calls.filter((call) => call.method === "Target.getTargets").length,
-    2,
-    "the later viewer reuses the recent tab list alongside the shared capture",
-  );
-  assert.equal(
-    f.calls.filter((call) => call.method === "Page.startScreencast").length,
-    1,
-  );
-});
-
-test("viewers share tab discovery without sharing caller cancellation", {
-  timeout: 5000,
-}, async (t) => {
-  const f = await fixture(t);
-  const access = await f.issue();
-  await f.agent(access.cdpUrl);
-  const gate = f.blockTargetReads();
-  try {
-    const first = await f.viewer(access.viewerUrl);
-    const shared = await gate.entered;
-    const queryClosed = once(shared, "close");
-    const second = await f.viewer(access.viewerUrl);
-    await second.wait((message) => message.type === "state");
-    const firstClosed = once(first.client, "close");
-    first.client.terminate();
-    await firstClosed;
-    gate.release();
-    await second.wait((message) => message.type === "frame");
-    assert.equal(
-      f.calls.filter((call) => call.method === "Target.getTargets").length,
-      2,
-      "the shared poll and the capture's fresh validation each query once",
+for (const mode of ["standalone", "managed"]) {
+  test(`${mode}: new viewers get current tabs and share later polls and capture`, async (t) => {
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    const f = await fixture(t, {}, {}, mode === "managed");
+    const first = await f.issue();
+    await f.agent(first.cdpUrl);
+    f.addTarget({
+      targetId: "closed",
+      type: "page",
+      title: "Closed tab",
+      url: "https://example.com/closed",
+    });
+    const a = await f.viewer(first.viewerUrl);
+    const initial = await a.wait((message) => message.type === "targets");
+    assert.deepEqual(
+      initial.targets.map(({ targetId }) => targetId),
+      ["page", "closed"],
     );
-    await queryClosed;
-    const last = f.blockTargetReads();
-    try {
-      const query = await last.entered;
-      const closed = once(query, "close");
-      second.client.terminate();
-      await closed;
-    } finally {
-      last.release();
-    }
-  } finally {
-    gate.release();
-  }
-});
+    await a.wait((message) => message.type === "frame");
+    f.removeTarget("closed");
+    const second = await f.issue();
+    const b = await f.viewer(second.viewerUrl);
+    const current = await b.wait((message) => message.type === "targets");
+    assert.deepEqual(
+      current.targets.map(({ targetId }) => targetId),
+      ["page"],
+    );
+    await b.wait((message) => message.type === "frame");
+    assert.equal(
+      f.calls.filter((call) => call.method === "Page.startScreencast").length,
+      1,
+    );
+
+    const targetReads = () =>
+      f.calls.filter((call) => call.method === "Target.getTargets").length;
+    const previousReads = targetReads();
+    f.addTarget({
+      targetId: "next",
+      type: "page",
+      title: "New tab",
+      url: "https://example.com/next",
+    });
+    now += 1000;
+    const sawNewTab = (message) =>
+      message.type === "targets" &&
+      message.targets.some(({ targetId }) => targetId === "next");
+    await Promise.all([a.wait(sawNewTab), b.wait(sawNewTab)]);
+    assert.equal(
+      targetReads() - previousReads,
+      1,
+      "both viewers reuse one periodic read",
+    );
+  });
+}
 
 test("selecting a tab validates it against the current targets", async (t) => {
   const f = await fixture(t);
