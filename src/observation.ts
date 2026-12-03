@@ -1,4 +1,3 @@
-import { waitForControl } from "./automation-control.js";
 import { connectCdp } from "./cdp.js";
 
 export const viewablePage = (target: any) =>
@@ -10,11 +9,6 @@ type ViewedTarget = { targetId: string; title: string; url: string };
 /** One capture per target; observation never starts or retains a browser. */
 export class Observation {
   private targetSnapshot?: { queriedAt: number; targets: ViewedTarget[] };
-  private targetPoll?: {
-    abort: AbortController;
-    waiters: number;
-    result: Promise<ViewedTarget[]>;
-  };
   private streams = new Map<
     string,
     {
@@ -52,7 +46,7 @@ export class Observation {
             url: displayUrl.href.slice(0, 2048),
           };
         });
-      // An older poll may finish after a fresh target selection has updated the list.
+      // An older read may finish after a newer one has updated the list.
       if (!this.targetSnapshot || queriedAt >= this.targetSnapshot.queriedAt)
         this.targetSnapshot = { queriedAt, targets };
       return targets;
@@ -62,26 +56,16 @@ export class Observation {
   }
 
   async pollTargets(signal: AbortSignal): Promise<ViewedTarget[]> {
-    const life = AbortSignal.any([this.signal, signal]);
-    life.throwIfAborted();
+    this.signal.throwIfAborted();
+    signal.throwIfAborted();
     // Keep the snapshot shorter than the viewer's one-second poll interval.
     if (this.targetSnapshot && performance.now() - this.targetSnapshot.queriedAt < 750)
       return this.targetSnapshot.targets;
-    if (!this.targetPoll) {
-      const abort = new AbortController();
-      this.targetPoll = { abort, waiters: 0, result: this.targets(abort.signal) };
-    }
-    const poll = this.targetPoll;
-    poll.waiters++;
-    try {
-      const targets = await waitForControl(poll.result, life);
-      return this.targetSnapshot?.targets ?? targets;
-    } finally {
-      if (--poll.waiters === 0) {
-        this.targetPoll = undefined;
-        poll.abort.abort();
-      }
-    }
+    // Keep each viewer's commands independent of another viewer's pending read.
+    const targets = await this.targets(signal);
+    this.signal.throwIfAborted();
+    signal.throwIfAborted();
+    return this.targetSnapshot?.targets ?? targets;
   }
 
   async watch(targetId: string, listener: (frame: any) => void, signal: AbortSignal) {

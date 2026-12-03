@@ -24,7 +24,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
   await once(upstream, "listening");
   const calls = [];
   const extraTargets = [];
-  let targetsGate, notifyTargets;
+  let blockedTargetRead;
   let blockedCommand;
   let captureFailures = 0;
   let launchError;
@@ -42,9 +42,11 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     socket.on("message", async (raw) => {
       const request = JSON.parse(String(raw));
       calls.push(request);
-      if (request.method === "Target.getTargets" && targetsGate) {
-        notifyTargets(socket);
-        await targetsGate;
+      const targetRead = blockedTargetRead;
+      if (request.method === "Target.getTargets" && targetRead) {
+        if (targetRead.firstOnly) blockedTargetRead = undefined;
+        targetRead.entered.resolve(socket);
+        await targetRead.gate.promise;
         if (socket.readyState !== WebSocket.OPEN) return;
       }
       if (request.method === blockedCommand?.method) {
@@ -352,18 +354,18 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
       blockedCommand = { method, entered, gate };
       return { entered: entered.promise, release: gate.resolve };
     },
-    blockTargetReads() {
-      let release, entered;
-      targetsGate = new Promise((resolve) => {
-        release = () => {
-          targetsGate = undefined;
-          resolve();
-        };
-      });
-      entered = new Promise((resolve) => {
-        notifyTargets = resolve;
-      });
-      return { entered, release };
+    blockTargetReads({ firstOnly = false } = {}) {
+      const entered = Promise.withResolvers();
+      const gate = Promise.withResolvers();
+      const blocked = { entered, gate, firstOnly };
+      blockedTargetRead = blocked;
+      return {
+        entered: entered.promise,
+        release() {
+          if (blockedTargetRead === blocked) blockedTargetRead = undefined;
+          gate.resolve();
+        },
+      };
     },
     get launches() {
       return launches;
@@ -652,9 +654,10 @@ test("cross-origin viewer handshakes and unknown upgrade routes are rejected", a
 });
 
 for (const mode of ["standalone", "managed"]) {
-  test(`${mode}: new viewers get current tabs and share later polls and capture`, async (t) => {
+  test(`${mode}: new viewers get current tabs and can reuse completed reads and capture`, async (t) => {
     let now = performance.now();
     t.mock.method(performance, "now", () => now);
+    t.mock.timers.enable({ apis: ["setInterval"] });
     const f = await fixture(t, {}, {}, mode === "managed");
     const first = await f.issue();
     await f.agent(first.cdpUrl);
@@ -671,6 +674,7 @@ for (const mode of ["standalone", "managed"]) {
       ["page", "closed"],
     );
     await a.wait((message) => message.type === "frame");
+    t.mock.timers.tick(500);
     f.removeTarget("closed");
     const second = await f.issue();
     const b = await f.viewer(second.viewerUrl);
@@ -698,7 +702,10 @@ for (const mode of ["standalone", "managed"]) {
     const sawNewTab = (message) =>
       message.type === "targets" &&
       message.targets.some(({ targetId }) => targetId === "next");
-    await Promise.all([a.wait(sawNewTab), b.wait(sawNewTab)]);
+    t.mock.timers.tick(500);
+    await a.wait(sawNewTab);
+    t.mock.timers.tick(500);
+    await b.wait(sawNewTab);
     assert.equal(
       targetReads() - previousReads,
       1,
@@ -767,6 +774,43 @@ test("a user request waits for an observation poll instead of failing with brows
   assert.equal(result, undefined, "a poll must not reject a legitimate action");
   await request;
   assert.equal(result.type, "result");
+});
+
+test("a stalled tab query cannot delay another viewer's lease renewal", {
+  timeout: 10_000,
+}, async (t) => {
+  let now = performance.now();
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = await fixture(t);
+  const observerAccess = await f.issue();
+  await f.agent(observerAccess.cdpUrl);
+  const observer = await f.viewer(observerAccess.viewerUrl);
+  await observer.wait((message) => message.type === "frame");
+
+  t.mock.timers.tick(500);
+  const controlAccess = await f.issue({ control: true });
+  const controller = await f.viewer(controlAccess.viewerUrl);
+  await controller.wait((message) => message.type === "frame");
+  await f.host({
+    op: "access_confirm_stopped",
+    executionId: f.executionId,
+    automationStopped: true,
+  });
+  assert.equal((await controller.command("acquire")).result.state, "human");
+
+  const gate = f.blockTargetReads({ firstOnly: true });
+  try {
+    now += 1000;
+    t.mock.timers.tick(500);
+    const stalled = await gate.entered;
+    t.mock.timers.tick(500);
+    const renewed = await controller.command("renew");
+    assert.equal(renewed.result.state, "human");
+    assert.equal(stalled.readyState, WebSocket.OPEN);
+  } finally {
+    gate.release();
+  }
 });
 
 test("private and remote file routes share one transfer admission limit", async (t) => {

@@ -25,12 +25,9 @@ async function fixture(t, { start, list } = {}) {
             },
           ],
         };
-        if (
-          list?.(socket, () =>
-            socket.send(JSON.stringify({ id: request.id, result })),
-          ) === false
-        )
-          return;
+        const reply = (value = result) =>
+          socket.send(JSON.stringify({ id: request.id, result: value }));
+        if (list?.(socket, reply) === false) return;
       }
       if (request.method === "Target.attachToTarget") result = { sessionId: "session" };
       if (request.method === "Page.startScreencast") {
@@ -72,7 +69,7 @@ test("target metadata omits URL credentials, query and fragment", async (t) => {
   assert.equal(targets[0].url, "https://example.com/login");
 });
 
-test("tab discovery shares browser reads while each caller can cancel", {
+test("tab discovery reuses completed reads until they expire and cancels its own pending query", {
   timeout: 5000,
 }, async (t) => {
   let now = performance.now();
@@ -84,35 +81,52 @@ test("tab discovery shares browser reads while each caller can cancel", {
       return false;
     },
   });
-  const first = new AbortController();
-  const second = new AbortController();
-  const firstResult = assert.rejects(
-    observation.pollTargets(first.signal),
-    /browser_control_timeout/,
-  );
-  const secondResult = observation.pollTargets(second.signal);
+  const viewer = new AbortController();
+  const firstResult = observation.pollTargets(viewer.signal);
   await until(() => queries.length > 0);
-  first.abort();
-  await firstResult;
   queries[0].reply();
-  const targets = await secondResult;
+  const targets = await firstResult;
   assert.deepEqual(
     targets.map(({ targetId }) => targetId),
     ["page"],
   );
   await queries[0].closed;
-  assert.deepEqual(await observation.pollTargets(second.signal), targets);
+  assert.deepEqual(await observation.pollTargets(viewer.signal), targets);
   assert.equal(queries.length, 1);
 
   now += 1000;
-  const lastResult = assert.rejects(
-    observation.pollTargets(second.signal),
-    /browser_control_timeout/,
+  const pending = assert.rejects(
+    observation.pollTargets(viewer.signal),
+    /browser_cdp_closed/,
   );
   await until(() => queries.length === 2);
-  second.abort();
-  await lastResult;
+  viewer.abort();
+  await pending;
   await queries[1].closed;
+});
+
+test("a delayed poll uses the newer completed tab list", {
+  timeout: 5000,
+}, async (t) => {
+  let now = performance.now();
+  t.mock.method(performance, "now", () => now);
+  const replies = [];
+  const { observation } = await fixture(t, {
+    list(_socket, reply) {
+      replies.push(reply);
+      return false;
+    },
+  });
+  const { signal } = new AbortController();
+  const delayed = observation.pollTargets(signal);
+  await until(() => replies.length === 1);
+  now += 1;
+  const newer = observation.targets(signal);
+  await until(() => replies.length === 2);
+  replies[1]();
+  const current = await newer;
+  replies[0]({ targetInfos: [] });
+  assert.deepEqual(await delayed, current);
 });
 
 test("concurrent watchers share initialization failure and a later watch retries", async (t) => {
