@@ -102,6 +102,29 @@ test("idle finalization cannot close a connected or different-generation browser
   await once(client, "close");
 });
 
+test("idle finalization rejects an explicit stop after the preflight", async (t) => {
+  const f = await fixture(t);
+  const client = new WebSocket(f.wsEndpoint);
+  await once(client, "open");
+  client.close();
+  await once(client, "close");
+  const preflight = await f.command({ op: "worker_status" });
+  assert.equal(preflight.session.connectedClients, 0);
+  await f.command({ op: "session", action: "stop" });
+  const stopped = await f.command({ op: "worker_status" });
+  assert.equal(stopped.session.state, "stopped");
+  assert.equal(stopped.session.unexpectedExit, false);
+  await assert.rejects(
+    f.command({
+      op: "finalize",
+      ifIdle: true,
+      expectedGeneration: preflight.session.generation,
+    }),
+    /browser_worker_not_idle/,
+  );
+  assert.equal(f.closes, 1, "only the explicit stop closes the browser");
+});
+
 test("renewal after generation loss fails without creating a replacement", async (t) => {
   const f = await fixture(t);
   const client = new WebSocket(f.wsEndpoint);

@@ -1918,6 +1918,9 @@ test("automatic takeover continues while another execution is finalizing", async
       takenOver.resolve();
   };
   await controller.command({ op: "register", executionId: id });
+  // Idle registrations stay live; explicit host finalization provides this barrier.
+  const finishing = controller.command({ op: "finalize", executionId: id });
+  finishing.catch(() => {});
   await waitForControl(finalizing.promise, deadline);
   for (const step of [7000, 7000, 1001]) {
     advance(step);
@@ -1929,6 +1932,7 @@ test("automatic takeover continues while another execution is finalizing", async
   } finally {
     resume.resolve();
   }
+  assert.equal((await finishing).used, false);
 });
 
 for (const canceled of [true, false])
@@ -2158,6 +2162,50 @@ test("Pod cleanup cannot delete a published worker while a new controller claims
   await assert.rejects(removing, /browser_worker_still_active/);
   assert.equal(b.owns(id), true);
   assert.equal((await b.journal.read(id)).data.workerId, worker.id);
+});
+
+test("confirmed idle cleanup permits deletion of the exact owned Pod", async (t) => {
+  const { a, apiServer, objects } = await fixture(t);
+  const deadline = AbortSignal.timeout(5000);
+  const backend = await createKubernetesBackend({
+    apiServer,
+    namespace: "test",
+    installation: "test",
+    ownerName: "workers",
+    image: `browser-sandbox@sha256:${"a".repeat(64)}`,
+    template: {
+      securityContext: {
+        seccompProfile: { type: "Localhost", localhostProfile: "browser-sandbox.json" },
+      },
+    },
+    ownership: a,
+  });
+  await a.resolve(id, true);
+  const worker = await backend.create(
+    { executionId: id, incarnation: other },
+    deadline,
+  );
+  t.after(() => worker.runtime.close());
+  await a.journal.create(id, {
+    phase: "cleanup-pending",
+    idleRetirement: true,
+    stopConfirmed: true,
+    finalResult: { stopped: true, used: true },
+    workerId: worker.id,
+    incarnation: other,
+    allowedDomains: [],
+    registeredAt: 0,
+    lastActivityAt: 0,
+    grants: [],
+    workerProtocol: "browser-sandbox.worker/v2",
+  });
+  await backend.remove(worker, deadline);
+  const [name] = worker.id.split("/");
+  assert.equal(
+    [...objects.keys()].some((path) => path.includes("/pods/") && path.endsWith(name)),
+    false,
+    "the confirmed idle cleanup deletes the stopped worker",
+  );
 });
 
 test("takeover persists cleanup intent before reclaiming an unreachable temporary worker", async (t) => {

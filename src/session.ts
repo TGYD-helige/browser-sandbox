@@ -14,6 +14,8 @@ export interface SessionStatus {
   generation?: string;
   expiresAt?: number;
   hardExpiresAt?: number;
+  /** Optional on the wire for rolling upgrades; BrowserSession always emits a boolean. */
+  unexpectedExit?: boolean;
   connectedClients: number;
 }
 
@@ -24,6 +26,7 @@ export class BrowserSession {
   private alive = false;
   private hardExpiresAt?: number;
   private expiresAt?: number;
+  private unexpectedExit = false;
   private timer?: ReturnType<typeof setTimeout>;
   constructor(
     private expire: () => void,
@@ -37,15 +40,17 @@ export class BrowserSession {
     this.generation = randomUUID();
     this.hardExpiresAt = undefined;
     this.expiresAt = undefined;
+    this.unexpectedExit = false;
   }
   ready(hardExpiresAt: number) {
     this.state = "live";
     this.alive = true;
     this.hardExpiresAt = hardExpiresAt;
   }
-  ended(state: "stopped" | "lost" = "lost") {
+  ended(state: "stopped" | "lost" = "lost", unexpectedExit = false) {
     this.clear();
     this.alive = false;
+    this.unexpectedExit ||= unexpectedExit;
     this.state =
       state === "lost" &&
       (this.state === "expired" || (this.state === "retained" && !this.retained))
@@ -62,6 +67,7 @@ export class BrowserSession {
       generation: this.generation,
       expiresAt: this.expiresAt,
       hardExpiresAt: this.hardExpiresAt,
+      unexpectedExit: this.unexpectedExit,
       connectedClients,
     };
   }

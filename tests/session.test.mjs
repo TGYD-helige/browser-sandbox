@@ -30,6 +30,19 @@ test("explicit renewal never extends a browser generation's hard deadline", () =
   }
 });
 
+test("session status always classifies intentional and unexpected termination", () => {
+  const session = new BrowserSession(() => {}, 1000);
+  assert.equal(session.status(0).unexpectedExit, false);
+  session.starting();
+  session.ready(Date.now() + 100);
+  assert.equal(session.status(0).unexpectedExit, false);
+  session.ended("lost", true);
+  assert.equal(session.status(0).unexpectedExit, true);
+  session.starting();
+  session.ended();
+  assert.equal(session.status(0).unexpectedExit, false);
+});
+
 test("session clients reject malformed endpoints before making requests", async () => {
   for (const value of [
     "http://example.com",

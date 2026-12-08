@@ -19,6 +19,7 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
     "unconfirmed response",
     "restart response",
     "restart without witness",
+    "idle restart response",
   ].map((failure) => [mode, failure]),
 ))
   test(`controller ${mode} storage preserves native Profile state after ${failure} failure`, {
@@ -44,7 +45,9 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
     const archive = createProfileArchive({
       browserVersion: async () => "Google Chrome 146.0.7680.177",
     });
-    const restart = failure.startsWith("restart");
+    const idleRestart = failure === "idle restart response";
+    const restart = failure.includes("restart");
+    if (idleRestart) t.mock.timers.enable({ apis: ["Date"], now: 1000 });
     const committed = Promise.withResolvers(),
       release = Promise.withResolvers();
     t.after(() => release.resolve());
@@ -56,7 +59,8 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
       skipCommit = false,
       failRemoval = false,
       dropResponse = false,
-      holdResponse = restart;
+      holdResponse = restart,
+      idleLoss = false;
     const backend = {
       async list() {
         return [...workers.values()];
@@ -128,7 +132,31 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
                   viewerToken: "b".repeat(64),
                 };
               }
+              if (request.op === "worker_status") {
+                if (finalized) throw Error("browser_execution_revoked");
+                const state = idleLoss ? "lost" : "retained";
+                return {
+                  protocol: "browser-sandbox.worker/v2",
+                  session: {
+                    state,
+                    generation: "original",
+                    connectedClients: 0,
+                    unexpectedExit: false,
+                    expiresAt: idleLoss ? undefined : Date.now() + 10000,
+                  },
+                  takeover: "automation",
+                  pendingAuth: 0,
+                };
+              }
+              if (request.op === "session")
+                return {
+                  state: idleLoss ? "lost" : "retained",
+                  generation: "original",
+                  connectedClients: 0,
+                  unexpectedExit: false,
+                };
               assert.equal(request.op, "finalize");
+              if (request.ifIdle) assert.equal(idleRestart, true);
               finalizeRequests++;
               if (finalized) return { status: "absent" };
               finalizations++;
@@ -137,6 +165,10 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
                 await adapter.save(AbortSignal.timeout(5000)),
                 AbortSignal.timeout(5000),
               );
+              if (idleRestart) {
+                result.used = true;
+                result.graceful = true;
+              }
               if (!skipCommit) {
                 assert.equal(
                   (await adapter.commit(result, AbortSignal.timeout(5000)))
@@ -179,6 +211,7 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
       port: 0,
       backend,
       profileStore: store,
+      ...(idleRestart ? { idleRegistrationMs: 100 } : {}),
       ...(restart
         ? {
             stateDirectory: path.join(root, "controller"),
@@ -253,11 +286,23 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
       failCommit = false;
     }
     if (restart) {
-      const finishing = controller.command({
-        op: "finalize",
-        executionId: first.executionId,
-      });
-      const rejected = assert.rejects(finishing, /browser_control_disconnected/);
+      let finishing, rejected;
+      if (idleRestart) {
+        await runtime.request({
+          op: "session",
+          executionId: first.executionId,
+          action: "status",
+        });
+        idleLoss = true;
+        t.mock.timers.tick(100);
+        finishing = controller.reconcile();
+      } else {
+        finishing = controller.command({
+          op: "finalize",
+          executionId: first.executionId,
+        });
+        rejected = assert.rejects(finishing, /browser_control_disconnected/);
+      }
       await committed.promise;
       const record = JSON.parse(
         await fs.readFile(
@@ -269,19 +314,35 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
         record.data.confirmedCommit.incarnation,
         [...workers.values()][0].incarnation,
       );
-      assert.deepEqual(Object.keys(record.data.confirmedCommit.result).sort(), [
-        "archive",
-        "used",
-      ]);
+      assert.deepEqual(
+        Object.keys(record.data.confirmedCommit.result).sort(),
+        idleRestart ? ["archive", "graceful", "used"] : ["archive", "used"],
+      );
       assert.deepEqual(Object.keys(record.data.confirmedCommit.result.archive).sort(), [
         "byteSize",
         "sha256",
       ]);
       assert.equal(record.data.confirmedCommit.result.used, true);
-      await controller.stop({ preserveWorkers: true });
+      if (idleRestart) {
+        assert.equal(record.data.phase, "active");
+        assert.equal(
+          record.data.idleRetirement,
+          undefined,
+          "an active commit record does not carry the cleanup marker",
+        );
+      }
+      const stopping = controller.stop({ preserveWorkers: true });
       runtime.close();
       release.resolve();
-      await rejected;
+      await (idleRestart ? finishing : rejected);
+      await stopping;
+      if (idleRestart) {
+        // Restore the exact commit-time record to simulate a crash before the response.
+        await fs.writeFile(
+          path.join(root, "controller", `${first.executionId}.json`),
+          JSON.stringify(record),
+        );
+      }
       if (failure === "restart without witness") {
         // Older journal v1 records contain no durable commit witness.
         delete record.data.confirmedCommit;
@@ -291,6 +352,7 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
         );
       }
       for (const worker of workers.values()) worker.reconnect();
+      if (idleRestart) controllerOptions.port = Number(new URL(controller.origin).port);
       controller = await createController(controllerOptions);
       runtime = createControllerRuntime(controller.controlOrigin);
       if (mode === "host")
@@ -298,6 +360,19 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
           { executionId: first.executionId, profileId: first.profileId },
           hostAdapter,
         );
+      if (idleRestart) {
+        const restored = controller.bindings.get(first.executionId);
+        assert.equal(restored.phase, "cleanup-pending");
+        assert.equal(restored.stopConfirmed, true);
+        assert.equal(restored.idleRetirement, true);
+        assert.equal(restored.finalResult.stopped, true);
+        assert.equal(restored.finalResult.used, true);
+        assert.equal(restored.finalResult.graceful, true);
+        assert.deepEqual(
+          restored.finalResult.archive,
+          restored.confirmedCommit.result.archive,
+        );
+      }
     } else {
       failRemoval = failure === "removal";
       dropResponse = failure !== "removal";
@@ -338,6 +413,22 @@ for (const [mode, failure] of ["host", "volume"].flatMap((mode) =>
         ),
         "confirmed native data",
       );
+      return;
+    }
+    if (idleRestart) {
+      assert.equal(saves, 1);
+      assert.equal(confirmations, 1);
+      assert.equal(
+        await (await fetch(first.url, { method: "PUT" })).text(),
+        "confirmed native data",
+        "the original endpoint completes idle cleanup and starts a replacement",
+      );
+      assert.equal(finalizations, saves, "the confirmed save is not repeated");
+      assert.equal(commits, confirmations, "the confirmed commit is not repeated");
+      assert.equal(removed, 1, "only the stopped worker is removed");
+      assert.equal(workers.size, 1, "exactly one replacement remains");
+      await assert.rejects(open(), /browser_profile_busy/);
+      idleLoss = false;
       return;
     }
     const saved = await runtime.request({

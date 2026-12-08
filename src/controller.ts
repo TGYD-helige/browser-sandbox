@@ -98,6 +98,8 @@ export interface ExecutionBinding {
   checkedAt?: number;
   idleProtection?: string;
   statusError?: string;
+  /** Cleanup-pending returns to registered instead of revoking the execution. */
+  idleRetirement?: boolean;
   reclaimReason?: "idle" | "maximum-lifetime" | "orphan" | "host-finish";
 }
 interface AccessConnection {
@@ -208,7 +210,7 @@ export async function createController(options: ControllerOptions) {
     const binding = bindings.get(lease.executionId);
     return (
       binding?.incarnation === lease.incarnation &&
-      (!binding.recovered || binding.phase === "registered")
+      (!binding.recovered || binding.phase === "registered" || binding.idleRetirement)
     );
   };
   const recoverProfiles = async (profileId?: string, owningExecutionId?: string) => {
@@ -247,10 +249,7 @@ export async function createController(options: ControllerOptions) {
       const binding = bindings.get(lease.executionId);
       if (!localLease(lease) && binding?.recovered && !recovered.has(id)) {
         adoptRecoveredWorker(binding, undefined);
-        binding.stopConfirmed = true;
-        binding.cleanupUnconfirmed = false;
-        binding.finalResult ??= { stopped: true, used: true, graceful: false };
-        binding.phase = "cleanup-pending";
+        confirmAbsentWorker(binding);
         const finish = { op: "finalize", executionId: binding.executionId };
         if (binding.executionId === owningExecutionId) await dispatch(finish);
         else await command(finish);
@@ -313,6 +312,8 @@ export async function createController(options: ControllerOptions) {
       lastActivityAt: binding.lastActivityAt,
       phase: binding.phase,
       stopConfirmed: binding.stopConfirmed,
+      idleRetirement:
+        binding.phase === "cleanup-pending" ? binding.idleRetirement : undefined,
       finalResult: binding.finalResult
         ? {
             stopped: binding.finalResult.stopped,
@@ -703,6 +704,19 @@ export async function createController(options: ControllerOptions) {
     if (result.stopped !== true) throw Error("browser_worker_stop_unconfirmed");
     return result;
   }
+  function confirmAbsentWorker(binding: ExecutionBinding) {
+    binding.slot ??= admission.restore();
+    binding.cleanupUnconfirmed = false;
+    binding.finalResult = finalizationResult(
+      binding,
+      binding.finalResult ??
+        (binding.profileId
+          ? { status: "absent" }
+          : { stopped: true, used: true, graceful: false }),
+    );
+    binding.stopConfirmed = true;
+    binding.phase = "cleanup-pending";
+  }
   function automationCallbacks(binding: ExecutionBinding) {
     const invoke = async (
       operation: string,
@@ -828,7 +842,21 @@ export async function createController(options: ControllerOptions) {
       { op: "worker_status", executionId: worker.executionId, releaseViewerToken },
       { signal, timeoutMs: 10000 },
     );
-  async function checkGeneration(binding: ExecutionBinding, signal?: AbortSignal) {
+  const canIdleReplace = (
+    binding: ExecutionBinding,
+    status: WorkerStatus,
+    now = Date.now(),
+  ) =>
+    typeof binding.generation === "string" &&
+    status.session?.generation === binding.generation &&
+    ["lost", "expired"].includes(status.session.state) &&
+    status.session.unexpectedExit === false &&
+    workerIdleProtection(status, now, !ownership) === undefined;
+  async function checkGeneration(
+    binding: ExecutionBinding,
+    signal?: AbortSignal,
+    allowIdleReplacement = false,
+  ) {
     const status = await readWorkerStatus(binding.worker, signal);
     if (!supportedProtocol(status?.protocol))
       throw Error("browser_worker_protocol_unsupported");
@@ -839,6 +867,11 @@ export async function createController(options: ControllerOptions) {
       (status.session.generation !== binding.generation ||
         ["lost", "stopped", "expired"].includes(status.session.state))
     ) {
+      if (allowIdleReplacement && canIdleReplace(binding, status)) {
+        binding.reclaimReason = "idle";
+        binding.idleRetirement = true;
+        return status;
+      }
       binding.recoveryError = "browser_session_lost";
       revokeExecution(binding);
       binding.phase = "recovery-required";
@@ -875,6 +908,19 @@ export async function createController(options: ControllerOptions) {
       throw Error("browser_controller_fenced");
     if (binding.revoked || closing) throw Error("browser_execution_revoked");
     if (binding.profileAcquired === false) throw Error("browser_profile_busy");
+    if (binding.idleRetirement) {
+      await serializeExecution(binding.executionId, async () => {
+        // Another waiter may have completed the cleanup while this request was queued.
+        if (!binding.idleRetirement) return;
+        await dispatch({
+          op: "finalize",
+          executionId: binding.executionId,
+          ifIdle: true,
+          expectedGeneration: binding.generation,
+        });
+      });
+      return ensureWorker(binding, signal);
+    }
     if (binding.creation?.abort.signal.aborted) {
       await waitForControl(
         binding.starting.catch(() => {}),
@@ -892,7 +938,13 @@ export async function createController(options: ControllerOptions) {
     if ((binding.creation?.waiters ?? 0) >= 64)
       throw Error("browser_worker_waiters_full");
     binding.lastActivityAt = Date.now();
-    if (binding.worker && binding.generation) await checkGeneration(binding, signal);
+    if (binding.worker && binding.generation) {
+      await serializeExecution(binding.executionId, async () => {
+        if (binding.worker && binding.generation && !binding.idleRetirement)
+          await checkGeneration(binding, signal, true);
+      });
+      if (binding.idleRetirement) return ensureWorker(binding, signal);
+    }
     if (!binding.starting && binding.worker && binding.endpoint) {
       await persist(binding);
       signal.throwIfAborted();
@@ -907,6 +959,11 @@ export async function createController(options: ControllerOptions) {
       binding.creationFailure = undefined;
       binding.incarnation = randomUUID();
       binding.workerProtocol = WORKER_PROTOCOL;
+      // A replacement starts a new finalization and storage-confirmation scope.
+      binding.stopConfirmed = undefined;
+      binding.idleRetirement = undefined;
+      binding.finalResult = undefined;
+      binding.confirmedCommit = undefined;
       const queuedSignal = AbortSignal.any([binding.life.signal, attempt.abort.signal]);
       const startedAt = performance.now();
       event(binding, "creating");
@@ -1028,7 +1085,9 @@ export async function createController(options: ControllerOptions) {
     if (!attempt) return binding.starting;
     attempt.waiters++;
     try {
-      return await waitForControl(binding.starting, signal);
+      const worker = await waitForControl(binding.starting, signal);
+      if (binding.idleRetirement) return ensureWorker(binding, signal);
+      return worker;
     } finally {
       attempt.waiters--;
       if (!attempt.waiters && !binding.endpoint)
@@ -1340,6 +1399,12 @@ export async function createController(options: ControllerOptions) {
         }
         return { status: "absent" };
       }
+      const idleRetirement = binding.idleRetirement === true && request.ifIdle === true;
+      if (!idleRetirement) {
+        binding.idleRetirement = undefined;
+        if (!request.ifIdle && binding.reclaimReason === "idle")
+          binding.reclaimReason = "host-finish";
+      }
       if (binding.phase === "recovery-blocked" && options.backend.list) {
         const workers = await options.backend.list(signal);
         try {
@@ -1349,9 +1414,7 @@ export async function createController(options: ControllerOptions) {
           );
           adoptRecoveredWorker(binding, worker);
           if (!worker) {
-            binding.stopConfirmed = true;
-            binding.finalResult ??= { stopped: true, used: true, graceful: false };
-            binding.cleanupUnconfirmed = false;
+            confirmAbsentWorker(binding);
           } else if (
             !binding.stopConfirmed &&
             !binding.cleanupUnconfirmed &&
@@ -1384,6 +1447,7 @@ export async function createController(options: ControllerOptions) {
           binding.finalResult = finalizationResult(binding, binding.finalResult);
           binding.stopConfirmed = true;
         } catch (error) {
+          binding.idleRetirement = undefined;
           if (
             !["browser_worker_not_idle", "browser_session_lost"].includes(
               errorCode(error),
@@ -1398,8 +1462,16 @@ export async function createController(options: ControllerOptions) {
         }
       }
       binding.reclaimReason ??= "host-finish";
-      revokeExecution(binding);
-      binding.phase = "finalizing";
+      if (idleRetirement) {
+        binding.recoveryAttempts ??= 1;
+        revokeViewerGrants(binding);
+        binding.viewerReleasePending = undefined;
+        binding.viewerReleasePreparing = undefined;
+        binding.viewerReleasePreviousToken = undefined;
+        binding.endpoint = undefined;
+        binding.generation = undefined;
+      } else revokeExecution(binding);
+      binding.phase = idleRetirement ? "cleanup-pending" : "finalizing";
       await binding.starting?.catch(() => {});
       if (binding.cleanupUnconfirmed) {
         if (!binding.worker) {
@@ -1458,6 +1530,29 @@ export async function createController(options: ControllerOptions) {
         if (binding.worker) {
           await removeWorker(binding.worker, signal);
         }
+      }
+      if (idleRetirement) {
+        binding.worker = undefined;
+        binding.starting = undefined;
+        binding.endpoint = undefined;
+        binding.generation = undefined;
+        binding.stopConfirmed = undefined;
+        binding.idleRetirement = undefined;
+        binding.recoveryAttempts = undefined;
+        binding.recoveryRetryAt = undefined;
+        binding.phase = "registered";
+        binding.reclaimReason = undefined;
+        binding.statusError = undefined;
+        binding.idleProtection = undefined;
+        binding.checkedAt = undefined;
+        binding.lastActivityAt = Date.now();
+        binding.storageConnection?.close();
+        binding.storageConnection = undefined;
+        binding.slot?.release();
+        binding.slot = undefined;
+        await persist(binding);
+        event(binding, "removed", { reason: "idle" });
+        return result;
       }
       binding.phase = "finished";
       await persist(binding);
@@ -2026,6 +2121,7 @@ export async function createController(options: ControllerOptions) {
       life: new AbortController(),
       revoked: false,
       stopConfirmed: data.stopConfirmed,
+      idleRetirement: data.idleRetirement,
       finalResult: data.finalResult,
       confirmedCommit: data.confirmedCommit,
       generation: data.generation,
@@ -2037,6 +2133,18 @@ export async function createController(options: ControllerOptions) {
       statusError: data.recoveryError,
       reclaimReason: data.reclaimReason,
     };
+    if (
+      data.phase === "active" &&
+      data.confirmedCommit?.incarnation === binding.incarnation
+    ) {
+      binding.idleRetirement = true;
+      binding.reclaimReason = "idle";
+      binding.phase = "cleanup-pending";
+      binding.stopConfirmed = true;
+      binding.finalResult = { ...data.confirmedCommit.result, stopped: true };
+      binding.endpoint = undefined;
+      binding.generation = undefined;
+    }
     if (worker?.infrastructureOnly && data.cleanupUnconfirmed) {
       // Creation never published an endpoint; discovery proves only its network remains.
       binding.infrastructureOnly = true;
@@ -2131,11 +2239,13 @@ export async function createController(options: ControllerOptions) {
             binding.viewerReleasePending = true;
           if (!supportedProtocol(status.protocol))
             throw Error("browser_worker_protocol_unsupported");
-          if (
+          if (data.phase === "active" && canIdleReplace(binding, status)) {
+            binding.idleRetirement = true;
+            binding.reclaimReason = "idle";
+          } else if (
             !status.session ||
-            (binding.generation &&
-              (status.session.generation !== binding.generation ||
-                ["lost", "stopped", "expired"].includes(status.session.state)))
+            ["lost", "stopped", "expired"].includes(status.session.state) ||
+            (binding.generation && status.session.generation !== binding.generation)
           )
             throw Error("browser_session_lost");
           binding.generation ??= status.session.generation;
@@ -2146,11 +2256,12 @@ export async function createController(options: ControllerOptions) {
         binding.recoveryError = errorCode(error);
         binding.statusError = binding.recoveryError;
       }
-    } else if (data.phase !== "registered") {
+    } else if (data.phase !== "registered" && !binding.idleRetirement) {
       binding.revoked = true;
       binding.phase = "recovery-required";
     }
     if (
+      !binding.idleRetirement &&
       [
         "finalizing",
         "cleanup-pending",
@@ -2577,14 +2688,7 @@ export async function createController(options: ControllerOptions) {
                   );
                   if (!worker) {
                     adoptRecoveredWorker(binding, undefined);
-                    binding.cleanupUnconfirmed = false;
-                    binding.stopConfirmed = true;
-                    binding.finalResult ??= {
-                      stopped: true,
-                      used: true,
-                      graceful: false,
-                    };
-                    binding.phase = "cleanup-pending";
+                    confirmAbsentWorker(binding);
                   } else if (
                     binding.recoveryError === "browser_worker_protocol_unsupported" &&
                     !binding.stopConfirmed
@@ -2672,19 +2776,43 @@ export async function createController(options: ControllerOptions) {
                 await dispatch({ op: "finalize", executionId: binding.executionId });
                 return;
               }
-              if (now - binding.lastActivityAt < idleRegistrationMs || binding.creation)
-                return;
-              if (!binding.worker) {
-                binding.reclaimReason = "idle";
-                await dispatch({ op: "finalize", executionId: binding.executionId });
+              if (binding.idleRetirement) {
+                if (now < (binding.recoveryRetryAt ?? 0)) return;
+                const attempts = Math.min(3, (binding.recoveryAttempts ?? 0) + 1);
+                if (attempts !== binding.recoveryAttempts) {
+                  binding.recoveryAttempts = attempts;
+                  await persist(binding, "recovery-attempt");
+                }
+                await dispatch({
+                  op: "finalize",
+                  executionId: binding.executionId,
+                  ifIdle: true,
+                });
                 return;
               }
+              if (now - binding.lastActivityAt < idleRegistrationMs || binding.creation)
+                return;
+              // Registration expiry must not revoke an execution that never started a worker.
+              if (!binding.worker) return;
               const status = await readWorkerStatus(binding.worker);
               binding.checkedAt = Date.now();
               binding.statusError = undefined;
               binding.idleProtection = workerIdleProtection(status, now, !ownership);
               if (binding.idleProtection) return;
+              binding.generation ??= status.session.generation;
+              if (
+                typeof status.session.unexpectedExit !== "boolean" ||
+                status.session.unexpectedExit ||
+                (["lost", "stopped", "expired"].includes(status.session.state) &&
+                  !canIdleReplace(binding, status, now))
+              ) {
+                // Unclassified status, explicit stop and unexpected loss fail closed.
+                binding.reclaimReason = "idle";
+                await dispatch({ op: "finalize", executionId: binding.executionId });
+                return;
+              }
               binding.reclaimReason = "idle";
+              binding.idleRetirement = true;
               await dispatch({
                 op: "finalize",
                 executionId: binding.executionId,
@@ -2695,7 +2823,7 @@ export async function createController(options: ControllerOptions) {
               binding.checkedAt = Date.now();
               binding.statusError = errorCode(error);
               binding.idleProtection = "unknown";
-              if (binding.revoked)
+              if (binding.revoked || binding.idleRetirement)
                 binding.recoveryRetryAt =
                   binding.checkedAt +
                   1000 * 2 ** Math.max(0, (binding.recoveryAttempts ?? 1) - 1);
@@ -2983,6 +3111,7 @@ export function validateControllerRecord(data: any) {
     "cleanupUnconfirmed",
     "infrastructureOnly",
     "profileAcquired",
+    "idleRetirement",
   ])
     if (data[key] !== undefined && typeof data[key] !== "boolean") invalid();
   if (
@@ -2990,6 +3119,13 @@ export function validateControllerRecord(data: any) {
     (!["finalizing", "cleanup-pending", "recovery-blocked", "finished"].includes(
       data.phase,
     ) ||
+      data.finalResult?.stopped !== true)
+  )
+    invalid();
+  if (
+    data.idleRetirement &&
+    (data.phase !== "cleanup-pending" ||
+      data.stopConfirmed !== true ||
       data.finalResult?.stopped !== true)
   )
     invalid();

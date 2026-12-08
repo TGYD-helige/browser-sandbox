@@ -243,11 +243,16 @@ export async function createExecutions({
   }
   // Invalidate by launch identity: late events from an old browser must never
   // clear a newer launch, and profile reuse must wait for verified shutdown.
-  function retire(entry: Execution, starting = entry.starting, reason?: Error) {
+  function retire(
+    entry: Execution,
+    starting = entry.starting,
+    reason?: Error,
+    unexpectedExit = false,
+  ) {
     if (!starting || entry.starting !== starting) return entry.closing;
     clearTimeout(entry.idle);
     entry.idle = null;
-    entry.session.ended();
+    entry.session.ended("lost", unexpectedExit);
     entry.starting = null;
     entry.takeover = null;
     entry.observation = null;
@@ -480,6 +485,8 @@ export async function createExecutions({
         const status = workerStatus(entry);
         if (status.session.generation !== request.expectedGeneration)
           fail("browser_session_lost");
+        if (status.session.state === "stopped") fail("browser_worker_not_idle");
+        if (status.session.unexpectedExit) fail("browser_session_lost");
         if (!workerIdle(status)) fail("browser_worker_not_idle");
       }
       // No await separates the idle recheck from close() revoking this execution.
@@ -673,7 +680,9 @@ export async function createExecutions({
               });
           }
           // Watch Browserless/Chrome even while no MCP client is attached.
-          browser.closed?.then(() => retire(entry, starting)).catch(() => {});
+          browser.closed
+            ?.then(() => retire(entry, starting, undefined, true))
+            .catch(() => {});
           return browser;
         })
         .catch(async (error) => {

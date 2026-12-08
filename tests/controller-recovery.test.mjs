@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import WebSocket, { WebSocketServer } from "ws";
+import { waitForControl } from "../dist/automation-control.js";
 import { createController } from "../dist/controller.js";
 import { createExecutionJournal } from "../dist/execution-journal.js";
 
@@ -47,6 +48,7 @@ async function fixture(t, protocol = "browser-sandbox.worker/v2") {
                   generation: "original",
                   connectedClients: 0,
                   expiresAt: Date.now() + 10000,
+                  unexpectedExit: false,
                 },
                 takeover: "automation",
                 pendingAuth: 0,
@@ -121,7 +123,7 @@ test("controller restart preserves worker binding, original endpoint and retaine
   );
 });
 
-test("unused registrations expire without allocating workers and remain fenced", async (t) => {
+test("an unused registration keeps its endpoint for first use until the host finishes it", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);
   const controller = await f.start({
@@ -129,14 +131,431 @@ test("unused registrations expire without allocating workers and remain fenced",
     reconciliationMs: 60000,
   });
   const executionId = randomUUID();
-  await controller.command({ op: "register", executionId });
+  const endpoint = await controller.command({ op: "register", executionId });
   t.mock.timers.tick(100);
   await controller.reconcile();
-  assert.equal(f.created, 0);
-  await assert.rejects(
-    controller.command({ op: "register", executionId }),
-    /browser_execution_revoked/,
+  assert.equal(f.created, 0, "reconciliation must not allocate an unused worker");
+  await controller.stop();
+  const restarted = await f.start({ reconciliationMs: 60000 });
+  assert.equal((await fetch(fileUrl(restarted, endpoint))).status, 200);
+  assert.equal(f.created, 1, "the original endpoint starts the first worker");
+  await restarted.command({ op: "finalize", executionId });
+  assert.equal(
+    (await fetch(fileUrl(restarted, endpoint))).status,
+    403,
+    "host finalization still revokes the original endpoint",
   );
+});
+
+test("an idle worker is retired and the original endpoint starts its replacement", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({
+    idleRegistrationMs: 100,
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  await fetch(fileUrl(controller, endpoint));
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  let finalizations = 0;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: {
+          ...status.session,
+          state: "lost",
+          expiresAt: undefined,
+          unexpectedExit: false,
+        },
+      };
+    }
+    if (input.op === "finalize") {
+      finalizations++;
+      assert.equal(input.ifIdle, true);
+      assert.equal(input.expectedGeneration, "original");
+      return { stopped: true, used: true };
+    }
+    return request(input);
+  };
+  t.mock.timers.tick(100);
+  await controller.reconcile();
+  assert.equal(finalizations, 1);
+  assert.equal(f.resources.size, 0, "the idle worker is removed");
+  assert.equal(controller.capacity().workers, 0, "its capacity slot is released");
+  await controller.stop();
+  const restarted = await f.start({ reconciliationMs: 60000 });
+  assert.equal((await fetch(fileUrl(restarted, endpoint))).status, 200);
+  assert.equal(f.created, 2, "the original endpoint starts a replacement");
+  assert.notEqual([...f.resources.keys()][0], worker.id);
+  await restarted.command({ op: "access_revoke", executionId });
+  assert.equal(
+    (await fetch(fileUrl(restarted, endpoint))).status,
+    403,
+    "explicit access revocation still rejects the old endpoint",
+  );
+  await restarted.command({ op: "finalize", executionId });
+  assert.equal((await fetch(fileUrl(restarted, endpoint))).status, 403);
+});
+
+test("a deliberate idle loss reconnecting before reconciliation starts a replacement", async (t) => {
+  const f = await fixture(t);
+  const controller = await f.start({ reconciliationMs: 60000 });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  await fetch(fileUrl(controller, endpoint));
+  await controller.command({ op: "session", executionId, action: "status" });
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  let finalizations = 0;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: {
+          ...status.session,
+          state: "lost",
+          unexpectedExit: false,
+          connectedClients: 0,
+        },
+      };
+    }
+    if (input.op === "finalize") {
+      finalizations++;
+      assert.equal(input.ifIdle, true);
+      assert.equal(input.expectedGeneration, "original");
+      return { stopped: true, used: true };
+    }
+    return request(input);
+  };
+  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 200);
+  assert.equal(finalizations, 1, "reconnect performs the atomic idle finalization");
+  assert.equal(f.created, 2, "the original endpoint starts a replacement");
+  assert.equal(f.resources.has(worker.id), false);
+});
+
+test("an idle loss restored before cleanup keeps the original endpoint", async (t) => {
+  const f = await fixture(t);
+  const first = await f.start({ reconciliationMs: 60000 });
+  const executionId = randomUUID();
+  const endpoint = await first.command({ op: "register", executionId });
+  await fetch(fileUrl(first, endpoint));
+  await first.command({ op: "session", executionId, action: "status" });
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  let finalizations = 0;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: {
+          ...status.session,
+          state: "lost",
+          unexpectedExit: false,
+          connectedClients: 0,
+        },
+      };
+    }
+    if (input.op === "finalize") {
+      finalizations++;
+      assert.equal(input.ifIdle, true);
+      assert.equal(input.expectedGeneration, "original");
+      return { stopped: true, used: true };
+    }
+    return request(input);
+  };
+  await first.stop();
+  const second = await f.start({ reconciliationMs: 60000 });
+  assert.equal((await fetch(fileUrl(second, endpoint))).status, 200);
+  assert.equal(finalizations, 1, "restored idle loss completes confirmed cleanup");
+  assert.equal(f.created, 2, "the restored endpoint starts a replacement");
+});
+
+test("a recovery-required record cannot regain grants from an idle loss", async (t) => {
+  const f = await fixture(t);
+  const first = await f.start({ reconciliationMs: 60000 });
+  const executionId = randomUUID();
+  const endpoint = await first.command({ op: "register", executionId });
+  await fetch(fileUrl(first, endpoint));
+  await first.command({ op: "session", executionId, action: "status" });
+  await first.stop();
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: {
+          ...status.session,
+          state: "lost",
+          unexpectedExit: false,
+          connectedClients: 0,
+        },
+      };
+    }
+    return request(input);
+  };
+  const journal = await createExecutionJournal({
+    directory: f.directory,
+    installationId: "test",
+  });
+  const record = await journal.read(executionId);
+  await journal.update(executionId, record.revision, {
+    ...record.data,
+    phase: "recovery-required",
+    recoveryError: undefined,
+  });
+  const second = await f.start({ reconciliationMs: 60000 });
+  await assert.rejects(
+    second.command({ op: "endpoint", executionId }),
+    /browser_session_lost|browser_execution_revoked/,
+  );
+  await assert.rejects(
+    second.command({ op: "register", executionId }),
+    /browser_session_lost|browser_execution_revoked/,
+  );
+  assert.equal((await fetch(fileUrl(second, endpoint))).status, 403);
+  assert.equal(f.created, 1, "revoked recovery never creates a replacement");
+});
+
+test("an explicitly stopped session is not replaced as idle", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({
+    idleRegistrationMs: 100,
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  await fetch(fileUrl(controller, endpoint));
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  let idleFinalization = false;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: {
+          ...status.session,
+          state: "stopped",
+          unexpectedExit: false,
+          connectedClients: 0,
+        },
+      };
+    }
+    if (input.op === "finalize") idleFinalization ||= input.ifIdle === true;
+    return request(input);
+  };
+  t.mock.timers.tick(100);
+  await controller.reconcile();
+  assert.equal(idleFinalization, false);
+  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
+  assert.equal(f.created, 1, "explicit stop never creates an idle replacement");
+});
+
+for (const [kind, unexpectedExit] of [
+  ["unexpected", true],
+  ["legacy", undefined],
+  ["malformed", "invalid"],
+])
+  test(`${kind} terminal session loss is not replaced as an idle retirement`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+    const f = await fixture(t);
+    const controller = await f.start({
+      idleRegistrationMs: 100,
+      reconciliationMs: 60000,
+    });
+    const executionId = randomUUID();
+    const endpoint = await controller.command({ op: "register", executionId });
+    await fetch(fileUrl(controller, endpoint));
+    const worker = [...f.resources.values()][0];
+    const request = worker.runtime.request;
+    let idleFinalization = false;
+    worker.runtime.request = async (input) => {
+      if (input.op === "worker_status") {
+        const status = await request(input);
+        const session = { ...status.session, state: "lost" };
+        if (unexpectedExit === undefined) delete session.unexpectedExit;
+        else session.unexpectedExit = unexpectedExit;
+        return { ...status, session };
+      }
+      if (input.op === "finalize") idleFinalization ||= input.ifIdle === true;
+      return request(input);
+    };
+    t.mock.timers.tick(100);
+    await controller.reconcile();
+    assert.equal(idleFinalization, false, "terminal loss uses explicit finalization");
+    assert.equal(f.resources.size, 0);
+    assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
+    assert.equal(f.created, 1, "a lost browser generation is never replaced");
+  });
+
+for (const [kind, unexpectedExit] of [
+  ["legacy", undefined],
+  ["malformed", "invalid"],
+])
+  test(`${kind} active worker status uses ordinary finalization`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+    const f = await fixture(t);
+    const controller = await f.start({
+      idleRegistrationMs: 100,
+      reconciliationMs: 60000,
+    });
+    const executionId = randomUUID();
+    const endpoint = await controller.command({ op: "register", executionId });
+    await fetch(fileUrl(controller, endpoint));
+    const worker = [...f.resources.values()][0];
+    const request = worker.runtime.request;
+    let idleFinalization = false;
+    worker.runtime.request = async (input) => {
+      if (input.op === "worker_status") {
+        const status = await request(input);
+        const session = {
+          ...status.session,
+          state: "live",
+          connectedClients: 0,
+        };
+        if (unexpectedExit === undefined) delete session.unexpectedExit;
+        else session.unexpectedExit = unexpectedExit;
+        return { ...status, session };
+      }
+      if (input.op === "finalize") idleFinalization ||= input.ifIdle === true;
+      return request(input);
+    };
+    t.mock.timers.tick(100);
+    await controller.reconcile();
+    assert.equal(idleFinalization, false);
+    assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
+    assert.equal(f.created, 1, "unclassified active status never starts a replacement");
+  });
+
+test("a restart resumes confirmed idle cleanup without repeating finalization", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const first = await f.start({
+    idleRegistrationMs: 100,
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const endpoint = await first.command({ op: "register", executionId });
+  await fetch(fileUrl(first, endpoint));
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  let finalizations = 0;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: { ...status.session, expiresAt: Date.now() - 1 },
+      };
+    }
+    if (input.op === "finalize") {
+      finalizations++;
+      return { stopped: true, used: true };
+    }
+    return request(input);
+  };
+  const remove = f.backend.remove;
+  let failRemoval = true,
+    removals = 0;
+  f.backend.remove = async (...args) => {
+    removals++;
+    if (failRemoval) throw Error("browser_docker_unavailable");
+    return remove(...args);
+  };
+  try {
+    t.mock.timers.tick(100);
+    await first.reconcile();
+    assert.equal(finalizations, 1);
+    assert.equal(f.resources.size, 1, "the failed deletion retains the stopped worker");
+    assert.equal(removals, 1);
+    await first.reconcile();
+    assert.equal(removals, 1, "automatic cleanup observes the one-second backoff");
+    t.mock.timers.tick(1000);
+    await first.reconcile();
+    assert.equal(removals, 2, "the second removal runs after the backoff");
+    t.mock.timers.tick(2000);
+    await first.reconcile();
+    assert.equal(removals, 3, "the third removal waits two seconds");
+    t.mock.timers.tick(4000);
+    await first.reconcile();
+    assert.equal(removals, 4, "subsequent removals wait four seconds");
+    await first.stop();
+    failRemoval = false;
+    const second = await f.start({ reconciliationMs: 60000 });
+    assert.equal((await fetch(fileUrl(second, endpoint))).status, 200);
+    assert.equal(
+      finalizations,
+      1,
+      "recovery does not repeat the confirmed worker stop",
+    );
+    assert.equal(f.created, 2, "cleanup completion is followed by a replacement");
+  } finally {
+    f.backend.remove = remove;
+    worker.runtime.request = request;
+  }
+});
+
+test("a connection during idle deletion waits for the replacement", {
+  timeout: 5000,
+}, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({
+    idleRegistrationMs: 100,
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  await fetch(fileUrl(controller, endpoint));
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: { ...status.session, expiresAt: Date.now() - 1 },
+      };
+    }
+    return request(input);
+  };
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const remove = f.backend.remove;
+  let reconciling;
+  f.backend.remove = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return remove(...args);
+  };
+  try {
+    t.mock.timers.tick(100);
+    reconciling = controller.reconcile();
+    await waitForControl(entered.promise, AbortSignal.timeout(1000));
+    const connecting = fetch(fileUrl(controller, endpoint));
+    release.resolve();
+    await reconciling;
+    assert.equal((await connecting).status, 200);
+    assert.equal(
+      f.created,
+      2,
+      "the waiting connection creates exactly one replacement",
+    );
+  } finally {
+    release.resolve();
+    if (reconciling) await reconciling;
+    f.backend.remove = remove;
+    worker.runtime.request = request;
+  }
 });
 
 test("idle reclamation keeps retained sessions and failed status reads; maximum lifetime uses normal finalization", async (t) => {
@@ -600,7 +1019,7 @@ test("revoked recovered bindings do not consume the live access grant quota", as
   );
 });
 
-test("recovery releases the Profile lease when discovery confirms its worker disappeared", async (t) => {
+test("recovery releases the Profile lease for an absent worker with a commit witness", async (t) => {
   const f = await fixture(t);
   const profileStore = { open: () => ({ close: async () => {} }) };
   const first = await f.start({ profileStore, reconciliationMs: 60000 });
@@ -612,6 +1031,22 @@ test("recovery releases the Profile lease when discovery confirms its worker dis
   });
   await fetch(fileUrl(first, endpoint));
   await first.stop();
+  const journal = await createExecutionJournal({
+    directory: f.directory,
+    installationId: "test",
+  });
+  const record = await journal.read(executionId);
+  await journal.update(executionId, record.revision, {
+    ...record.data,
+    phase: "finalizing",
+    confirmedCommit: {
+      incarnation: record.data.incarnation,
+      result: {
+        used: true,
+        archive: { sha256: "a".repeat(64), byteSize: 1 },
+      },
+    },
+  });
   f.resources.clear();
   const second = await f.start({ profileStore, reconciliationMs: 60000 });
   await second.reconcile();
@@ -814,7 +1249,7 @@ test("a cancelled creation can retry the same registered execution", {
   assert.equal(f.resources.size, 1);
 });
 
-test("a failed recovery journal write does not stop reclamation of other executions", async (t) => {
+test("a failed recovery journal write does not stop reconciliation of other executions", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);
   const first = await f.start({ reconciliationMs: 60000 });
@@ -830,7 +1265,7 @@ test("a failed recovery journal write does not stop reclamation of other executi
   };
   const second = await f.start({ reconciliationMs: 60000, idleRegistrationMs: 100 });
   const unused = randomUUID();
-  await second.command({ op: "register", executionId: unused });
+  const unusedEndpoint = await second.command({ op: "register", executionId: unused });
   const parked = `${f.directory}-unavailable`;
   await rename(f.directory, parked);
   try {
@@ -854,7 +1289,12 @@ test("a failed recovery journal write does not stop reclamation of other executi
   assert.equal(
     (await second.command({ op: "controller_status", executionId: unused })).execution
       .phase,
-    "finished",
+    "registered",
+  );
+  assert.equal(
+    (await fetch(fileUrl(second, unusedEndpoint))).status,
+    200,
+    "the other registration retains its usable endpoint",
   );
   assert.equal(
     (await second.command({ op: "controller_status", executionId })).execution.phase,
@@ -1004,6 +1444,13 @@ test("concurrent Profile deletion and host reconnect do not deadlock recovered a
     phase: "finalizing",
     workerProtocol: "browser-sandbox.worker/v2",
     incarnation,
+    confirmedCommit: {
+      incarnation,
+      result: {
+        used: true,
+        archive: { sha256: "a".repeat(64), byteSize: 1 },
+      },
+    },
     profileId: "absent-host",
     storageMode: "host",
     allowedDomains: [],
@@ -1226,6 +1673,147 @@ for (const failure of ["browser_docker_unavailable", "browser_kubernetes_api_fai
   });
 }
 
+test("idle retirement retains the Profile session and lease until host finalization", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  let opens = 0,
+    closes = 0;
+  const controller = await f.start({
+    profileStore: {
+      open: () => {
+        opens++;
+        return {
+          close: async () => {
+            closes++;
+          },
+        };
+      },
+    },
+    idleRegistrationMs: 100,
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({
+    op: "register",
+    executionId,
+    profileId: "idle-profile",
+  });
+  await fetch(fileUrl(controller, endpoint));
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: { ...status.session, expiresAt: Date.now() - 1 },
+      };
+    }
+    if (input.op === "finalize") return { stopped: true, used: true };
+    return request(input);
+  };
+  t.mock.timers.tick(100);
+  await controller.reconcile();
+  assert.equal(f.resources.size, 0);
+  assert.equal(opens, 1);
+  assert.equal(closes, 0, "idle cleanup does not release the Profile session");
+  await assert.rejects(
+    controller.command({
+      op: "register",
+      executionId: randomUUID(),
+      profileId: "idle-profile",
+    }),
+    /browser_profile_busy/,
+    "the execution retains exclusive Profile access",
+  );
+  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 200);
+  assert.equal(opens, 1, "the replacement reuses the retained Profile session");
+  await controller.command({ op: "finalize", executionId });
+  assert.equal(closes, 1, "host finalization releases the Profile session");
+  await controller.command({
+    op: "register",
+    executionId: randomUUID(),
+    profileId: "idle-profile",
+  });
+});
+
+test("an absent replacement cannot reuse the retired worker's Profile result", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const profileStore = { open: () => ({ close: async () => {} }) };
+  const first = await f.start({
+    profileStore,
+    idleRegistrationMs: 100,
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const profileId = "replacement-absent";
+  const endpoint = await first.command({ op: "register", executionId, profileId });
+  await fetch(fileUrl(first, endpoint));
+  const worker = [...f.resources.values()][0];
+  const request = worker.runtime.request;
+  worker.runtime.request = async (input) => {
+    if (input.op === "worker_status") {
+      const status = await request(input);
+      return {
+        ...status,
+        session: { ...status.session, expiresAt: Date.now() - 1 },
+      };
+    }
+    if (input.op === "finalize")
+      return {
+        stopped: true,
+        used: true,
+        archive: { sha256: "a".repeat(64), byteSize: 1 },
+      };
+    return request(input);
+  };
+  t.mock.timers.tick(100);
+  await first.reconcile();
+  assert.equal(f.resources.size, 0);
+  assert.equal((await fetch(fileUrl(first, endpoint))).status, 200);
+  assert.equal(f.created, 2, "the replacement uses a new incarnation");
+  await first.stop();
+  f.resources.clear();
+  const second = await f.start({ profileStore, reconciliationMs: 60000 });
+  try {
+    for (const elapsed of [0, 1000, 2000]) {
+      t.mock.timers.tick(elapsed);
+      await second.reconcile();
+    }
+    const status = await second.command({ op: "controller_status", executionId });
+    assert.equal(status.execution.phase, "recovery-blocked");
+    assert.equal(status.execution.statusError, "browser_profile_finalization_lost");
+    assert.equal(
+      second.capacity().workers,
+      1,
+      "unknown Profile cleanup retains capacity",
+    );
+    const journal = await createExecutionJournal({
+      directory: f.directory,
+      installationId: "test",
+    });
+    const record = await journal.read(executionId);
+    assert.notEqual(record.data.stopConfirmed, true);
+    assert.equal(
+      record.data.finalResult,
+      undefined,
+      "the retired archive is not reused",
+    );
+    await assert.rejects(
+      second.command({ op: "finalize", executionId }),
+      /browser_profile_finalization_lost/,
+    );
+    await assert.rejects(
+      second.command({ op: "register", executionId: randomUUID(), profileId }),
+      /browser_profile_(?:busy|finalization_lost)/,
+      "the unknown replacement keeps its Profile lease",
+    );
+  } finally {
+    await second.stop({ finalize: false });
+  }
+});
+
 test("failed idle Profile save revokes access and retries finalization before maximum lifetime", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);
@@ -1321,7 +1909,9 @@ test("one reconciliation discovery snapshot serves all revoked executions", asyn
   }
 });
 
-test("a long CDP tunnel receives a fresh idle window when it disconnects", async (t) => {
+test("a long CDP tunnel receives a fresh idle window when it disconnects", {
+  timeout: 5000,
+}, async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);
   const sockets = new WebSocketServer({ server: f.worker });
@@ -1352,6 +1942,7 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
           state: "live",
           generation: "original",
           connectedClients: sockets.clients.size,
+          unexpectedExit: false,
         },
         takeover: "automation",
         pendingAuth: 0,
@@ -1372,6 +1963,14 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
   t.mock.timers.tick(1);
   await controller.reconcile();
   assert.equal(f.resources.size, 0);
+  const reconnected = new WebSocket(endpoint.wsEndpoint);
+  t.after(() => reconnected.terminate());
+  const readyAgain = once(reconnected, "message");
+  const acceptedAgain = once(sockets, "connection");
+  const [replacement] = await acceptedAgain;
+  replacement.send("ready");
+  await readyAgain;
+  assert.equal(f.created, 2, "the original CDP endpoint opens a replacement worker");
 });
 
 test("a seeded legacy blocked temporary binding resumes automatic recovery", async (t) => {

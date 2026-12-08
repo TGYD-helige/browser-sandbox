@@ -108,7 +108,7 @@ export function attachCdpProxy({
           }));
           const lost = () => {
             if (!entry.peers.has(pair)) return; // Normal client disconnect already cleaned up.
-            executions.retire(entry, starting, BROWSER_CDP_LOST);
+            executions.retire(entry, starting, BROWSER_CDP_LOST, true);
             cleanup(); // Surface the failure; a later connection starts fresh. No automatic replay.
           };
           upstream.on("error", lost);

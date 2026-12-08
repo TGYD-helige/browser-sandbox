@@ -1085,7 +1085,9 @@ test("a cancelled successor preserves the previous failed checkpoint confirmatio
   }
 });
 
-test("a Browserless timeout during idle retention invalidates the launch before reconnect", async () => {
+test("a Browserless timeout during idle retention invalidates the launch before reconnect", {
+  timeout: 5000,
+}, async () => {
   let launched = 0,
     closed = 0;
   const expired = Promise.withResolvers();
@@ -1110,6 +1112,11 @@ test("a Browserless timeout during idle retention invalidates the launch before 
     await disconnect(await connect(entry.wsEndpoint));
     expired.resolve();
     await waitFor(() => closed === 1);
+    const lost = await f.gateway.command(
+      { op: "worker_status", executionId: ids[0] },
+      true,
+    );
+    assert.equal(lost.session.unexpectedExit, true);
     peer = await connect(entry.wsEndpoint);
     assert.equal(launched, 2);
   } finally {
@@ -1118,14 +1125,18 @@ test("a Browserless timeout during idle retention invalidates the launch before 
   }
 });
 
-test("an upstream crash with attached clients permits a fresh browser immediately", async () => {
+test("an upstream crash with attached clients permits a fresh browser immediately", {
+  timeout: 5000,
+}, async () => {
   let launched = 0,
     closed = 0;
+  const browserClosed = Promise.withResolvers();
   const f = await fixture(
     async ({ endpoint }) => {
-      launched++;
+      const first = ++launched === 1;
       return {
         endpoint,
+        closed: first ? browserClosed.promise : new Promise(() => {}),
         close: async () => {
           closed++;
         },
@@ -1145,9 +1156,25 @@ test("an upstream crash with attached clients permits a fresh browser immediatel
     const lost = once(peer, "close");
     for (const upstream of f.upstream.clients) upstream.terminate();
     await lost;
+    browserClosed.resolve();
+    await delay(0);
+    const lostStatus = await f.gateway.command(
+      { op: "worker_status", executionId: ids[0] },
+      true,
+    );
+    assert.equal(lostStatus.session.unexpectedExit, true);
     peer = await connect(entry.wsEndpoint);
     assert.equal(launched, 2);
     assert.equal(closed, 1);
+    await f.gateway.command(
+      { op: "session", executionId: ids[0], action: "stop" },
+      true,
+    );
+    const stopped = await f.gateway.command(
+      { op: "worker_status", executionId: ids[0] },
+      true,
+    );
+    assert.equal(stopped.session.unexpectedExit, false);
   } finally {
     peer?.terminate();
     await f.stop();
