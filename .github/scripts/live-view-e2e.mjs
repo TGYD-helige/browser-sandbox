@@ -70,7 +70,7 @@ const authSite = createSecureServer(
 await new Promise((resolve) =>
   authSite.listen(0, container ? "0.0.0.0" : "127.0.0.1", resolve),
 );
-let gateway, viewerBrowser, agent;
+let gateway, viewerBrowser, agent, closedAgent, closedPanel;
 try {
   let launches = 0;
   gateway = container
@@ -338,7 +338,23 @@ try {
     { op: "access_confirm_stopped", executionId, automationStopped: true },
     true,
   );
-  await sessionAction("Take over browser");
+  // The host verifies the tab it intends to hand over, and the viewer binds acquisition to it.
+  const verified = await gateway.command(
+    {
+      op: "takeover",
+      executionId,
+      action: { op: "status", targetId: alternateTarget.targetId },
+    },
+    true,
+  );
+  assert.equal(verified.targetId, alternateTarget.targetId);
+  await viewer.waitForFunction(
+    () => !document.querySelector('[data-action="acquire"]').disabled,
+  );
+  await viewer.evaluate(
+    (binding) => document.querySelector("browser-viewer").acquire(binding),
+    { targetId: verified.targetId, origin: verified.origin },
+  );
   await viewer.getByText("You have control", { exact: true }).waitFor();
   await viewer.evaluate(({ viewerUrl }) => {
     const element = document.querySelector("browser-viewer");
@@ -556,20 +572,39 @@ try {
     { op: "access_create", executionId, control: true },
     true,
   );
+  // The host verifies the tab it hands over and binds the panel's automatic acquisition to it.
+  const panelSession = await page.context().newCDPSession(page);
+  const { targetInfo: panelTarget } = await panelSession.send("Target.getTargetInfo");
+  await panelSession.detach();
+  const panelVerified = await gateway.command(
+    {
+      op: "takeover",
+      executionId,
+      action: { op: "status", targetId: panelTarget.targetId },
+    },
+    true,
+  );
   const panel = await viewerBrowser.newPage();
   await panel.goto(new URL("/view", managedAccess.viewerUrl).href);
-  await panel.evaluate(({ viewerUrl }) => {
-    const element = document.createElement("browser-viewer");
-    element.setAttribute("hide-lifecycle-controls", "");
-    document.querySelector("browser-viewer").replaceWith(element);
-    const url = new URL(viewerUrl);
-    element.connect({
-      endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
-      token: url.hash.slice(1),
-      autoAcquire: true,
-      readonlyAddressBar: true,
-    });
-  }, managedAccess);
+  await panel.evaluate(
+    ({ viewerUrl, target }) => {
+      const element = document.createElement("browser-viewer");
+      element.setAttribute("hide-lifecycle-controls", "");
+      document.querySelector("browser-viewer").replaceWith(element);
+      const url = new URL(viewerUrl);
+      element.connect({
+        endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
+        token: url.hash.slice(1),
+        autoAcquire: true,
+        target,
+        readonlyAddressBar: true,
+      });
+    },
+    {
+      viewerUrl: managedAccess.viewerUrl,
+      target: { targetId: panelVerified.targetId, origin: panelVerified.origin },
+    },
+  );
   await agent.close();
   agent = undefined;
   await gateway.command(
@@ -578,8 +613,9 @@ try {
   );
   await panel.getByText("You have control", { exact: true }).waitFor();
   const address = panel.getByRole("textbox", { name: "Page address" });
-  await panel.waitForFunction(() =>
-    document.querySelector(".url").value.startsWith("http"),
+  await panel.waitForFunction(
+    (origin) => document.querySelector(".url").value.startsWith(origin),
+    panelVerified.origin,
   );
   assert.equal(await address.isEditable(), false);
   for (const action of ["release", "renew"])
@@ -596,6 +632,75 @@ try {
   agent = await chromium.connectOverCDP(access.cdpUrl);
   assert.equal(agent.contexts()[0].pages().length > 0, true);
   await panel.close();
+  // A bound automatic acquisition reports a closed tab instead of waiting forever.
+  const closedExecutionId = randomUUID();
+  await gateway.command({ op: "register", executionId: closedExecutionId });
+  const closedAccess = await gateway.command(
+    { op: "access_create", executionId: closedExecutionId, control: true },
+    true,
+  );
+  closedAgent = await chromium.connectOverCDP(closedAccess.cdpUrl);
+  const closedPage = await closedAgent.contexts()[0].newPage();
+  await closedPage.goto(`${siteOrigin}/closed`);
+  const closedSession = await closedPage.context().newCDPSession(closedPage);
+  const { targetInfo: closedTarget } = await closedSession.send("Target.getTargetInfo");
+  await closedSession.detach();
+  const closedVerified = await gateway.command(
+    {
+      op: "takeover",
+      executionId: closedExecutionId,
+      action: { op: "status", targetId: closedTarget.targetId },
+    },
+    true,
+  );
+  closedPanel = await viewerBrowser.newPage();
+  await closedPanel.goto(new URL("/view", closedAccess.viewerUrl).href);
+  await closedPanel.evaluate(
+    ({ viewerUrl, target }) => {
+      const element = document.createElement("browser-viewer");
+      document.querySelector("browser-viewer").replaceWith(element);
+      const url = new URL(viewerUrl);
+      window.results = [];
+      element.addEventListener("browser-viewer-result", (event) =>
+        window.results.push(event.detail),
+      );
+      element.connect({
+        endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
+        token: url.hash.slice(1),
+        autoAcquire: true,
+        target,
+      });
+    },
+    {
+      viewerUrl: closedAccess.viewerUrl,
+      target: { targetId: closedVerified.targetId, origin: closedVerified.origin },
+    },
+  );
+  // Retain the browser before its automation client disconnects, as the other handovers do.
+  await gateway.command(
+    {
+      op: "session",
+      executionId: closedExecutionId,
+      action: "retain",
+      durationMs: 120_000,
+    },
+    true,
+  );
+  await closedPage.close();
+  await closedAgent.close();
+  await gateway.command(
+    {
+      op: "access_confirm_stopped",
+      executionId: closedExecutionId,
+      automationStopped: true,
+    },
+    true,
+  );
+  await closedPanel.waitForFunction(() =>
+    window.results.some((result) => result.error === "browser_page_unavailable"),
+  );
+  await gateway.command({ op: "finalize", executionId: closedExecutionId }, true);
+  await closedPanel.close();
   const revokeAccess = await gateway.command(
     { op: "access_create", executionId },
     true,
@@ -623,6 +728,8 @@ try {
         "desktop/mobile layout",
         "fixed viewport and runtime follow switch",
         "confirmed takeover and embedded auto-acquire",
+        "bound acquisition of the verified tab",
+        "bound automatic acquisition reports a closed tab",
         "host release disconnects viewers and preserves CDP access",
         "direct Chinese text and queued typing",
         "remote Tab key",
@@ -640,6 +747,8 @@ try {
   );
 } finally {
   await agent?.close().catch(() => {});
+  await closedAgent?.close().catch(() => {});
+  await closedPanel?.close().catch(() => {});
   await viewerBrowser?.close();
   await gateway?.stop();
   await new Promise((resolve) => site.close(resolve));

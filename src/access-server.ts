@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
 import { attachCdpProxy } from "./cdp-proxy.js";
 import { createHttpHandler } from "./http-routes.js";
+import { validTakeoverBinding, validTakeoverTarget } from "./takeover.js";
 import {
   savedViewerReleaseIntent,
   validViewerReleaseIntent,
@@ -526,6 +527,7 @@ export async function createAccessServer({
       : undefined;
     grant.epoch = resumed?.epoch;
     let selected: string = resumed?.targetId;
+    let boundLease = false;
     let generation: string = grant.entry.session.status(
       grant.entry.peers.size,
     ).generation;
@@ -617,7 +619,11 @@ export async function createAccessServer({
           lastTargets = encoded;
           send({ type: "targets", targets });
         }
-        if (!targets.some((target: any) => target.targetId === selected)) {
+        // A bound lease keeps its verified tab; the human chooses another one explicitly.
+        if (
+          !(human() && boundLease) &&
+          !targets.some((target: any) => target.targetId === selected)
+        ) {
           selected = targets[0]?.targetId;
           stream?.abort();
           activeObservation = undefined;
@@ -626,7 +632,11 @@ export async function createAccessServer({
         if (human()) {
           stream?.abort();
           activeObservation = undefined;
-          if (!interaction) {
+          // A leased tab that left the list fails on the next input or selection.
+          if (
+            !interaction &&
+            targets.some((target: any) => target.targetId === selected)
+          ) {
             busy = true;
             try {
               await frame();
@@ -700,7 +710,7 @@ export async function createAccessServer({
           if (!grant.control) throw Error("browser_control_denied");
           authentication.respond(grant.entry, message.requestId, message.response);
         } else if (message.type === "selectTarget") {
-          if (typeof message.targetId !== "string" || message.targetId.length > 128)
+          if (!validTakeoverTarget(message.targetId))
             throw Error("browser_page_unavailable");
           const observation = await executions.observe(grant.entry, opSignal);
           if (
@@ -711,6 +721,8 @@ export async function createAccessServer({
           )
             throw Error("browser_page_unavailable");
           selected = message.targetId;
+          // An explicit choice ends the bound lease's pin on its verified tab.
+          boundLease = false;
           stream?.abort();
           activeObservation = undefined;
           interaction = undefined;
@@ -748,14 +760,51 @@ export async function createAccessServer({
         } else {
           if (!grant.control) throw Error("browser_control_denied");
           if (message.type === "acquire") {
-            result = await automationControl.run(grant.entry, opSignal, async () => {
-              await automationControl.pause(grant.entry, opSignal);
-              return control(
-                { op: "acquire", automationStopped: true, targetId: selected },
+            // A viewer-supplied binding is complete or absent; a partial one is rejected
+            // instead of falling back to the connection's selected tab.
+            const bound =
+              message.targetId !== undefined || message.origin !== undefined;
+            if (bound && !validTakeoverBinding(message))
+              throw Error("browser_takeover_request_invalid");
+            // Reject a closed or navigated tab before the host's automation is paused.
+            // A held lease or a transition keeps its own answer.
+            if (
+              bound &&
+              (grant.entry.takeover?.state ?? "automation") === "automation"
+            ) {
+              await control(
+                { op: "status", targetId: message.targetId, origin: message.origin },
                 opSignal,
               );
+            }
+            result = await automationControl.run(grant.entry, opSignal, async () => {
+              await automationControl.pause(grant.entry, opSignal);
+              try {
+                return await control(
+                  {
+                    op: "acquire",
+                    automationStopped: true,
+                    targetId: bound ? message.targetId : selected,
+                    origin: bound ? message.origin : undefined,
+                  },
+                  opSignal,
+                );
+              } catch (error) {
+                // No lease and no fence: give back the automation this request paused.
+                if (
+                  bound &&
+                  (grant.entry.takeover?.state ?? "automation") === "automation"
+                ) {
+                  const resumed = await automationControl
+                    .resume(grant.entry, opSignal)
+                    .catch(() => false);
+                  if (error && typeof error === "object") error.resumed = resumed;
+                }
+                throw error;
+              }
             });
             selected = result.targetId;
+            boundLease = bound;
             interaction = undefined;
             await frame(opSignal);
           } else if (message.type === "input") {
@@ -823,6 +872,7 @@ export async function createAccessServer({
                 opSignal,
               );
               grant.epoch = undefined;
+              boundLease = false;
               interaction = undefined;
               activeObservation = undefined;
               let resumed = false;
@@ -840,7 +890,12 @@ export async function createAccessServer({
         delete publicResult.leaseId;
         send({ type: "result", id: message.id, result: publicResult });
       } catch (error) {
-        send({ type: "error", id: message.id, error: errorCode(error) });
+        send({
+          type: "error",
+          id: message.id,
+          error: errorCode(error),
+          ...(error?.resumed === undefined ? {} : { resumed: error.resumed }),
+        });
       } finally {
         busy = false;
         void poll();

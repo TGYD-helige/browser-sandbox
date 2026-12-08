@@ -1071,6 +1071,323 @@ test("rejected WebSocket upgrades do not consume viewer authentication slots", a
   await view.wait((message) => message.type === "state");
 });
 
+test("a manual tab switch ends the bound lease pin", async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  f.addTarget({
+    type: "page",
+    targetId: "third",
+    title: "Third",
+    url: "https://third.example/third",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (
+      await view.command("acquire", {
+        targetId: "second",
+        origin: "https://second.example",
+      })
+    ).result.targetId,
+    "second",
+  );
+  assert.equal(
+    (await view.command("selectTarget", { targetId: "third" })).type,
+    "result",
+  );
+  f.removeTarget("third");
+  await view.wait(
+    (message) => message.type === "targets" && message.targets.length === 2,
+  );
+  assert.equal((await view.command("refresh")).type, "result");
+  await view.wait((message) => message.type === "frame" && message.targetId === "page");
+});
+
+test("an unbound lease still moves to the first available tab", async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (await view.command("selectTarget", { targetId: "second" })).type,
+    "result",
+  );
+  assert.equal((await view.command("acquire")).result.targetId, "second");
+  f.removeTarget("second");
+  await view.wait(
+    (message) => message.type === "targets" && message.targets.length === 1,
+  );
+  assert.equal((await view.command("refresh")).type, "result");
+  await view.wait((message) => message.type === "frame" && message.targetId === "page");
+});
+
+test("a held lease keeps its tab until the human selects another", async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (
+      await view.command("acquire", {
+        targetId: "second",
+        origin: "https://second.example",
+      })
+    ).result.targetId,
+    "second",
+  );
+  const before = view.messages.length;
+  f.removeTarget("second");
+  assert.equal(
+    (await view.command("refresh")).error,
+    "browser_page_unavailable",
+    "a closed leased tab fails instead of switching tabs",
+  );
+  assert.equal(
+    view.messages
+      .slice(before)
+      .some((message) => message.type === "frame" && message.targetId === "page"),
+    false,
+    "the connection must not switch to another tab on its own",
+  );
+  assert.equal(
+    (await view.command("selectTarget", { targetId: "page" })).type,
+    "result",
+  );
+  await view.wait((message) => message.type === "frame" && message.targetId === "page");
+});
+
+test("a bound acquisition that fails validation never pauses host automation", async (t) => {
+  let pauses = 0;
+  const f = await fixture(t, {
+    automation: {
+      async pause() {
+        pauses++;
+      },
+      async resume() {},
+    },
+  });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  f.removeTarget("second");
+  const closed = await view.command("acquire", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  assert.equal(closed.error, "browser_page_unavailable");
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://other.example/second",
+  });
+  const navigated = await view.command("acquire", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  assert.equal(navigated.error, "browser_origin_mismatch");
+  const partial = await view.command("acquire", { origin: "https://second.example" });
+  assert.equal(partial.error, "browser_takeover_request_invalid");
+  assert.equal(pauses, 0, "a rejected binding must not pause the host's automation");
+  const status = await f.host({
+    op: "takeover",
+    executionId: f.executionId,
+    action: { op: "status" },
+  });
+  assert.equal(status.state, "automation");
+  const takeover = await view.command("acquire", {
+    targetId: "second",
+    origin: "https://other.example",
+  });
+  assert.equal(takeover.result.targetId, "second");
+  assert.equal(pauses, 1, "a valid bound acquisition pauses automation once");
+});
+
+test("a bound acquisition that fails after the pause gives automation back", async (t) => {
+  let pauses = 0,
+    resumes = 0;
+  const f = await fixture(t, {
+    automation: {
+      async pause() {
+        pauses++;
+        // The verified tab closes while the host stops its automation.
+        f.removeTarget("second");
+      },
+      async resume() {
+        resumes++;
+      },
+    },
+  });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  const takeover = await view.command("acquire", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  assert.equal(takeover.error, "browser_page_unavailable");
+  assert.equal(takeover.resumed, true);
+  assert.equal(pauses, 1);
+  assert.equal(resumes, 1, "a failed acquisition returns the host's automation");
+  const status = await f.host({
+    op: "takeover",
+    executionId: f.executionId,
+    action: { op: "status" },
+  });
+  assert.equal(status.state, "automation");
+});
+
+test("a failed resume after a rejected acquisition is reported", async (t) => {
+  const f = await fixture(t, {
+    automation: {
+      async pause() {
+        // The verified tab closes while the host stops its automation.
+        f.removeTarget("second");
+      },
+      async resume() {
+        throw Error("private diagnostic");
+      },
+    },
+  });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  const takeover = await view.command("acquire", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  assert.equal(takeover.error, "browser_page_unavailable");
+  assert.equal(takeover.resumed, false, "a failed resume is reported separately");
+});
+
+test("a host that confirmed its stop learns that nothing was resumed", async (t) => {
+  const f = await fixture(t);
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  await f.host({
+    op: "access_confirm_stopped",
+    executionId: f.executionId,
+    automationStopped: true,
+  });
+  const gate = f.blockBrowserCommand("Runtime.terminateExecution");
+  const acquiring = view.command("acquire", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  await gate.entered;
+  // The verified tab navigates while automation stops.
+  f.removeTarget("second");
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://other.example/second",
+  });
+  gate.release();
+  const takeover = await acquiring;
+  assert.equal(takeover.error, "browser_origin_mismatch");
+  assert.equal(takeover.resumed, false, "a confirmed stop has nothing to resume");
+  const status = await f.host({
+    op: "takeover",
+    executionId: f.executionId,
+    action: { op: "status" },
+  });
+  assert.equal(status.state, "automation");
+});
+
+test("a fenced acquisition keeps the host's automation stopped", async (t) => {
+  let pauses = 0,
+    resumes = 0;
+  const f = await fixture(t, {
+    automation: {
+      async pause() {
+        pauses++;
+      },
+      async resume() {
+        resumes++;
+      },
+    },
+  });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  const gate = f.blockBrowserCommand("Runtime.terminateExecution");
+  const acquiring = view.command("acquire", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  await gate.entered;
+  gate.release("reject");
+  const takeover = await acquiring;
+  assert.equal(takeover.error, "browser_stop_uncertain");
+  assert.equal(takeover.resumed, undefined);
+  assert.equal(pauses, 1);
+  assert.equal(resumes, 0, "a fenced browser stays closed to automation");
+  const status = await f.host({
+    op: "takeover",
+    executionId: f.executionId,
+    action: { op: "status" },
+  });
+  assert.equal(status.state, "uncertain");
+});
+
 test("takeover retains the viewer's selected tab and exposes its control deadline", async (t) => {
   const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
   f.addTarget({
@@ -1103,6 +1420,98 @@ test("takeover retains the viewer's selected tab and exposes its control deadlin
     (await reconnected.wait((message) => message.interactive)).targetId,
     "second",
   );
+});
+
+test("a bound acquisition hands over the verified tab of two", async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  const verified = await f.host({
+    op: "takeover",
+    executionId: f.executionId,
+    action: { op: "status", targetId: "second" },
+  });
+  assert.deepEqual(
+    { targetId: verified.targetId, origin: verified.origin },
+    { targetId: "second", origin: "https://second.example" },
+  );
+  const takeover = await view.command("acquire", {
+    targetId: verified.targetId,
+    origin: verified.origin,
+  });
+  assert.equal(takeover.type, "result");
+  assert.equal(takeover.result.targetId, "second");
+  assert.equal(takeover.result.origin, "https://second.example");
+});
+
+test("a bound acquisition fails when the verified tab closed", async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (await view.command("selectTarget", { targetId: "second" })).type,
+    "result",
+  );
+  f.removeTarget("second");
+  const takeover = await view.command("acquire", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  assert.equal(takeover.error, "browser_page_unavailable");
+  const status = await f.host({
+    op: "takeover",
+    executionId: f.executionId,
+    action: { op: "status" },
+  });
+  assert.equal(status.state, "automation", "no tab may hold a human lease");
+});
+
+test("a bound acquisition fails when the verified tab changed origin", async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/second",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  f.removeTarget("second");
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://other.example/second",
+  });
+  const takeover = await view.command("acquire", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  assert.equal(takeover.error, "browser_origin_mismatch");
+  const status = await f.host({
+    op: "takeover",
+    executionId: f.executionId,
+    action: { op: "status" },
+  });
+  assert.equal(status.state, "automation", "no tab may hold a human lease");
 });
 
 test("authentication parses UTF-8 metadata across HTTP chunks", async (t) => {

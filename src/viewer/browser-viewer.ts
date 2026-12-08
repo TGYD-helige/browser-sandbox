@@ -3,11 +3,19 @@ import type { SessionStatus } from "../session.js";
 
 export type ViewerViewport = "follow" | { width: number; height: number };
 
+/** One verified tab and web origin that acquisition must hand over. */
+export interface ViewerTargetBinding {
+  targetId: string;
+  origin: string;
+}
+
 export interface ViewerConnection {
   endpoint: string;
   token: string;
   viewport?: ViewerViewport;
   autoAcquire?: boolean;
+  /** Binds automatic acquisition to one verified tab and origin. */
+  target?: ViewerTargetBinding;
   hideLifecycleControls?: boolean;
   readonlyAddressBar?: boolean;
 }
@@ -27,6 +35,8 @@ export interface ViewerResult {
   requestId?: number;
   result?: Record<string, unknown>;
   error?: string;
+  /** Whether a rejected acquisition returned the host's paused automation. */
+  resumed?: boolean;
 }
 
 type ViewerTarget = { targetId: string; title: string; url: string };
@@ -80,6 +90,7 @@ export class BrowserViewer extends HTMLElement {
   #human = false;
   #canAcquire = false;
   #autoAcquire = false;
+  #binding: ViewerTargetBinding;
   #hideLifecycleControls = false;
   #readonlyAddressBar = false;
   #connected = false;
@@ -469,6 +480,7 @@ export class BrowserViewer extends HTMLElement {
     endpoint,
     token,
     viewport = "follow",
+    target,
     autoAcquire = this.hasAttribute("auto-acquire"),
     hideLifecycleControls = this.hasAttribute("hide-lifecycle-controls"),
     readonlyAddressBar = this.hasAttribute("readonly-address-bar"),
@@ -483,12 +495,18 @@ export class BrowserViewer extends HTMLElement {
       url.password
     )
       throw Error("Invalid viewer connection");
+    if (
+      target !== undefined &&
+      (typeof target.targetId !== "string" || typeof target.origin !== "string")
+    )
+      throw Error("Invalid viewer target");
     if (token.includes(".")) {
       const [executionId, capability] = token.split(".");
       url.pathname = `/execution/${executionId}/view/socket`;
       token = capability;
     }
     this.#autoAcquire = autoAcquire;
+    this.#binding = target;
     this.#hideLifecycleControls = hideLifecycleControls;
     this.#readonlyAddressBar = readonlyAddressBar;
     this.#update();
@@ -525,8 +543,13 @@ export class BrowserViewer extends HTMLElement {
     });
     socket.addEventListener("error", () => socket.close());
   }
-  acquire() {
-    if (this.#canAcquire && !this.#human) this.#send("acquire");
+  /** A binding applies to this call only; the menu and a bare call keep the selected tab. */
+  acquire(binding?: ViewerTargetBinding) {
+    if (this.#canAcquire && !this.#human)
+      this.#send(
+        "acquire",
+        binding ? { targetId: binding.targetId, origin: binding.origin } : {},
+      );
   }
   disconnect() {
     clearTimeout(this.#refreshTimer);
@@ -542,6 +565,7 @@ export class BrowserViewer extends HTMLElement {
     this.#documentId = undefined;
     this.#lastStatus = undefined;
     this.#canAcquire = false;
+    this.#binding = undefined;
     this.#targets = [];
     this.#selectedTarget = "";
     this.#sentViewport = undefined;
@@ -995,6 +1019,7 @@ export class BrowserViewer extends HTMLElement {
             requestId: message.id,
             result: message.result,
             error: message.error,
+            resumed: message.resumed,
           },
         }),
       );
@@ -1003,13 +1028,16 @@ export class BrowserViewer extends HTMLElement {
       this.#autoAcquire &&
       this.#canAcquire &&
       !this.#pending &&
-      this.#targets.some(
-        ({ targetId, url }) =>
-          targetId === this.#selectedTarget && /^https?:/.test(url),
-      )
+      // A bound acquisition asks the runtime, so a closed or navigated tab reports its
+      // error instead of waiting forever.
+      (this.#binding ||
+        this.#targets.some(
+          ({ targetId, url }) =>
+            targetId === this.#selectedTarget && /^https?:/.test(url),
+        ))
     ) {
       this.#autoAcquire = false;
-      this.acquire();
+      this.acquire(this.#binding);
     }
     this.#update();
     this.#flush();

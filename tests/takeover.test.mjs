@@ -91,6 +91,192 @@ test("uncertain automation stop never grants human control", async () => {
   assert.equal(control.state, "uncertain");
 });
 
+test("a bound acquisition validates its target before stopping automation", async () => {
+  const b = browser();
+  let stops = 0;
+  const control = new Takeover(
+    "ws://unused",
+    async () => {
+      stops++;
+    },
+    b.connect,
+  );
+  const grant = {
+    op: "acquire",
+    actorId: "human",
+    leaseId: "lease",
+    automationStopped: true,
+    targetId: "page",
+    origin: "https://example.com",
+  };
+  await assert.rejects(
+    control.command({ ...grant, targetId: "missing" }),
+    /browser_page_unavailable/,
+  );
+  await assert.rejects(
+    control.command({ ...grant, origin: "https://other.example" }),
+    /browser_origin_mismatch/,
+  );
+  await assert.rejects(
+    control.command({ ...grant, targetId: undefined }),
+    /browser_takeover_request_invalid/,
+  );
+  await assert.rejects(
+    control.command({
+      op: "status",
+      targetId: "page",
+      origin: "https://other.example",
+    }),
+    /browser_origin_mismatch/,
+  );
+  assert.equal(
+    (
+      await control.command({
+        op: "status",
+        targetId: "page",
+        origin: "https://example.com",
+      })
+    ).origin,
+    "https://example.com",
+  );
+  assert.equal(stops, 0, "a rejected binding must not stop automation");
+  assert.equal(control.state, "automation");
+  const lease = await control.command(grant);
+  assert.equal(lease.state, "human");
+  assert.equal(lease.targetId, "page");
+  assert.equal(lease.origin, "https://example.com");
+  assert.equal(stops, 1);
+});
+
+test("a bound replacement of an expired lease stays fenced when its tab changes", async (t) => {
+  const b = browser();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let reads = 0,
+    navigating = false;
+  const control = new Takeover(
+    "ws://unused",
+    async () => {},
+    async () => {
+      const cdp = await b.connect();
+      return {
+        ...cdp,
+        async call(method, params, sessionId) {
+          if (navigating && method === "Target.getTargets" && ++reads === 2)
+            b.navigate("https://other.example/login");
+          return cdp.call(method, params, sessionId);
+        },
+      };
+    },
+  );
+  const grant = {
+    op: "acquire",
+    actorId: "human",
+    leaseId: "lease",
+    automationStopped: true,
+    targetId: "page",
+  };
+  const lease = await control.command({ ...grant, origin: "https://example.com" });
+  now = lease.expiresAt;
+  navigating = true;
+  reads = 0;
+  await assert.rejects(
+    control.command({ ...grant, origin: "https://example.com" }),
+    /browser_origin_mismatch/,
+  );
+  assert.equal(control.state, "uncertain", "an expired lease stays fenced");
+  assert.equal(control.leaseExpiresAt, undefined, "no tab may hold a human lease");
+});
+
+test("a bound re-acquisition for another tab is refused while a lease is held", async () => {
+  const b = browser();
+  const control = new Takeover(
+    "ws://unused",
+    async () => {},
+    async () => {
+      const cdp = await b.connect();
+      return {
+        ...cdp,
+        async call(method, params, sessionId) {
+          if (method === "Target.getTargets")
+            return {
+              targetInfos: [
+                { type: "page", targetId: "page", url: "https://example.com/login" },
+                { type: "page", targetId: "other", url: "https://example.com/other" },
+              ],
+            };
+          return cdp.call(method, params, sessionId);
+        },
+      };
+    },
+  );
+  const grant = {
+    op: "acquire",
+    actorId: "human",
+    leaseId: "lease",
+    automationStopped: true,
+  };
+  const lease = await control.command({
+    ...grant,
+    targetId: "page",
+    origin: "https://example.com",
+  });
+  assert.equal(lease.targetId, "page");
+  assert.equal(
+    (
+      await control.command({
+        ...grant,
+        targetId: "page",
+        origin: "https://example.com",
+      })
+    ).epoch,
+    lease.epoch,
+  );
+  await assert.rejects(
+    control.command({ ...grant, targetId: "other", origin: "https://example.com" }),
+    /browser_control_busy/,
+  );
+});
+
+test("a bound target that changes origin while automation stops leaves no lease", async () => {
+  const b = browser();
+  let reads = 0;
+  const control = new Takeover(
+    "ws://unused",
+    async () => {},
+    async () => {
+      const cdp = await b.connect();
+      return {
+        ...cdp,
+        async call(method, params, sessionId) {
+          // The tab navigates after the pre-check, while automation is being stopped.
+          if (method === "Target.getTargets" && ++reads === 2)
+            b.navigate("https://other.example/login");
+          return cdp.call(method, params, sessionId);
+        },
+      };
+    },
+  );
+  const grant = {
+    op: "acquire",
+    actorId: "human",
+    leaseId: "lease",
+    automationStopped: true,
+    targetId: "page",
+  };
+  await assert.rejects(
+    control.command({ ...grant, origin: "https://example.com" }),
+    /browser_origin_mismatch/,
+  );
+  assert.equal(control.state, "automation", "no tab may hold a human lease");
+  assert.equal(control.leaseExpiresAt, undefined);
+  const lease = await control.command({
+    ...grant,
+    origin: "https://other.example",
+  });
+  assert.equal(lease.state, "human");
+});
+
 function browser() {
   const calls = [];
   let url = "https://example.com/login",
@@ -442,8 +628,14 @@ for (const [op, fail] of [
       op,
       ...identity,
       epoch: lease?.epoch,
-      origin: "https://example.com",
-      url: "https://example.com/api/me",
+      // An acquire keeps its unbound selected-target behavior here.
+      ...(op === "acquire"
+        ? {}
+        : {
+            targetId: "page",
+            origin: "https://example.com",
+            url: "https://example.com/api/me",
+          }),
     });
     await Promise.race([
       entered.promise,

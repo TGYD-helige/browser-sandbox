@@ -4,6 +4,21 @@ import { readBrowserJson } from "./readback.js";
 
 export type ControlState = "automation" | "stopping" | "human" | "uncertain";
 
+/** One page target identifier as accepted from hosts and viewers. */
+export function validTakeoverTarget(value: unknown): value is string {
+  return typeof value === "string" && !!value && value.length <= 128;
+}
+
+/** One expected page target and its exact web origin. */
+export function validTakeoverBinding(value: any): boolean {
+  return (
+    !!value &&
+    validTakeoverTarget(value.targetId) &&
+    typeof value.origin === "string" &&
+    !!value.origin
+  );
+}
+
 /** The gateway owns the fence; host authentication owns who may request a lease. */
 export class Takeover {
   state: ControlState = "automation";
@@ -164,12 +179,12 @@ export class Takeover {
     if (request.op === "status") {
       this.expireLease();
       const targetId = request.targetId;
-      if (
-        targetId !== undefined &&
-        (typeof targetId !== "string" || !targetId || targetId.length > 128)
-      )
+      if (targetId !== undefined && !validTakeoverTarget(targetId))
         throw Error("browser_page_unavailable");
-      const page = await this.page(signal, targetId);
+      const page =
+        request.origin === undefined
+          ? await this.page(signal, targetId)
+          : await this.boundPage(targetId, request.origin, signal);
       this.expireLease();
       return {
         state: this.state,
@@ -192,8 +207,33 @@ export class Takeover {
         request.automationStopped !== true
       )
         throw Error("browser_takeover_request_invalid");
+      // An expected origin binds acquisition to the requested tab; without one the
+      // caller keeps the existing selected-target behavior.
+      const bound = request.origin !== undefined;
+      if (bound && !validTakeoverBinding(request))
+        throw Error("browser_takeover_request_invalid");
       const same = request.actorId === this.actorId && request.leaseId === this.leaseId;
-      if (this.state === "human" && same && Date.now() < this.expiresAt) {
+      const held = () =>
+        this.state === "human" &&
+        same &&
+        Date.now() < this.expiresAt &&
+        (!bound || request.targetId === this.targetId);
+      const busy = () =>
+        this.state !== "automation" &&
+        !(
+          this.state !== "stopping" &&
+          (Date.now() >= this.expiresAt ||
+            (request.replaceExisting === true && request.actorId === this.actorId))
+        );
+      // Reject a competing transition before inspecting the browser.
+      if (!held() && busy()) throw Error("browser_control_busy");
+      // Validate before automation stops, so a closed or navigated target leaves the
+      // browser in automation mode.
+      if (bound) {
+        await this.boundPage(request.targetId, request.origin, signal);
+        signal?.throwIfAborted();
+      }
+      if (held()) {
         const page = await this.page(signal);
         this.checkMutation();
         return {
@@ -203,15 +243,9 @@ export class Takeover {
           ...page,
         };
       }
-      if (
-        this.state !== "automation" &&
-        !(
-          this.state !== "stopping" &&
-          (Date.now() >= this.expiresAt ||
-            (request.replaceExisting === true && request.actorId === this.actorId))
-        )
-      )
-        throw Error("browser_control_busy");
+      // A transition that started while the tab was inspected still wins.
+      if (busy()) throw Error("browser_control_busy");
+      const previous = this.state;
       this.uncertainReason = undefined;
       this.actorId = request.actorId;
       this.leaseId = request.leaseId;
@@ -223,7 +257,9 @@ export class Takeover {
         await this.stopAutomation();
         await this.stopTargets(signal);
         stopped = true;
-        const page = await this.page(signal, request.targetId ?? this.targetId);
+        const page = bound
+          ? await this.boundPage(request.targetId, request.origin, signal)
+          : await this.page(signal, request.targetId ?? this.targetId);
         signal?.throwIfAborted();
         this.checkMutation();
         this.origin = page.origin;
@@ -238,6 +274,22 @@ export class Takeover {
           ...page,
         };
       } catch (error) {
+        if (
+          bound &&
+          stopped &&
+          previous === "automation" &&
+          error instanceof Error &&
+          ["browser_page_unavailable", "browser_origin_mismatch"].includes(
+            error.message,
+          )
+        ) {
+          // The bound tab closed or changed origin after automation stopped: no lease is
+          // committed, and automation keeps the browser it already owned.
+          this.checkMutation();
+          this.uncertainReason = undefined;
+          this.state = "automation";
+          throw error;
+        }
         this.checkMutation();
         this.uncertainReason = stopped ? "stopped" : "stop";
         this.state = "uncertain";
@@ -561,6 +613,11 @@ export class Takeover {
     } finally {
       cdp.close();
     }
+  }
+  private async boundPage(targetId: string, origin: string, signal?: AbortSignal) {
+    const page = await this.page(signal, targetId);
+    if (page.origin !== origin) throw Error("browser_origin_mismatch");
+    return page;
   }
   private async page(signal?: AbortSignal, targetId = this.targetId) {
     const cdp = await this.connect(this.endpoint, signal);
