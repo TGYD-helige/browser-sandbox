@@ -3,11 +3,17 @@ import type { SessionStatus } from "../session.js";
 
 export type ViewerViewport = "follow" | { width: number; height: number };
 
+export interface ViewerTargetBinding {
+  targetId: string;
+  origin: string;
+}
+
 export interface ViewerConnection {
   endpoint: string;
   token: string;
   viewport?: ViewerViewport;
   autoAcquire?: boolean;
+  target?: ViewerTargetBinding;
   hideLifecycleControls?: boolean;
   readonlyAddressBar?: boolean;
 }
@@ -80,6 +86,7 @@ export class BrowserViewer extends HTMLElement {
   #human = false;
   #canAcquire = false;
   #autoAcquire = false;
+  #target: ViewerTargetBinding;
   #hideLifecycleControls = false;
   #readonlyAddressBar = false;
   #connected = false;
@@ -470,6 +477,7 @@ export class BrowserViewer extends HTMLElement {
     token,
     viewport = "follow",
     autoAcquire = this.hasAttribute("auto-acquire"),
+    target,
     hideLifecycleControls = this.hasAttribute("hide-lifecycle-controls"),
     readonlyAddressBar = this.hasAttribute("readonly-address-bar"),
   }: ViewerConnection) {
@@ -483,12 +491,22 @@ export class BrowserViewer extends HTMLElement {
       url.password
     )
       throw Error("Invalid viewer connection");
+    if (
+      target !== undefined &&
+      (!target ||
+        typeof target.targetId !== "string" ||
+        !target.targetId ||
+        typeof target.origin !== "string" ||
+        !target.origin)
+    )
+      throw Error("Invalid viewer target");
     if (token.includes(".")) {
       const [executionId, capability] = token.split(".");
       url.pathname = `/execution/${executionId}/view/socket`;
       token = capability;
     }
     this.#autoAcquire = autoAcquire;
+    this.#target = target;
     this.#hideLifecycleControls = hideLifecycleControls;
     this.#readonlyAddressBar = readonlyAddressBar;
     this.#update();
@@ -525,8 +543,13 @@ export class BrowserViewer extends HTMLElement {
     });
     socket.addEventListener("error", () => socket.close());
   }
-  acquire() {
-    if (this.#canAcquire && !this.#human) this.#send("acquire");
+  /** Acquire the selected tab, or require one verified target and origin for this call. */
+  acquire(binding?: ViewerTargetBinding) {
+    if (this.#canAcquire && !this.#human)
+      this.#send(
+        "acquire",
+        binding ? { targetId: binding.targetId, origin: binding.origin } : {},
+      );
   }
   disconnect() {
     clearTimeout(this.#refreshTimer);
@@ -542,6 +565,7 @@ export class BrowserViewer extends HTMLElement {
     this.#documentId = undefined;
     this.#lastStatus = undefined;
     this.#canAcquire = false;
+    this.#target = undefined;
     this.#targets = [];
     this.#selectedTarget = "";
     this.#sentViewport = undefined;
@@ -1003,13 +1027,14 @@ export class BrowserViewer extends HTMLElement {
       this.#autoAcquire &&
       this.#canAcquire &&
       !this.#pending &&
-      this.#targets.some(
-        ({ targetId, url }) =>
-          targetId === this.#selectedTarget && /^https?:/.test(url),
-      )
+      (this.#target ||
+        this.#targets.some(
+          ({ targetId, url }) =>
+            targetId === this.#selectedTarget && /^https?:/.test(url),
+        ))
     ) {
       this.#autoAcquire = false;
-      this.acquire();
+      this.acquire(this.#target);
     }
     this.#update();
     this.#flush();

@@ -556,20 +556,38 @@ try {
     { op: "access_create", executionId, control: true },
     true,
   );
+  const panelSession = await page.context().newCDPSession(page);
+  const { targetInfo: panelTarget } = await panelSession.send("Target.getTargetInfo");
+  await panelSession.detach();
+  const panelVerified = await gateway.command(
+    {
+      op: "takeover",
+      executionId,
+      action: { op: "status", targetId: panelTarget.targetId },
+    },
+    true,
+  );
   const panel = await viewerBrowser.newPage();
   await panel.goto(new URL("/view", managedAccess.viewerUrl).href);
-  await panel.evaluate(({ viewerUrl }) => {
-    const element = document.createElement("browser-viewer");
-    element.setAttribute("hide-lifecycle-controls", "");
-    document.querySelector("browser-viewer").replaceWith(element);
-    const url = new URL(viewerUrl);
-    element.connect({
-      endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
-      token: url.hash.slice(1),
-      autoAcquire: true,
-      readonlyAddressBar: true,
-    });
-  }, managedAccess);
+  await panel.evaluate(
+    ({ viewerUrl, target }) => {
+      const element = document.createElement("browser-viewer");
+      element.setAttribute("hide-lifecycle-controls", "");
+      document.querySelector("browser-viewer").replaceWith(element);
+      const url = new URL(viewerUrl);
+      element.connect({
+        endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
+        token: url.hash.slice(1),
+        autoAcquire: true,
+        target,
+        readonlyAddressBar: true,
+      });
+    },
+    {
+      viewerUrl: managedAccess.viewerUrl,
+      target: { targetId: panelVerified.targetId, origin: panelVerified.origin },
+    },
+  );
   await agent.close();
   agent = undefined;
   await gateway.command(
@@ -578,8 +596,9 @@ try {
   );
   await panel.getByText("You have control", { exact: true }).waitFor();
   const address = panel.getByRole("textbox", { name: "Page address" });
-  await panel.waitForFunction(() =>
-    document.querySelector(".url").value.startsWith("http"),
+  await panel.waitForFunction(
+    (origin) => document.querySelector(".url").value.startsWith(origin),
+    panelVerified.origin,
   );
   assert.equal(await address.isEditable(), false);
   for (const action of ["release", "renew"])
@@ -622,7 +641,7 @@ try {
         "real frames",
         "desktop/mobile layout",
         "fixed viewport and runtime follow switch",
-        "confirmed takeover and embedded auto-acquire",
+        "confirmed takeover and bound embedded auto-acquire",
         "host release disconnects viewers and preserves CDP access",
         "direct Chinese text and queued typing",
         "remote Tab key",

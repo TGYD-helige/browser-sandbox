@@ -526,6 +526,7 @@ export async function createAccessServer({
       : undefined;
     grant.epoch = resumed?.epoch;
     let selected: string = resumed?.targetId;
+    let keepTarget = resumed?.bound === true;
     let generation: string = grant.entry.session.status(
       grant.entry.peers.size,
     ).generation;
@@ -617,7 +618,10 @@ export async function createAccessServer({
           lastTargets = encoded;
           send({ type: "targets", targets });
         }
-        if (!targets.some((target: any) => target.targetId === selected)) {
+        if (
+          !(human() && keepTarget) &&
+          !targets.some((target: any) => target.targetId === selected)
+        ) {
           selected = targets[0]?.targetId;
           stream?.abort();
           activeObservation = undefined;
@@ -626,7 +630,10 @@ export async function createAccessServer({
         if (human()) {
           stream?.abort();
           activeObservation = undefined;
-          if (!interaction) {
+          if (
+            !interaction &&
+            targets.some((target: any) => target.targetId === selected)
+          ) {
             busy = true;
             try {
               await frame();
@@ -711,6 +718,7 @@ export async function createAccessServer({
           )
             throw Error("browser_page_unavailable");
           selected = message.targetId;
+          keepTarget = false;
           stream?.abort();
           activeObservation = undefined;
           interaction = undefined;
@@ -748,14 +756,52 @@ export async function createAccessServer({
         } else {
           if (!grant.control) throw Error("browser_control_denied");
           if (message.type === "acquire") {
-            result = await automationControl.run(grant.entry, opSignal, async () => {
-              await automationControl.pause(grant.entry, opSignal);
-              return control(
-                { op: "acquire", automationStopped: true, targetId: selected },
+            const bound =
+              message.targetId !== undefined || message.origin !== undefined;
+            if (
+              bound &&
+              (typeof message.targetId !== "string" ||
+                !message.targetId ||
+                message.targetId.length > 128 ||
+                typeof message.origin !== "string" ||
+                !message.origin)
+            )
+              throw Error("browser_takeover_request_invalid");
+            if (bound)
+              await control(
+                { op: "status", targetId: message.targetId, origin: message.origin },
                 opSignal,
               );
+            result = await automationControl.run(grant.entry, opSignal, async () => {
+              await automationControl.pause(grant.entry, opSignal);
+              try {
+                return await control(
+                  {
+                    op: "acquire",
+                    automationStopped: true,
+                    targetId: bound ? message.targetId : selected,
+                    origin: bound ? message.origin : undefined,
+                  },
+                  opSignal,
+                );
+              } catch (error) {
+                if (
+                  bound &&
+                  (grant.entry.takeover?.state ?? "automation") === "automation"
+                ) {
+                  try {
+                    await automationControl.resume(grant.entry, opSignal);
+                  } catch (resumeError) {
+                    throw Error("browser_automation_resume_failed", {
+                      cause: resumeError,
+                    });
+                  }
+                }
+                throw error;
+              }
             });
             selected = result.targetId;
+            keepTarget = bound;
             interaction = undefined;
             await frame(opSignal);
           } else if (message.type === "input") {
@@ -823,6 +869,7 @@ export async function createAccessServer({
                 opSignal,
               );
               grant.epoch = undefined;
+              keepTarget = false;
               interaction = undefined;
               activeObservation = undefined;
               let resumed = false;

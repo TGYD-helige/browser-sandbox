@@ -14,6 +14,7 @@ export class Takeover {
   private uncertainReason?: "expired" | "stopped" | "stop" | "mutation";
   private origin?: string;
   private targetId?: string;
+  private bound = false;
   private lastRelease?: {
     actorId: string;
     leaseId: string;
@@ -82,7 +83,7 @@ export class Takeover {
   resumeViewer(actorId: string) {
     this.expireLease();
     if (this.state === "human" && actorId === this.actorId && actorId === this.leaseId)
-      return { epoch: this.epoch, targetId: this.targetId };
+      return { epoch: this.epoch, targetId: this.targetId, bound: this.bound };
   }
 
   assertHostReleaseAllowed() {
@@ -107,6 +108,7 @@ export class Takeover {
     this.frame = undefined;
     this.targetId = undefined;
     this.origin = undefined;
+    this.bound = false;
   }
 
   heldBy(actorId: string, leaseId: string, epoch?: string) {
@@ -169,7 +171,10 @@ export class Takeover {
         (typeof targetId !== "string" || !targetId || targetId.length > 128)
       )
         throw Error("browser_page_unavailable");
-      const page = await this.page(signal, targetId);
+      const page =
+        request.origin === undefined
+          ? await this.page(signal, targetId)
+          : await this.verifiedPage(targetId, request.origin, signal);
       this.expireLease();
       return {
         state: this.state,
@@ -192,9 +197,26 @@ export class Takeover {
         request.automationStopped !== true
       )
         throw Error("browser_takeover_request_invalid");
+      const bound = request.origin !== undefined;
+      if (
+        bound &&
+        (typeof request.targetId !== "string" ||
+          !request.targetId ||
+          request.targetId.length > 128 ||
+          typeof request.origin !== "string" ||
+          !request.origin)
+      )
+        throw Error("browser_takeover_request_invalid");
       const same = request.actorId === this.actorId && request.leaseId === this.leaseId;
-      if (this.state === "human" && same && Date.now() < this.expiresAt) {
-        const page = await this.page(signal);
+      if (
+        this.state === "human" &&
+        same &&
+        Date.now() < this.expiresAt &&
+        (!bound || request.targetId === this.targetId)
+      ) {
+        const page = bound
+          ? await this.verifiedPage(request.targetId, request.origin, signal)
+          : await this.page(signal);
         this.checkMutation();
         return {
           state: this.state,
@@ -203,15 +225,21 @@ export class Takeover {
           ...page,
         };
       }
-      if (
+      const busy = () =>
         this.state !== "automation" &&
         !(
           this.state !== "stopping" &&
           (Date.now() >= this.expiresAt ||
             (request.replaceExisting === true && request.actorId === this.actorId))
-        )
-      )
-        throw Error("browser_control_busy");
+        );
+      if (busy()) throw Error("browser_control_busy");
+      if (bound) {
+        await this.verifiedPage(request.targetId, request.origin, signal);
+        signal?.throwIfAborted();
+        this.checkMutation();
+      }
+      if (busy()) throw Error("browser_control_busy");
+      const previous = this.state;
       this.uncertainReason = undefined;
       this.actorId = request.actorId;
       this.leaseId = request.leaseId;
@@ -223,11 +251,14 @@ export class Takeover {
         await this.stopAutomation();
         await this.stopTargets(signal);
         stopped = true;
-        const page = await this.page(signal, request.targetId ?? this.targetId);
+        const page = bound
+          ? await this.verifiedPage(request.targetId, request.origin, signal)
+          : await this.page(signal, request.targetId ?? this.targetId);
         signal?.throwIfAborted();
         this.checkMutation();
         this.origin = page.origin;
         this.targetId = page.targetId;
+        this.bound = bound;
         this.expiresAt = Date.now() + 10 * 60_000;
         this.frame = undefined;
         this.state = "human";
@@ -238,6 +269,20 @@ export class Takeover {
           ...page,
         };
       } catch (error) {
+        if (
+          bound &&
+          stopped &&
+          previous === "automation" &&
+          error instanceof Error &&
+          ["browser_page_unavailable", "browser_origin_mismatch"].includes(
+            error.message,
+          )
+        ) {
+          this.checkMutation();
+          this.uncertainReason = undefined;
+          this.state = "automation";
+          throw error;
+        }
         this.checkMutation();
         this.uncertainReason = stopped ? "stopped" : "stop";
         this.state = "uncertain";
@@ -378,6 +423,9 @@ export class Takeover {
       if (!target || !/^https?:/.test(target.url))
         throw Error("browser_page_unavailable");
       const origin = new URL(target.url).origin;
+      // Selecting another tab for an interactive frame explicitly ends the lease pin.
+      if (request.op === "frame" && target.targetId !== this.targetId)
+        this.bound = false;
       if (
         request.op !== "frame" &&
         (request.targetId !== target.targetId || request.origin !== origin)
@@ -561,6 +609,15 @@ export class Takeover {
     } finally {
       cdp.close();
     }
+  }
+  private async verifiedPage(
+    targetId: string | undefined,
+    origin: string,
+    signal?: AbortSignal,
+  ) {
+    const page = await this.page(signal, targetId);
+    if (page.origin !== origin) throw Error("browser_origin_mismatch");
+    return page;
   }
   private async page(signal?: AbortSignal, targetId = this.targetId) {
     const cdp = await this.connect(this.endpoint, signal);

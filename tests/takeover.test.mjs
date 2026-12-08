@@ -91,6 +91,118 @@ test("uncertain automation stop never grants human control", async () => {
   assert.equal(control.state, "uncertain");
 });
 
+test("a bound acquisition verifies its target and origin before stopping automation", async () => {
+  const b = browser();
+  let stops = 0;
+  const control = new Takeover(
+    "ws://unused",
+    async () => {
+      stops++;
+    },
+    b.connect,
+  );
+  const request = {
+    op: "acquire",
+    actorId: "human",
+    leaseId: "lease",
+    automationStopped: true,
+    targetId: "page",
+    origin: "https://example.com",
+  };
+  await assert.rejects(
+    control.command({ ...request, origin: "https://other.example" }),
+    /browser_origin_mismatch/,
+  );
+  await assert.rejects(
+    control.command({ ...request, targetId: "missing" }),
+    /browser_page_unavailable/,
+  );
+  assert.equal(stops, 0);
+  assert.equal(control.state, "automation");
+  assert.equal(control.leaseExpiresAt, undefined);
+  const lease = await control.command(request);
+  assert.equal(lease.state, "human");
+  assert.equal(lease.targetId, "page");
+  assert.equal(lease.origin, "https://example.com");
+  assert.equal(stops, 1);
+  assert.equal((await control.command(request)).epoch, lease.epoch);
+});
+
+test("a bound target that changes after preflight leaves automation unleased", async () => {
+  const b = browser();
+  const control = new Takeover(
+    "ws://unused",
+    async () => {
+      b.navigate("https://other.example/login");
+    },
+    b.connect,
+  );
+  await assert.rejects(
+    control.command({
+      op: "acquire",
+      actorId: "human",
+      leaseId: "lease",
+      automationStopped: true,
+      targetId: "page",
+      origin: "https://example.com",
+    }),
+    /browser_origin_mismatch/,
+  );
+  assert.equal(control.state, "automation");
+  assert.equal(control.leaseExpiresAt, undefined);
+});
+
+test("bound preflight preserves an asynchronous mutation failure", {
+  timeout: 2000,
+}, async (t) => {
+  const b = browser();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const entered = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  t.after(reply.resolve);
+  let block = false;
+  const control = new Takeover(
+    "ws://unused",
+    async () => {},
+    async () => {
+      const cdp = await b.connect();
+      return {
+        ...cdp,
+        async call(method, params) {
+          if (block && method === "Target.getTargets") {
+            block = false;
+            entered.resolve();
+            await reply.promise;
+          }
+          return cdp.call(method, params);
+        },
+      };
+    },
+  );
+  const request = {
+    op: "acquire",
+    actorId: "human",
+    leaseId: "lease",
+    automationStopped: true,
+    targetId: "page",
+    origin: "https://example.com",
+  };
+  const lease = await control.command(request);
+  now = lease.expiresAt;
+  block = true;
+  const replacement = control.command(request);
+  await Promise.race([
+    entered.promise,
+    replacement.then(() => assert.fail("The bound preflight did not query the page")),
+  ]);
+  control.uncertainMutation(Error("browser_cdp_closed"));
+  reply.resolve();
+  await assert.rejects(replacement, /browser_stop_uncertain/);
+  assert.equal(control.state, "uncertain");
+  assert.throws(() => control.releaseFromHost(), /browser_stop_uncertain/);
+});
+
 function browser() {
   const calls = [];
   let url = "https://example.com/login",
@@ -442,7 +554,7 @@ for (const [op, fail] of [
       op,
       ...identity,
       epoch: lease?.epoch,
-      origin: "https://example.com",
+      ...(op === "acquire" ? {} : { origin: "https://example.com" }),
       url: "https://example.com/api/me",
     });
     await Promise.race([
