@@ -1918,6 +1918,9 @@ test("automatic takeover continues while another execution is finalizing", async
       takenOver.resolve();
   };
   await controller.command({ op: "register", executionId: id });
+  // An unused registration is no longer reclaimed, so the host finishes it explicitly.
+  const finishing = controller.command({ op: "finalize", executionId: id });
+  finishing.catch(() => {});
   await waitForControl(finalizing.promise, deadline);
   for (const step of [7000, 7000, 1001]) {
     advance(step);
@@ -1929,6 +1932,7 @@ test("automatic takeover continues while another execution is finalizing", async
   } finally {
     resume.resolve();
   }
+  assert.equal((await finishing).used, false);
 });
 
 for (const canceled of [true, false])

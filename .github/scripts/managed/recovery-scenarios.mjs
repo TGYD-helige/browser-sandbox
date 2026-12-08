@@ -218,16 +218,34 @@ try {
 
     const unused = await sessions.open({ profileId: `unused-${randomUUID()}` });
     active.set(unused.executionId, { handle: unused });
+    // An idle worker retirement proves reconciliation ran after the idle window.
+    const probe = await open();
+    await closeCdp(probe);
     await wait(
-      "Unused registration did not expire",
-      () => status(unused.executionId),
-      (value) => value.execution.phase === "finished",
+      "Idle worker was not retired",
+      () => status(probe.handle.executionId),
+      (value) => value.execution.phase === "registered" && value.workers === 0,
       limits.idleRegistrationMs + 20000,
     );
-    assert.equal((await status()).workers, 0);
+    assert.equal(
+      (await status(unused.executionId)).execution.phase,
+      "registered",
+      "An unused registration must keep its endpoint",
+    );
+    const started = await connectCdp(unused.wsEndpoint);
+    await started.call("Browser.getVersion");
+    assert.equal(
+      (await status()).workers,
+      1,
+      "The first connection to an unused registration must start a worker",
+    );
+    started.close();
+    await started.closed;
+    await probe.handle.finalize();
+    active.delete(probe.handle.executionId);
     await unused.finalize();
     active.delete(unused.executionId);
-    report.unusedTtl = true;
+    report.unusedEndpointStaysValid = true;
   } else if (phase === "ttl-volume" || phase === "ttl-host") {
     const profileId = `abandoned-${randomUUID()}`;
     let latest,

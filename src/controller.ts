@@ -98,6 +98,13 @@ export interface ExecutionBinding {
   checkedAt?: number;
   idleProtection?: string;
   statusError?: string;
+  /** An idle retirement in flight; connections wait for it instead of the stopped worker. */
+  retiring?: Promise<void>;
+  retireRetryAt?: number;
+  retireAttempts?: number;
+  /** A retirement that keeps failing on a persistent Profile waits for an operator. */
+  retirementBlocked?: boolean;
+  grants: Set<Access>;
   reclaimReason?: "idle" | "maximum-lifetime" | "orphan" | "host-finish";
 }
 interface AccessConnection {
@@ -292,16 +299,16 @@ export async function createController(options: ControllerOptions) {
     mode: "lifecycle" | "recovery-attempt" | "read-endpoint" = "lifecycle",
   ) {
     if (!journal) return Promise.resolve();
-    const savedGrants = [...grants.values()]
-      .filter((grant) => grant.binding === binding)
-      .map(({ token, kind, control, resize, actorId, expiresAt }) => ({
+    const savedGrants = [...binding.grants].map(
+      ({ token, kind, control, resize, actorId, expiresAt }) => ({
         token,
         kind,
         control,
         resize,
         actorId,
         expiresAt,
-      }));
+      }),
+    );
     const data = {
       profileId: binding.profileId,
       profileAcquired: binding.profileAcquired,
@@ -312,7 +319,10 @@ export async function createController(options: ControllerOptions) {
       registeredAt: binding.registeredAt,
       lastActivityAt: binding.lastActivityAt,
       phase: binding.phase,
-      stopConfirmed: binding.stopConfirmed,
+      // A retired registration records its confirmed stop in finalResult, so older
+      // controllers can still read the record.
+      stopConfirmed: binding.phase === "registered" ? undefined : binding.stopConfirmed,
+      retirementBlocked: binding.retirementBlocked,
       finalResult: binding.finalResult
         ? {
             stopped: binding.finalResult.stopped,
@@ -558,8 +568,12 @@ export async function createController(options: ControllerOptions) {
     !req.headers.origin ||
     req.headers.origin === origin ||
     (options.viewerOrigins ?? []).includes(req.headers.origin);
+  let expiringGrants = 0;
   function revoke(grant: Access) {
-    grants.delete(grant.token);
+    if (grants.delete(grant.token)) {
+      grant.binding.grants.delete(grant);
+      if (grant.expiresAt !== undefined) expiringGrants--;
+    }
     clearTimeout(grant.timer);
     grant.life.abort();
     for (const connection of grant.connections) connection.destroy();
@@ -568,8 +582,7 @@ export async function createController(options: ControllerOptions) {
   function revokeExecution(binding: ExecutionBinding) {
     binding.revoked = true;
     binding.life.abort();
-    for (const grant of [...grants.values()])
-      if (grant.binding === binding) revoke(grant);
+    for (const grant of [...binding.grants]) revoke(grant);
   }
   function issue(
     binding: ExecutionBinding,
@@ -580,7 +593,12 @@ export async function createController(options: ControllerOptions) {
     actorId?: string,
     restored?: { token: string; expiresAt?: number },
   ) {
-    if (grants.size >= 2000) throw Error("browser_access_capacity_exceeded");
+    const expiresAt =
+      restored?.expiresAt ?? (durationMs ? Date.now() + durationMs : undefined);
+    // Every registration keeps one permanent endpoint grant, bounded by the registration
+    // quota; this limit bounds expiring access links.
+    if (expiresAt !== undefined && expiringGrants >= 2000)
+      throw Error("browser_access_capacity_exceeded");
     const token = restored?.token ?? randomBytes(32).toString("hex");
     const grant: Access = {
       token,
@@ -591,10 +609,11 @@ export async function createController(options: ControllerOptions) {
       actorId,
       life: new AbortController(),
       connections: new Set(),
-      expiresAt:
-        restored?.expiresAt ?? (durationMs ? Date.now() + durationMs : undefined),
+      expiresAt,
     };
     grants.set(token, grant);
+    binding.grants.add(grant);
+    if (expiresAt !== undefined) expiringGrants++;
     if (durationMs) {
       grant.timer = setTimeout(
         () => revoke(grant),
@@ -636,8 +655,8 @@ export async function createController(options: ControllerOptions) {
     return grant;
   }
   const endpoint = (binding: ExecutionBinding) => {
-    let grant = [...grants.values()].find(
-      (grant) => grant.binding === binding && grant.kind === "cdp" && !grant.expiresAt,
+    let grant = [...binding.grants].find(
+      (grant) => grant.kind === "cdp" && !grant.expiresAt,
     );
     grant ??= issue(binding, "cdp");
     return {
@@ -771,6 +790,8 @@ export async function createController(options: ControllerOptions) {
     peer.signal.addEventListener("abort", disconnect, { once: true });
   }
   async function attachWorkerStorage(binding: ExecutionBinding, signal?: AbortSignal) {
+    if (!binding.storage && binding.profileId && binding.storageMode === "volume")
+      bindStorage(binding);
     if (!binding.storage) return;
     binding.storageConnection?.close();
     binding.storageConnection = await binding.worker.runtime.attachStorage(
@@ -869,12 +890,136 @@ export async function createController(options: ControllerOptions) {
     }
     if (failure) throw failure;
   }
+  /** Announce a retirement attempt so connections wait for its decision. */
+  function beginRetirement(binding: ExecutionBinding) {
+    let finish: () => void;
+    binding.retiring = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    return () => {
+      binding.retiring = undefined;
+      finish();
+    };
+  }
+  /** Idle retirement frees the worker allocation; the registration keeps its endpoint and grants. */
+  async function retireIdleWorker(
+    binding: ExecutionBinding,
+    expectedGeneration: string,
+  ) {
+    const result = finalizationResult(
+      binding,
+      await binding.worker.runtime.request(
+        {
+          op: "finalize",
+          executionId: binding.executionId,
+          ifIdle: true,
+          expectedGeneration,
+        },
+        { signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS) },
+      ),
+    );
+    // A pending viewer release cannot outlive its worker.
+    if (binding.viewerReleasePending) {
+      revokeViewerGrants(binding);
+      binding.viewerReleasePending = undefined;
+      binding.viewerReleasePreparing = undefined;
+      binding.viewerReleasePreviousToken = undefined;
+    }
+    // The confirmed stop is durable before infrastructure deletion: a controller that
+    // restarts during the removal restores a live registration and completes it.
+    binding.stopConfirmed = true;
+    binding.finalResult = result;
+    binding.endpoint = undefined;
+    binding.generation = undefined;
+    binding.phase = "registered";
+    await persist(binding);
+    await completeRetirement(binding);
+  }
+  async function completeRetirement(binding: ExecutionBinding) {
+    // A queued completion must not resurrect an execution the host finished meanwhile.
+    if (binding.revoked || bindings.get(binding.executionId) !== binding) return;
+    if (binding.worker) {
+      binding.storageConnection?.close();
+      binding.storageConnection = undefined;
+      await removeWorker(binding.worker, AbortSignal.timeout(CONTROL_TIMEOUT_MS));
+      event(binding, "removed", { reason: binding.reclaimReason ?? "idle" });
+    }
+    binding.worker = undefined;
+    binding.starting = undefined;
+    binding.endpoint = undefined;
+    binding.generation = undefined;
+    binding.stopConfirmed = undefined;
+    binding.confirmedCommit = undefined;
+    // An idle registration keeps no Profile store session; the next worker opens one.
+    if (binding.volumeAdapter) {
+      const adapter = binding.volumeAdapter;
+      binding.storage = binding.volumeAdapter = undefined;
+      await adapter.close().catch(() => {});
+    }
+    binding.slot?.release();
+    binding.slot = undefined;
+    binding.phase = "registered";
+    binding.reclaimReason = undefined;
+    binding.statusError = undefined;
+    binding.idleProtection = undefined;
+    binding.checkedAt = undefined;
+    binding.lastActivityAt = Date.now();
+    await persist(binding);
+  }
+  /** A failed retirement retains its worker and registration; later passes retry with recovery spacing. */
+  async function retireWithRetry(
+    binding: ExecutionBinding,
+    retire: () => Promise<void>,
+  ) {
+    if (binding.retirementBlocked || Date.now() < (binding.retireRetryAt ?? 0)) return;
+    try {
+      await retire();
+      binding.retireRetryAt = undefined;
+      binding.retireAttempts = undefined;
+    } catch (error) {
+      // A client that connected since the preflight is not a failure to space out; the
+      // next pass reads the worker's status again.
+      if (idleRefusal(error)) {
+        binding.retireAttempts = undefined;
+        binding.retireRetryAt = undefined;
+        throw error;
+      }
+      binding.retireAttempts = Math.min(3, (binding.retireAttempts ?? 0) + 1);
+      binding.retireRetryAt = Date.now() + retrySpacing(binding.retireAttempts);
+      // An unconfirmed persistent Profile needs an operator; confirmed stops and temporary
+      // executions keep retrying their infrastructure cleanup.
+      if (binding.profileId && !binding.stopConfirmed && binding.retireAttempts >= 3) {
+        binding.retirementBlocked = true;
+        event(binding, "recovery-blocked", { error: errorCode(error) });
+        await persist(binding).catch(() => {});
+      }
+      throw error;
+    }
+  }
   async function ensureWorker(binding: ExecutionBinding, signal: AbortSignal) {
     signal.throwIfAborted();
     if (ownership && !ownership.owns(binding.executionId))
       throw Error("browser_controller_fenced");
     if (binding.revoked || closing) throw Error("browser_execution_revoked");
     if (binding.profileAcquired === false) throw Error("browser_profile_busy");
+    if (binding.retiring) {
+      // An idle retirement in flight finishes before this connection is served.
+      await waitForControl(binding.retiring, signal);
+      return ensureWorker(binding, signal);
+    }
+    if (binding.stopConfirmed && binding.worker) {
+      // A retirement interrupted by a restart or a failed removal completes here, with
+      // the same spacing reconciliation uses.
+      await waitForControl(
+        serializeExecution(binding.executionId, () =>
+          retireWithRetry(binding, () => completeRetirement(binding)),
+        ),
+        signal,
+      );
+      if (binding.stopConfirmed && binding.worker)
+        throw Error("browser_worker_cleanup_unconfirmed");
+      return ensureWorker(binding, signal);
+    }
     if (binding.creation?.abort.signal.aborted) {
       await waitForControl(
         binding.starting.catch(() => {}),
@@ -892,7 +1037,21 @@ export async function createController(options: ControllerOptions) {
     if ((binding.creation?.waiters ?? 0) >= 64)
       throw Error("browser_worker_waiters_full");
     binding.lastActivityAt = Date.now();
-    if (binding.worker && binding.generation) await checkGeneration(binding, signal);
+    if (binding.worker && binding.generation) {
+      try {
+        await checkGeneration(binding, signal);
+      } catch (error) {
+        // A retirement that stopped or disconnected the worker while this connection read
+        // its status owns the outcome; wait for it instead of failing the connection.
+        if (!binding.revoked && (binding.retiring || binding.stopConfirmed))
+          return ensureWorker(binding, signal);
+        // A retirement whose save failed leaves a live registration behind a stopped
+        // worker; its retry decides the outcome.
+        if (!binding.revoked && (binding.retireAttempts || binding.retirementBlocked))
+          throw Error("browser_worker_cleanup_unconfirmed");
+        throw error;
+      }
+    }
     if (!binding.starting && binding.worker && binding.endpoint) {
       await persist(binding);
       signal.throwIfAborted();
@@ -907,6 +1066,8 @@ export async function createController(options: ControllerOptions) {
       binding.creationFailure = undefined;
       binding.incarnation = randomUUID();
       binding.workerProtocol = WORKER_PROTOCOL;
+      // A replacement worker has not confirmed any stop.
+      binding.stopConfirmed = undefined;
       const queuedSignal = AbortSignal.any([binding.life.signal, attempt.abort.signal]);
       const startedAt = performance.now();
       event(binding, "creating");
@@ -1025,10 +1186,16 @@ export async function createController(options: ControllerOptions) {
       });
     }
     const attempt = binding.creation;
+    // A retirement that began while this connection waited owns the binding now.
+    if (binding.retiring || (binding.stopConfirmed && !binding.endpoint))
+      return ensureWorker(binding, signal);
     if (!attempt) return binding.starting;
     attempt.waiters++;
     try {
-      return await waitForControl(binding.starting, signal);
+      const worker = await waitForControl(binding.starting, signal);
+      if (binding.retiring || (binding.stopConfirmed && !binding.endpoint))
+        return ensureWorker(binding, signal);
+      return worker;
     } finally {
       attempt.waiters--;
       if (!attempt.waiters && !binding.endpoint)
@@ -1037,8 +1204,7 @@ export async function createController(options: ControllerOptions) {
   }
   function revokeViewerGrants(binding: ExecutionBinding) {
     binding.viewerRevision = undefined;
-    for (const grant of grants.values())
-      if (grant.binding === binding && grant.kind === "view") revoke(grant);
+    for (const grant of [...binding.grants]) if (grant.kind === "view") revoke(grant);
   }
   async function finishViewerRelease(binding: ExecutionBinding, signal: AbortSignal) {
     const { starting } = binding;
@@ -1172,7 +1338,7 @@ export async function createController(options: ControllerOptions) {
         limits: { ...capacityLimits, maxExecutionMs, idleRegistrationMs },
         executions: bindings.size,
         recoveryBlocked: [...bindings.values()].filter(
-          (item) => item.phase === "recovery-blocked",
+          (item) => item.phase === "recovery-blocked" || item.retirementBlocked,
         ).length,
         ...(id
           ? {
@@ -1274,6 +1440,7 @@ export async function createController(options: ControllerOptions) {
           profileAcquired: ownership && request.profileId ? false : undefined,
           storageMode: hostStorage ? "host" : request.profileId ? "volume" : undefined,
           life: new AbortController(),
+          grants: new Set(),
           revoked: false,
           host: request.automation ? peer : undefined,
           registeredAt: Date.now(),
@@ -1384,11 +1551,7 @@ export async function createController(options: ControllerOptions) {
           binding.finalResult = finalizationResult(binding, binding.finalResult);
           binding.stopConfirmed = true;
         } catch (error) {
-          if (
-            !["browser_worker_not_idle", "browser_session_lost"].includes(
-              errorCode(error),
-            )
-          ) {
+          if (!idleRefusal(error)) {
             revokeExecution(binding);
             binding.phase = "finalizing";
             binding.reclaimReason ??= "host-finish";
@@ -1500,7 +1663,7 @@ export async function createController(options: ControllerOptions) {
       if (binding.worker && binding.generation) await checkGeneration(binding, signal);
       if (viewerRequested && binding.viewerReleasePending)
         await finishViewerRelease(binding, signal);
-      if (grants.size + (viewerRequested ? 2 : 1) > 2000)
+      if (expiringGrants + (viewerRequested ? 2 : 1) > 2000)
         throw Error("browser_access_capacity_exceeded");
       const agent = issue(binding, "cdp", durationMs);
       const cdp = {
@@ -1548,6 +1711,9 @@ export async function createController(options: ControllerOptions) {
         );
         if (guarded || !alreadyReleased || completedByHost) return released;
       }
+      // A retirement that has not removed its worker yet has no viewer reference to rotate.
+      if (binding.stopConfirmed && !binding.endpoint)
+        throw Error("browser_session_not_live");
       if (binding.starting) {
         await waitForControl(binding.starting, signal);
         if (binding.viewerReplacementSupported === false)
@@ -1563,8 +1729,8 @@ export async function createController(options: ControllerOptions) {
             binding.endpoint.cdpUrl,
           ),
         };
-        for (const grant of grants.values()) {
-          if (grant.binding !== binding || grant.kind !== "view") continue;
+        for (const grant of binding.grants) {
+          if (grant.kind !== "view") continue;
           for (const connection of grant.connections)
             if (!connection.viewerReady) connection.destroy();
         }
@@ -1574,8 +1740,7 @@ export async function createController(options: ControllerOptions) {
     }
     if (request.op === "access_revoke") {
       binding.viewerRevision = undefined;
-      for (const grant of [...grants.values()])
-        if (grant.binding === binding) revoke(grant);
+      for (const grant of [...binding.grants]) revoke(grant);
       await persist(binding);
       return { revoked: true };
     }
@@ -1963,10 +2128,14 @@ export async function createController(options: ControllerOptions) {
         grant.binding,
         AbortSignal.any([life.signal, grant.life.signal]),
       );
+      // Read the worker address before the upgrade: a retirement that starts inside the
+      // upgrade callback must not reach an undefined endpoint.
+      const { endpoint } = grant.binding;
       if (socket.destroyed || grant.life.signal.aborted)
         throw Error("browser_execution_revoked");
+      if (!endpoint) throw Error("browser_session_not_live");
       cdp.handleUpgrade(req, socket, head, (client) =>
-        tunnel(client, grant.binding.endpoint.cdpUrl, grant),
+        tunnel(client, endpoint.cdpUrl, grant),
       );
     } catch (error) {
       const status = errorStatus(error, grant);
@@ -2024,8 +2193,10 @@ export async function createController(options: ControllerOptions) {
       viewerReleasePreparing: data.viewerReleasePreparing,
       viewerReleasePreviousToken: data.viewerReleasePreviousToken,
       life: new AbortController(),
+      grants: new Set(),
       revoked: false,
       stopConfirmed: data.stopConfirmed,
+      retirementBlocked: data.retirementBlocked,
       finalResult: data.finalResult,
       confirmedCommit: data.confirmedCommit,
       generation: data.generation,
@@ -2037,6 +2208,10 @@ export async function createController(options: ControllerOptions) {
       statusError: data.recoveryError,
       reclaimReason: data.reclaimReason,
     };
+    // A retirement that stopped after its confirmed finalization keeps a live
+    // registration and must not contact its worker again.
+    if (data.phase === "registered" && data.finalResult?.stopped === true)
+      binding.stopConfirmed = true;
     if (worker?.infrastructureOnly && data.cleanupUnconfirmed) {
       // Creation never published an endpoint; discovery proves only its network remains.
       binding.infrastructureOnly = true;
@@ -2198,6 +2373,7 @@ export async function createController(options: ControllerOptions) {
       reclaimReason: "orphan",
       revision,
       life: new AbortController(),
+      grants: new Set(),
       revoked: true,
     };
     bindings.set(binding.executionId, binding);
@@ -2672,33 +2848,51 @@ export async function createController(options: ControllerOptions) {
                 await dispatch({ op: "finalize", executionId: binding.executionId });
                 return;
               }
-              if (now - binding.lastActivityAt < idleRegistrationMs || binding.creation)
-                return;
-              if (!binding.worker) {
-                binding.reclaimReason = "idle";
-                await dispatch({ op: "finalize", executionId: binding.executionId });
+              if (binding.stopConfirmed && binding.worker) {
+                await retireWithRetry(binding, () => completeRetirement(binding));
                 return;
               }
-              const status = await readWorkerStatus(binding.worker);
-              binding.checkedAt = Date.now();
-              binding.statusError = undefined;
-              binding.idleProtection = workerIdleProtection(status, now, !ownership);
-              if (binding.idleProtection) return;
-              binding.reclaimReason = "idle";
-              await dispatch({
-                op: "finalize",
-                executionId: binding.executionId,
-                ifIdle: true,
-                expectedGeneration: status.session.generation,
-              });
+              // A blocked retirement keeps its last error until the host or the maximum
+              // execution lifetime resolves it.
+              if (binding.retirementBlocked) return;
+              if (now - binding.lastActivityAt < idleRegistrationMs || binding.creation)
+                return;
+              // An unused registration keeps its endpoint; its first connection starts a worker.
+              if (!binding.worker) return;
+              // Announce the attempt before reading the worker, so a connection that
+              // arrives during the status read waits for the decision.
+              const endAttempt = beginRetirement(binding);
+              try {
+                // A worker that already stopped for a failed retirement answers no status;
+                // its retry repeats the finalization with the recorded generation.
+                if (binding.retireAttempts && binding.generation) {
+                  binding.reclaimReason = "idle";
+                  await retireWithRetry(binding, () =>
+                    retireIdleWorker(binding, binding.generation),
+                  );
+                  return;
+                }
+                const status = await readWorkerStatus(binding.worker);
+                binding.checkedAt = Date.now();
+                binding.statusError = undefined;
+                binding.idleProtection = workerIdleProtection(status, now, !ownership);
+                if (binding.idleProtection) return;
+                // A retry needs the generation of the worker it is about to stop.
+                binding.generation ??= status.session.generation;
+                binding.reclaimReason = "idle";
+                await retireWithRetry(binding, () =>
+                  retireIdleWorker(binding, status.session.generation),
+                );
+              } finally {
+                endAttempt();
+              }
             } catch (error) {
               binding.checkedAt = Date.now();
               binding.statusError = errorCode(error);
               binding.idleProtection = "unknown";
               if (binding.revoked)
                 binding.recoveryRetryAt =
-                  binding.checkedAt +
-                  1000 * 2 ** Math.max(0, (binding.recoveryAttempts ?? 1) - 1);
+                  binding.checkedAt + retrySpacing(binding.recoveryAttempts ?? 1);
               if (
                 binding.revoked &&
                 binding.profileId &&
@@ -2793,7 +2987,7 @@ export async function createController(options: ControllerOptions) {
     capacity: () => ({
       ...admission.status(),
       recoveryBlocked: [...bindings.values()].filter(
-        (binding) => binding.phase === "recovery-blocked",
+        (binding) => binding.phase === "recovery-blocked" || binding.retirementBlocked,
       ).length,
       waitingClients: [...bindings.values()].reduce(
         (sum, binding) => sum + (binding.creation?.waiters ?? 0),
@@ -2895,6 +3089,16 @@ function isOwnershipChange(code: string) {
   );
 }
 
+/** One automatic retry per second, then two, then four. */
+function retrySpacing(attempts: number) {
+  return 1000 * 2 ** Math.max(0, attempts - 1);
+}
+
+/** The worker refused an idle finalization because its own state changed. */
+function idleRefusal(error: unknown) {
+  return ["browser_worker_not_idle", "browser_session_lost"].includes(errorCode(error));
+}
+
 function errorStatus(error: unknown, grant?: Access) {
   const code = errorCode(error, grant);
   if (isOwnershipChange(code)) return 503;
@@ -2983,6 +3187,7 @@ export function validateControllerRecord(data: any) {
     "cleanupUnconfirmed",
     "infrastructureOnly",
     "profileAcquired",
+    "retirementBlocked",
   ])
     if (data[key] !== undefined && typeof data[key] !== "boolean") invalid();
   if (
