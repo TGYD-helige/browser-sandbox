@@ -14,13 +14,15 @@ In private-journal mode, do not run multiple controllers against the same instal
 | `BROWSER_MAX_QUEUED` | `capacity.maxQueued` | `32` | Maximum queued execution creations |
 | `BROWSER_WORKER_CREATION_TIMEOUT` | `capacity.creationTimeoutMs` | `90000` | End-to-end creation budget, including queue, scheduling, image pull and readiness |
 | `BROWSER_MAX_EXECUTION_MS` | `capacity.maxExecutionMs` | `3600000` | Maximum registration lifetime before normal finalization |
-| `BROWSER_IDLE_REGISTRATION_MS` | `capacity.idleRegistrationMs` | `900000` | Inactivity before an unused registration or idle worker becomes eligible for finalization |
+| `BROWSER_IDLE_REGISTRATION_MS` | `capacity.idleRegistrationMs` | `900000` | Inactivity before an allocated worker becomes eligible for idle finalization |
 
 The trusted host operation `controller_status` reports capacity, configured limits, and an optional execution's lifecycle phase, last idle protection/error and reclamation reason. It contains no worker addresses or access grants.
 
 Creation is shared by clients waiting for the same execution. Disconnecting the last waiter cancels queued or incomplete creation. A cancelled partial allocation continues to consume capacity until owned cleanup or a complete discovery confirms its outcome. Queue overflow returns `browser_worker_queue_full`; status and cleanup errors never create a replacement worker or replay browser commands.
 
 ## Reclamation and failure recovery
+
+An unused registration stays available for its first connection until the host finishes the execution or the maximum registration lifetime expires. If an idle worker is finalized, the execution ends and its endpoint is revoked. To start a browser for a new execution, register a fresh execution ID.
 
 The controller reads the worker's session, connected-client count, takeover state and pending sign-in count. Clients, unexpired retention, human/uncertain takeover and pending sign-in keep a worker alive. Failed or unsupported status is unknown state and does not authorize idle deletion. Closing a CDP or viewer tunnel starts a fresh inactivity window. Before finalization, the worker rechecks idle eligibility and the expected browser generation atomically. A renewal between the controller's preflight and this check prevents reclamation. Maximum execution lifetime uses normal finalization even when the execution remains retained; it never bypasses required save confirmation.
 

@@ -1898,7 +1898,7 @@ test("automatic takeover continues while another execution is finalizing", async
     peerPort: ports[0],
     port: 0,
     reconciliationMs: 10,
-    idleRegistrationMs: 1,
+    maxExecutionMs: 1,
     backend: { list: async () => [] },
   });
   cleanups.unshift(async () => {

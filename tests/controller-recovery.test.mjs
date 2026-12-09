@@ -121,7 +121,7 @@ test("controller restart preserves worker binding, original endpoint and retaine
   );
 });
 
-test("unused registrations expire without allocating workers and remain fenced", async (t) => {
+test("an unused registration can start its first worker after the idle threshold", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);
   const controller = await f.start({
@@ -129,8 +129,28 @@ test("unused registrations expire without allocating workers and remain fenced",
     reconciliationMs: 60000,
   });
   const executionId = randomUUID();
-  await controller.command({ op: "register", executionId });
+  const endpoint = await controller.command({ op: "register", executionId });
   t.mock.timers.tick(100);
+  await controller.reconcile();
+  assert.equal(f.created, 0);
+
+  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 200);
+  assert.equal(f.created, 1);
+  await controller.command({ op: "finalize", executionId });
+  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
+});
+
+test("unused registrations expire at maximum lifetime without allocating workers", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({
+    idleRegistrationMs: 100,
+    maxExecutionMs: 1000,
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  await controller.command({ op: "register", executionId });
+  t.mock.timers.tick(1000);
   await controller.reconcile();
   assert.equal(f.created, 0);
   await assert.rejects(
@@ -828,7 +848,7 @@ test("a failed recovery journal write does not stop reclamation of other executi
     if (input.op === "worker_status") throw Error("browser_control_disconnected");
     return request(input);
   };
-  const second = await f.start({ reconciliationMs: 60000, idleRegistrationMs: 100 });
+  const second = await f.start({ reconciliationMs: 60000, maxExecutionMs: 100 });
   const unused = randomUUID();
   await second.command({ op: "register", executionId: unused });
   const parked = `${f.directory}-unavailable`;

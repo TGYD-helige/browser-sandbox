@@ -216,18 +216,18 @@ try {
     for (const item of occupied) await finish(item);
     report.queueOverflowAndDisconnect = true;
 
-    const unused = await sessions.open({ profileId: `unused-${randomUUID()}` });
-    active.set(unused.executionId, { handle: unused });
-    await wait(
-      "Unused registration did not expire",
-      () => status(unused.executionId),
-      (value) => value.execution.phase === "finished",
-      limits.idleRegistrationMs + 20000,
-    );
-    assert.equal((await status()).workers, 0);
-    await unused.finalize();
-    active.delete(unused.executionId);
-    report.unusedTtl = true;
+    const unused = await sessions.open();
+    const delayed = { handle: unused, cdp: undefined };
+    active.set(unused.executionId, delayed);
+    // Allow at least one default reconciliation interval after the idle threshold.
+    await delay(limits.idleRegistrationMs + 2000);
+    const beforeFirstUse = await status(unused.executionId);
+    assert.equal(beforeFirstUse.execution.phase, "registered");
+    assert.equal(beforeFirstUse.workers, 0);
+    delayed.cdp = await connectCdp(unused.wsEndpoint);
+    await delayed.cdp.call("Browser.getVersion");
+    await finish(delayed);
+    report.delayedFirstUse = true;
   } else if (phase === "ttl-volume" || phase === "ttl-host") {
     const profileId = `abandoned-${randomUUID()}`;
     let latest,

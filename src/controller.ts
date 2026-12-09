@@ -2674,11 +2674,7 @@ export async function createController(options: ControllerOptions) {
               }
               if (now - binding.lastActivityAt < idleRegistrationMs || binding.creation)
                 return;
-              if (!binding.worker) {
-                binding.reclaimReason = "idle";
-                await dispatch({ op: "finalize", executionId: binding.executionId });
-                return;
-              }
+              if (!binding.worker) return;
               const status = await readWorkerStatus(binding.worker);
               binding.checkedAt = Date.now();
               binding.statusError = undefined;
