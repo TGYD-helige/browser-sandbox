@@ -107,6 +107,13 @@ spec:
               value: {{ .Values.hostControl.port | quote }}
             - name: BROWSER_CONTROLLER_ORIGIN
               value: {{ default (printf "http://%s.%s.svc:%v" (include "browser-sandbox.name" .) .Release.Namespace .Values.service.port) .Values.controller.publicOrigin | quote }}
+            {{- with .Values.controller.directCdpTokenSecret }}
+            - name: BROWSER_DIRECT_CDP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: token
+            {{- end }}
             {{- if or (gt $replicas 1) .Values.controller.sharedState }}
             - name: BROWSER_SHARED_STATE
               value: "true"

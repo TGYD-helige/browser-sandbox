@@ -10,6 +10,8 @@ controller:
   # Enable once at one replica to import the retained v1 journal before scaling.
   sharedState: false
   publicOrigin: ""
+  # Optional existing Secret with a token key for the fixed CDP URL.
+  directCdpTokenSecret: ""
   resources:
     requests:
       cpu: 100m

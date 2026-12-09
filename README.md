@@ -68,7 +68,7 @@ Managed modes share one image: the controller is the only agent-facing endpoint 
 
 | Area | Behavior |
 |---|---|
-| **Standard CDP** | A separate authorized WebSocket endpoint per execution |
+| **Standard CDP** | An authorized WebSocket endpoint per registered execution and a [fixed URL](./docs/managed-docker.md#connect-a-standard-cdp-client-with-a-fixed-url) for new temporary browsers in managed mode |
 | **Lazy startup** | Chrome and Profile data are prepared on first connection; unused browsers skip storage work |
 | **Resource control** | Bounded concurrency and queues, cancellation, timeouts, and idle reclamation |
 | **Profiles** | Temporary by default; a stable profileId keeps login state, with one execution per Profile at a time |
