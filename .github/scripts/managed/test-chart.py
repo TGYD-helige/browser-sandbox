@@ -21,6 +21,18 @@ def render(*arguments, release="trial", chart=ROOT / "charts/browser-sandbox"):
 
 
 class ChartTest(unittest.TestCase):
+    def test_direct_cdp_token_is_read_from_an_optional_controller_secret(self):
+        deployment = next(item for item in render() if item["kind"] == "Deployment")
+        env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertNotIn("BROWSER_DIRECT_CDP_TOKEN", [item["name"] for item in env])
+
+        deployment = next(item for item in render("--set", "controller.directCdpTokenSecret=browser-key")
+                          if item["kind"] == "Deployment")
+        env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+        secret = next(item["valueFrom"]["secretKeyRef"] for item in env
+                      if item["name"] == "BROWSER_DIRECT_CDP_TOKEN")
+        self.assertEqual(secret, {"name": "browser-key", "key": "token"})
+
     def test_unconfigured_storage_egress_is_an_empty_array(self):
         deployment = next(item for item in render() if item["kind"] == "Deployment")
         env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
