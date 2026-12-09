@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { WORKER_PROTOCOL, workerIdle } from "../dist/worker-protocol.js";
+import {
+  WORKER_PROTOCOL,
+  workerIdle,
+  workerIdleProtection,
+} from "../dist/worker-protocol.js";
 
 const status = (session = {}, extra = {}) => ({
   protocol: "browser-sandbox.worker/v2",
@@ -13,6 +17,7 @@ const status = (session = {}, extra = {}) => ({
   },
   takeover: "automation",
   pendingAuth: 0,
+  controlPending: false,
   ...extra,
 });
 
@@ -26,10 +31,18 @@ test("idle reclamation keeps clients, retained pages, takeover and pending sign-
   assert.equal(workerIdle(status({}, { takeover: "stopping" }), 1000), false);
   assert.equal(workerIdle(status({}, { takeover: "uncertain" }), 1000), false);
   assert.equal(workerIdle(status({}, { pendingAuth: 1 }), 1000), false);
+  assert.equal(workerIdle(status({}, { controlPending: true }), 1000), false);
   assert.equal(workerIdle(status({ state: "retained", expiresAt: 1000 }), 1000), true);
 });
 
 test("failed, incomplete and incompatible status never authorizes idle deletion", () => {
+  const legacy = status();
+  delete legacy.controlPending;
+  assert.equal(workerIdleProtection(legacy, 1000), "unknown");
+  assert.equal(
+    workerIdleProtection(status({}, { controlPending: "false" }), 1000),
+    "unknown",
+  );
   for (const value of [
     undefined,
     null,

@@ -29,7 +29,10 @@ export async function waitForControl<T>(
 }
 
 /** A transition includes the host callback; a late resume cannot overlap a new pause. */
-export function createAutomationControl(automation?: AutomationCoordinator) {
+export function createAutomationControl(
+  automation?: AutomationCoordinator,
+  onTransitionSettled: (entry: Execution) => void = () => {},
+) {
   const transitions = new WeakMap<Execution, Promise<unknown>>();
   const confirmations = new WeakMap<Execution, string>();
   const isTransitioning = (entry: Execution) => transitions.has(entry);
@@ -75,7 +78,10 @@ export function createAutomationControl(automation?: AutomationCoordinator) {
       });
       transitions.set(entry, work);
       const cleanup = () => {
-        if (transitions.get(entry) === work) transitions.delete(entry);
+        if (transitions.get(entry) === work) {
+          transitions.delete(entry);
+          onTransitionSettled(entry);
+        }
       };
       // Keep the lock until the underlying callback settles, even if the caller times out.
       work.finally(cleanup).catch(() => {});

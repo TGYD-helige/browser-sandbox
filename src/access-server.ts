@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
 import { attachCdpProxy } from "./cdp-proxy.js";
 import { createHttpHandler } from "./http-routes.js";
+import { validViewerTarget } from "./viewer-target.js";
 import {
   savedViewerReleaseIntent,
   validViewerReleaseIntent,
@@ -755,21 +756,20 @@ export async function createAccessServer({
           if (human()) await frame(opSignal);
         } else {
           if (!grant.control) throw Error("browser_control_denied");
-          if (message.type === "acquire") {
+          if (["acquire", "acquire_bound"].includes(message.type)) {
             const bound =
-              message.targetId !== undefined || message.origin !== undefined;
-            if (
-              bound &&
-              (typeof message.targetId !== "string" ||
-                !message.targetId ||
-                message.targetId.length > 128 ||
-                typeof message.origin !== "string" ||
-                !message.origin)
-            )
+              message.type === "acquire_bound" ||
+              message.targetId !== undefined ||
+              message.origin !== undefined;
+            if (bound && !validViewerTarget(message))
               throw Error("browser_takeover_request_invalid");
             if (bound)
               await control(
-                { op: "status", targetId: message.targetId, origin: message.origin },
+                {
+                  op: "status_bound",
+                  targetId: message.targetId,
+                  origin: message.origin,
+                },
                 opSignal,
               );
             result = await automationControl.run(grant.entry, opSignal, async () => {
@@ -777,7 +777,7 @@ export async function createAccessServer({
               try {
                 return await control(
                   {
-                    op: "acquire",
+                    op: bound ? "acquire_bound" : "acquire",
                     automationStopped: true,
                     targetId: bound ? message.targetId : selected,
                     origin: bound ? message.origin : undefined,

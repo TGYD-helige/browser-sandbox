@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { connectCdp } from "./cdp.js";
 import { readBrowserJson } from "./readback.js";
+import { validViewerTarget } from "./viewer-target.js";
 
 export type ControlState = "automation" | "stopping" | "human" | "uncertain";
 
@@ -122,6 +123,12 @@ export class Takeover {
   }
 
   async command(request: any, signal?: AbortSignal) {
+    const bound = request.op === "acquire_bound";
+    const boundStatus = request.op === "status_bound";
+    if (bound || boundStatus) {
+      if (!validViewerTarget(request)) throw Error("browser_takeover_request_invalid");
+      request = { ...request, op: bound ? "acquire" : "status" };
+    }
     if (request.op === "readback") {
       if (this.state !== "automation") throw Error("browser_control_busy");
       this.state = "stopping";
@@ -171,10 +178,9 @@ export class Takeover {
         (typeof targetId !== "string" || !targetId || targetId.length > 128)
       )
         throw Error("browser_page_unavailable");
-      const page =
-        request.origin === undefined
-          ? await this.page(signal, targetId)
-          : await this.verifiedPage(targetId, request.origin, signal);
+      const page = boundStatus
+        ? await this.verifiedPage(targetId, request.origin, signal)
+        : await this.page(signal, targetId);
       this.expireLease();
       return {
         state: this.state,
@@ -197,16 +203,6 @@ export class Takeover {
         request.automationStopped !== true
       )
         throw Error("browser_takeover_request_invalid");
-      const bound = request.origin !== undefined;
-      if (
-        bound &&
-        (typeof request.targetId !== "string" ||
-          !request.targetId ||
-          request.targetId.length > 128 ||
-          typeof request.origin !== "string" ||
-          !request.origin)
-      )
-        throw Error("browser_takeover_request_invalid");
       const same = request.actorId === this.actorId && request.leaseId === this.leaseId;
       if (
         this.state === "human" &&
@@ -218,6 +214,7 @@ export class Takeover {
           ? await this.verifiedPage(request.targetId, request.origin, signal)
           : await this.page(signal);
         this.checkMutation();
+        this.bound = bound;
         return {
           state: this.state,
           epoch: this.epoch,

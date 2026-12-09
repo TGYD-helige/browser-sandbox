@@ -16,6 +16,8 @@ import { createGateway } from "../dist/gateway.js";
 import { hostRequest } from "../dist/host-client.js";
 import { createControllerRuntime } from "../dist/network-control.js";
 import { sessionRequest } from "../dist/session.js";
+import { Takeover } from "../dist/takeover.js";
+import { workerIdle } from "../dist/worker-protocol.js";
 
 async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
   const executionId = randomUUID();
@@ -30,6 +32,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
   let launchError;
   let closeBrowser = async () => {};
   let launches = 0,
+    finalizeRequests = 0,
     url = "https://example.com/form",
     generation = "document-1";
   const target = () => ({
@@ -180,6 +183,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
             origin: workerOrigin,
             runtime: {
               request: async (request, { signal } = {}) => {
+                if (request.op === "finalize") finalizeRequests++;
                 if (
                   legacyWorker &&
                   ["takeover_prepare_release", "takeover_release"].includes(request.op)
@@ -207,8 +211,13 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
                   lostPrepareReply = undefined;
                   throw Error("browser_control_disconnected");
                 }
-                if (legacyWorker && ["register", "worker_status"].includes(request.op))
+                if (
+                  legacyWorker &&
+                  ["register", "worker_status"].includes(request.op)
+                ) {
                   delete result.viewerReplacementSupported;
+                  delete result.controlPending;
+                }
                 return result;
               },
             },
@@ -369,6 +378,13 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     },
     get launches() {
       return launches;
+    },
+    get finalizeRequests() {
+      return finalizeRequests;
+    },
+    async reconcileIdle() {
+      controller.bindings.get(executionId).lastActivityAt = 0;
+      await controller.reconcile();
     },
     navigate(next) {
       url = next;
@@ -1071,6 +1087,56 @@ test("rejected WebSocket upgrades do not consume viewer authentication slots", a
   await view.wait((message) => message.type === "state");
 });
 
+test("an older worker rejects a bound viewer acquisition before host pause", async (t) => {
+  let pauses = 0;
+  const f = await fixture(
+    t,
+    {
+      automation: {
+        async pause() {
+          pauses++;
+        },
+        async resume() {},
+      },
+    },
+    {},
+    true,
+  );
+  f.useLegacyWorker();
+  const legacyCommand = Takeover.prototype.command;
+  t.mock.method(Takeover.prototype, "command", async function (request, signal) {
+    if (["status_bound", "acquire_bound"].includes(request.op))
+      throw Error("browser_request_invalid");
+    const legacy = { ...request };
+    delete legacy.origin;
+    return legacyCommand.call(this, legacy, signal);
+  });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://other.example/login",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  const acquired = await view.command("acquire_bound", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  assert.equal(acquired.error, "browser_request_invalid");
+  assert.equal(pauses, 0);
+  const status = await f.host({
+    op: "takeover",
+    executionId: f.executionId,
+    action: { op: "status" },
+  });
+  assert.equal(status.state, "automation");
+  assert.equal(status.controlPending, undefined);
+  assert.equal(workerIdle(status), false);
+});
+
 test("bound viewer acquisition rejects a closed or navigated tab before pausing", async (t) => {
   let pauses = 0;
   const f = await fixture(t, {
@@ -1098,7 +1164,7 @@ test("bound viewer acquisition rejects a closed or navigated tab before pausing"
   });
   assert.equal(verified.origin, "https://second.example");
   f.removeTarget("second");
-  const closed = await view.command("acquire", {
+  const closed = await view.command("acquire_bound", {
     targetId: verified.targetId,
     origin: verified.origin,
   });
@@ -1110,7 +1176,7 @@ test("bound viewer acquisition rejects a closed or navigated tab before pausing"
     title: "Second",
     url: "https://other.example/login",
   });
-  const navigated = await view.command("acquire", {
+  const navigated = await view.command("acquire_bound", {
     targetId: verified.targetId,
     origin: verified.origin,
   });
@@ -1124,7 +1190,7 @@ test("bound viewer acquisition rejects a closed or navigated tab before pausing"
     action: { op: "status" },
   });
   assert.equal(status.state, "automation");
-  const acquired = await view.command("acquire", {
+  const acquired = await view.command("acquire_bound", {
     targetId: "second",
     origin: "https://other.example",
   });
@@ -1159,7 +1225,7 @@ for (const resumeFails of [false, true])
     await f.agent(access.cdpUrl);
     const view = await f.viewer(access.viewerUrl);
     await view.wait((message) => message.type === "frame");
-    const acquired = await view.command("acquire", {
+    const acquired = await view.command("acquire_bound", {
       targetId: "second",
       origin: "https://second.example",
     });
@@ -1191,7 +1257,7 @@ test("a bound viewer lease keeps a closed target pinned after reconnect", async 
   await view.wait((message) => message.type === "frame");
   assert.equal(
     (
-      await view.command("acquire", {
+      await view.command("acquire_bound", {
         targetId: "second",
         origin: "https://second.example",
       })
@@ -1254,6 +1320,46 @@ test("an unbound viewer lease keeps its fallback after reconnect", async (t) => 
   );
 });
 
+test("plain-to-bound reacquisition preserves the pin after reconnect", async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/login",
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  await view.command("selectTarget", { targetId: "second" });
+  assert.equal((await view.command("acquire")).result.targetId, "second");
+  assert.equal(
+    (
+      await view.command("acquire_bound", {
+        targetId: "second",
+        origin: "https://second.example",
+      })
+    ).result.targetId,
+    "second",
+  );
+  const closed = once(view.client, "close");
+  view.client.close();
+  await closed;
+  const reconnected = await f.viewer(access.viewerUrl);
+  await reconnected.wait(
+    (message) => message.interactive && message.targetId === "second",
+  );
+  f.removeTarget("second");
+  await reconnected.wait(
+    (message) => message.type === "targets" && message.targets.length === 1,
+  );
+  assert.equal(
+    (await reconnected.command("refresh")).error,
+    "browser_page_unavailable",
+  );
+});
+
 test("explicit tab selection clears a bound lease pin", async (t) => {
   const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
   f.addTarget({
@@ -1266,7 +1372,7 @@ test("explicit tab selection clears a bound lease pin", async (t) => {
   await f.agent(access.cdpUrl);
   const view = await f.viewer(access.viewerUrl);
   await view.wait((message) => message.type === "frame");
-  await view.command("acquire", {
+  await view.command("acquire_bound", {
     targetId: "second",
     origin: "https://second.example",
   });
@@ -1455,6 +1561,76 @@ test("a pending host resume blocks another viewer's acquire transition", async (
   assert.equal((await b.command("acquire")).result.state, "human");
   assert.equal(pauses, 2);
 });
+
+for (const managed of [false, true])
+  test(`a pending bound-acquire resume protects the idle generation until it settles (${managed ? "managed" : "standalone"})`, {
+    timeout: 5000,
+  }, async (t) => {
+    const resumeEntered = Promise.withResolvers();
+    const resumeGate = Promise.withResolvers();
+    const retired = Promise.withResolvers();
+    let closes = 0;
+    const f = await fixture(
+      t,
+      {
+        automation: {
+          async pause() {},
+          async resume(_executionId, signal) {
+            resumeEntered.resolve();
+            await resumeGate.promise;
+            signal.throwIfAborted();
+          },
+        },
+      },
+      {},
+      managed,
+    );
+    f.addTarget({
+      type: "page",
+      targetId: "second",
+      title: "Second",
+      url: "https://second.example/login",
+    });
+    const access = await f.issue({ control: true });
+    await f.agent(access.cdpUrl);
+    const original = await sessionRequest(access.cdpUrl);
+    f.onBrowserClose(() => {
+      closes++;
+      retired.resolve();
+    });
+    const view = await f.viewer(access.viewerUrl);
+    await view.wait((message) => message.type === "frame");
+    const stopping = f.blockBrowserCommand("Runtime.terminateExecution");
+    t.after(stopping.release);
+    t.after(resumeGate.resolve);
+    const acquiring = view.command("acquire_bound", {
+      targetId: "second",
+      origin: "https://second.example",
+    });
+    acquiring.catch(() => {});
+    await stopping.entered;
+    f.removeTarget("second");
+    stopping.release();
+    await resumeEntered.promise;
+    await delay(1200);
+    const pending = await f.gateway.command(
+      { op: "worker_status", executionId: f.executionId },
+      true,
+    );
+    assert.equal(pending.session.state, "live");
+    assert.equal(pending.session.generation, original.generation);
+    if (managed) {
+      await f.reconcileIdle();
+      assert.equal(f.finalizeRequests, 0);
+    }
+    assert.equal(pending.controlPending, true);
+    assert.equal(workerIdle(pending), false);
+    assert.equal(closes, 0);
+    resumeGate.resolve();
+    assert.equal((await acquiring).error, "browser_page_unavailable");
+    await retired.promise;
+    assert.equal(closes, 1, "settling the transition reevaluates idle cleanup");
+  });
 
 test("authentication cleanup shares the manual takeover transition lock", async (t) => {
   let completeResume, resumeStarted;

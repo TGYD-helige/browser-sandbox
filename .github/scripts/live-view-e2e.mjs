@@ -21,10 +21,20 @@ const exec = promisify(execFile);
 const root = await mkdtemp(join(tmpdir(), "live-view-e2e-"));
 const output = process.env.VIEWER_OUTPUT ?? root;
 await mkdir(output, { recursive: true });
-const site = createServer((_request, response) => {
+const closeAlternateRequested = Promise.withResolvers();
+const closeAlternateGate = Promise.withResolvers();
+const closedTargetErrorGate = Promise.withResolvers();
+const site = createServer(async (request, response) => {
+  if (request.url === "/close-alternate") {
+    closeAlternateRequested.resolve();
+    await closeAlternateGate.promise;
+    response.writeHead(204);
+    response.end();
+    return;
+  }
   response.setHeader("content-type", "text/html; charset=utf-8");
   response.end(
-    `<!doctype html><html lang="en"><meta charset="utf-8"><title>Live view test</title><style>body{font:20px system-ui;margin:40px;background:#fff}input,button{font:inherit;padding:12px}main{height:1800px}</style><main><h1>Remote browser</h1><label>Name <input id="name"></label><button onclick="location.href='/complete'">Continue</button><p id="clock"></p></main><script>setInterval(()=>document.querySelector('#clock').textContent=new Date().toISOString(),200)</script></html>`,
+    `<!doctype html><html lang="en"><meta charset="utf-8"><title>Live view test</title><style>body{font:20px system-ui;margin:40px;background:#fff}input,button{font:inherit;padding:12px}main{height:1800px}</style><main><h1>Remote browser</h1><label>Name <input id="name"></label><button onclick="location.href='/complete'">Continue</button><p id="clock"></p></main><script>setInterval(()=>document.querySelector('#clock').textContent=new Date().toISOString(),200)</script>${request.url === "/alternate-close" ? "<script>fetch('/close-alternate').then(()=>window.close())</script>" : ""}</html>`,
   );
 });
 await new Promise((resolve) =>
@@ -140,13 +150,28 @@ try {
   const viewer = await viewerBrowser.newPage({
     viewport: { width: 1440, height: 1050 },
   });
-  let fixedResizeRequests = 0;
+  let fixedResizeRequests = 0,
+    acquireRequests = 0,
+    rejectBoundAcquire = false,
+    holdClosedTargetError = false;
   await viewer.routeWebSocket(
     (url) => url.pathname === "/view/socket",
     (client) => {
       const worker = client.connectToServer();
       client.onMessage((raw) => {
         const request = JSON.parse(String(raw));
+        if (["acquire", "acquire_bound"].includes(request.type)) acquireRequests++;
+        if (request.type === "acquire_bound" && rejectBoundAcquire) {
+          rejectBoundAcquire = false;
+          client.send(
+            JSON.stringify({
+              type: "error",
+              id: request.id,
+              error: "browser_human_operation_invalid",
+            }),
+          );
+          return;
+        }
         if (
           request.type === "resize" &&
           request.width === 1280 &&
@@ -164,6 +189,14 @@ try {
           }
         }
         worker.send(raw);
+      });
+      worker.onMessage((raw) => {
+        const message = JSON.parse(String(raw));
+        if (holdClosedTargetError && message.type !== "targets") {
+          void closedTargetErrorGate.promise.then(() => client.send(raw));
+          return;
+        }
+        client.send(raw);
       });
     },
   );
@@ -320,8 +353,12 @@ try {
   page = agent.contexts()[0].pages()[0];
   assert.equal(await page.locator("#name").inputValue(), "你好，browser live");
   assert.equal(await page.evaluate(() => document.activeElement.tagName), "BUTTON");
-  const alternate = await agent.contexts()[0].newPage();
-  await alternate.goto(`${siteOrigin}/alternate`);
+  const alternateOpened = agent.contexts()[0].waitForEvent("page");
+  await page.evaluate((url) => {
+    window.open(url);
+  }, `${siteOrigin}/alternate`);
+  const alternate = await alternateOpened;
+  await alternate.waitForLoadState("domcontentloaded");
   const alternateSession = await alternate.context().newCDPSession(alternate);
   const { targetInfo: alternateTarget } =
     await alternateSession.send("Target.getTargetInfo");
@@ -338,8 +375,58 @@ try {
     { op: "access_confirm_stopped", executionId, automationStopped: true },
     true,
   );
-  await sessionAction("Take over browser");
+  await viewer.waitForFunction(
+    () => !document.querySelector('[data-action="acquire"]').disabled,
+  );
+  await viewer.evaluate(() => {
+    window.acquireOutcomes = [];
+    document
+      .querySelector("browser-viewer")
+      .addEventListener("browser-viewer-result", (event) =>
+        window.acquireOutcomes.push(event.detail),
+      );
+  });
+  rejectBoundAcquire = true;
+  await viewer.evaluate(
+    ({ targetId, origin }) =>
+      document.querySelector("browser-viewer").acquire({ targetId, origin }),
+    { targetId: alternateTarget.targetId, origin: siteOrigin },
+  );
+  await viewer.waitForFunction(() => window.acquireOutcomes.length > 0);
+  assert.equal(
+    await viewer.evaluate(() => window.acquireOutcomes[0].error),
+    "browser_human_operation_invalid",
+  );
+  const oldBoundaryStatus = await gateway.command(
+    { op: "takeover", executionId, action: { op: "status" } },
+    true,
+  );
+  assert.equal(oldBoundaryStatus.state, "automation");
+  const invalidBindings = await viewer.evaluate(() => {
+    const element = document.querySelector("browser-viewer");
+    return [
+      {},
+      { targetId: "missing" },
+      { origin: "https://example.com" },
+      { targetId: "missing", origin: "" },
+    ].map((binding) => {
+      try {
+        element.acquire(binding);
+        return undefined;
+      } catch (error) {
+        return error.message;
+      }
+    });
+  });
+  assert.deepEqual(invalidBindings, Array(4).fill("Invalid viewer target"));
+  const beforeBoundAcquire = acquireRequests;
+  await viewer.evaluate(
+    ({ targetId, origin }) =>
+      document.querySelector("browser-viewer").acquire({ targetId, origin }),
+    { targetId: alternateTarget.targetId, origin: siteOrigin },
+  );
   await viewer.getByText("You have control", { exact: true }).waitFor();
+  assert.equal(acquireRequests, beforeBoundAcquire + 1);
   await viewer.evaluate(({ viewerUrl }) => {
     const element = document.querySelector("browser-viewer");
     const url = new URL(viewerUrl);
@@ -355,6 +442,94 @@ try {
       document.querySelector(".viewport img").naturalWidth === 960 &&
       document.querySelector(".viewport img").naturalHeight === 640,
   );
+  await viewer.locator(".url").fill(`${siteOrigin}/alternate-close`);
+  await viewer.locator(".url").press("Enter");
+  await viewer.waitForFunction(() =>
+    document.querySelector(".url").value.endsWith("/alternate-close"),
+  );
+  let closeAlternateTimer;
+  try {
+    await Promise.race([
+      closeAlternateRequested.promise,
+      new Promise((_, reject) => {
+        closeAlternateTimer = setTimeout(
+          () => reject(Error("Alternate tab did not request its controlled close")),
+          5000,
+        );
+      }),
+    ]);
+    await viewer.waitForFunction(
+      () => !document.querySelector(".keyboard-capture").disabled,
+    );
+    await viewer.evaluate(() => {
+      const image = document.querySelector(".viewport img");
+      const descriptor = Object.getOwnPropertyDescriptor(
+        HTMLImageElement.prototype,
+        "src",
+      );
+      Object.defineProperty(image, "src", {
+        configurable: true,
+        get() {
+          return descriptor.get.call(this);
+        },
+        set(_value) {
+          window.staleImageArmed = true;
+        },
+      });
+    });
+    await sessionAction("Refresh image");
+    await viewer.waitForFunction(() => window.staleImageArmed === true);
+  } finally {
+    clearTimeout(closeAlternateTimer);
+    holdClosedTargetError = true;
+    closeAlternateGate.resolve();
+  }
+  await viewer.waitForFunction(
+    (closedId) => !document.querySelector(`.tabs button[data-target-id="${closedId}"]`),
+    alternateTarget.targetId,
+  );
+  assert.equal(await viewer.locator(".keyboard-capture").isDisabled(), true);
+  await viewer.evaluate(() => {
+    document.querySelector(".viewport img").dispatchEvent(new Event("load"));
+  });
+  assert.equal(await viewer.locator(".keyboard-capture").isDisabled(), true);
+  assert.equal(
+    await viewer.evaluate(
+      (targetId) =>
+        document.querySelector(".tabs button[aria-selected='true']")?.dataset
+          .targetId === targetId,
+      alternateTarget.targetId,
+    ),
+    false,
+  );
+  await viewer.evaluate(() => {
+    delete document.querySelector(".viewport img").src;
+  });
+  holdClosedTargetError = false;
+  closedTargetErrorGate.resolve();
+  await viewer.evaluate(({ viewerUrl }) => {
+    const element = document.querySelector("browser-viewer");
+    const url = new URL(viewerUrl);
+    element.connect({
+      endpoint: url.origin.replace(/^http/, "ws") + "/view/socket",
+      token: url.hash.slice(1),
+      viewport: { width: 960, height: 640 },
+    });
+  }, access);
+  await viewer.getByText("You have control", { exact: true }).waitFor();
+  assert.equal(await viewer.locator(".keyboard-capture").isDisabled(), true);
+  await viewer.locator(".keyboard-capture").evaluate((field) => {
+    field.value = "discarded";
+    field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+  const remainingTab = viewer.locator(".tabs button").first();
+  assert.equal(await remainingTab.isEnabled(), true);
+  await remainingTab.click();
+  await viewer.waitForFunction(
+    () =>
+      document.querySelector(".url").value.endsWith("/form") &&
+      !document.querySelector(".keyboard-capture").disabled,
+  );
   await sessionAction("Return to AI");
   await viewer
     .getByText("Control returned. Resume or reconnect your agent through the host.", {
@@ -366,11 +541,6 @@ try {
     .contexts()[0]
     .pages()
     .find((item) => item.url() === `${siteOrigin}/form`);
-  await agent
-    .contexts()[0]
-    .pages()
-    .find((item) => item.url() === `${siteOrigin}/alternate`)
-    .close();
   await viewer.evaluate(() =>
     document.querySelector("browser-viewer").setViewport("follow"),
   );
@@ -647,6 +817,8 @@ try {
         "remote Tab key",
         "handback",
         "resume the selected tab and resize after reconnect",
+        "invalid public acquire bindings stay local",
+        "closed bound target reconnect preserves tab selection",
         "revocation",
         "remote stop response before generation-bound connection close",
         "authentication method selection, cancellation, timeout, invalid locator",
@@ -658,6 +830,8 @@ try {
     }),
   );
 } finally {
+  closeAlternateGate.resolve();
+  closedTargetErrorGate.resolve();
   await agent?.close().catch(() => {});
   await viewerBrowser?.close();
   await gateway?.stop();

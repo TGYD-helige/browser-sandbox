@@ -102,7 +102,7 @@ test("a bound acquisition verifies its target and origin before stopping automat
     b.connect,
   );
   const request = {
-    op: "acquire",
+    op: "acquire_bound",
     actorId: "human",
     leaseId: "lease",
     automationStopped: true,
@@ -139,7 +139,7 @@ test("a bound target that changes after preflight leaves automation unleased", a
   );
   await assert.rejects(
     control.command({
-      op: "acquire",
+      op: "acquire_bound",
       actorId: "human",
       leaseId: "lease",
       automationStopped: true,
@@ -181,7 +181,7 @@ test("bound preflight preserves an asynchronous mutation failure", {
     },
   );
   const request = {
-    op: "acquire",
+    op: "acquire_bound",
     actorId: "human",
     leaseId: "lease",
     automationStopped: true,
@@ -554,7 +554,7 @@ for (const [op, fail] of [
       op,
       ...identity,
       epoch: lease?.epoch,
-      ...(op === "acquire" ? {} : { origin: "https://example.com" }),
+      origin: "https://example.com",
       url: "https://example.com/api/me",
     });
     await Promise.race([
