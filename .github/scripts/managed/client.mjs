@@ -82,7 +82,34 @@ async function page(cdp) {
   return { targetId, sessionId };
 }
 try {
-  if (process.argv[2] === "cleanup") {
+  if (process.argv[2] === "direct-cdp") {
+    const seen = new Set();
+    const endpoint = `ws://127.0.0.1:8080/chromium?token=${process.env.BROWSER_DIRECT_CDP_TOKEN}`;
+    for (let index = 0; index < 2; index++) {
+      const cdp = await connectCdp(endpoint);
+      try {
+        assert.match((await cdp.call("Browser.getVersion")).product, /Chrome/);
+        const current = await workers();
+        assert.equal(current.length, 1);
+        assert(!seen.has(current[0].Id), "Expected a fresh worker");
+        seen.add(current[0].Id);
+        const details = await api(`/containers/${current[0].Id}/json`);
+        assert(
+          !details.Config.Env.some((value) =>
+            value.startsWith("BROWSER_DIRECT_CDP_TOKEN="),
+          ),
+        );
+      } finally {
+        cdp.close();
+        await cdp.closed;
+      }
+      const deadline = Date.now() + 30000;
+      while ((await workers()).length) {
+        assert(Date.now() < deadline, "Direct CDP worker was not cleaned up");
+        await delay(25);
+      }
+    }
+  } else if (process.argv[2] === "cleanup") {
     const state = JSON.parse(await readFile(stateFile, "utf8"));
     for (const executionId of state.ids)
       await runtime.request({ op: "finalize", executionId });

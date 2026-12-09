@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import WebSocket, { WebSocketServer } from "ws";
+import { connectCdp } from "../dist/cdp.js";
 import { createController } from "../dist/controller.js";
 import { createExecutionJournal } from "../dist/execution-journal.js";
 
@@ -97,6 +98,95 @@ async function fixture(t, protocol = "browser-sandbox.worker/v2") {
 
 const fileUrl = (controller, endpoint) =>
   `${controller.origin + new URL(endpoint.wsEndpoint).pathname}/files/test`;
+
+test("a fixed CDP URL starts a new temporary worker for each connection", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t);
+  const upstream = new WebSocketServer({ server: f.worker });
+  upstream.on("connection", (socket) => {
+    socket.on("message", (raw) => {
+      const { id, method } = JSON.parse(String(raw));
+      socket.send(JSON.stringify({ id, result: { method } }));
+    });
+  });
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const token = randomBytes(32).toString("hex");
+  const controller = await f.start({ directCdpToken: token });
+  const endpoint = `${controller.origin.replace(/^http/, "ws")}/chromium`;
+  await assert.rejects(connectCdp(endpoint), /browser_cdp_connect_failed/);
+  await assert.rejects(
+    connectCdp(`${endpoint}?token=${"a".repeat(64)}`),
+    /browser_cdp_connect_failed/,
+  );
+  assert.equal(f.created, 0);
+  assert.equal(controller.bindings.size, 0);
+
+  const remove = f.backend.remove;
+  const finished = new Set();
+  const allRemoved = Promise.withResolvers();
+  f.backend.remove = async (worker) => {
+    await remove(worker);
+    finished.add(worker.executionId);
+    if (finished.size === 2) allRemoved.resolve();
+  };
+  const executionIds = [];
+  for (let index = 0; index < 2; index++) {
+    const cdp = await connectCdp(`${endpoint}?token=${token}`);
+    try {
+      assert.deepEqual(await cdp.call("Browser.getVersion"), {
+        method: "Browser.getVersion",
+      });
+      const worker = [...f.resources.values()].find(
+        ({ executionId }) => !executionIds.includes(executionId),
+      );
+      assert(worker);
+      assert.equal(worker.profileId, undefined);
+      executionIds.push(worker.executionId);
+    } finally {
+      cdp.close();
+      await cdp.closed;
+    }
+  }
+  assert.equal(f.created, 2);
+  await allRemoved.promise;
+  assert.equal(f.resources.size, 0);
+});
+
+test("closing a fixed CDP handshake cancels its pending worker", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t);
+  const creating = Promise.withResolvers();
+  const removed = Promise.withResolvers();
+  f.backend.create = async (_placement, signal) => {
+    creating.resolve();
+    await new Promise((resolve) =>
+      signal.addEventListener("abort", resolve, { once: true }),
+    );
+    signal.throwIfAborted();
+  };
+  const token = randomBytes(32).toString("hex");
+  const controller = await f.start({
+    directCdpToken: token,
+    maxWorkers: 1,
+    maxQueued: 0,
+    onWorkerEvent(event) {
+      if (event.type === "removed") removed.resolve();
+    },
+  });
+  const endpoint = `${controller.origin.replace(/^http/, "ws")}/chromium?token=${token}`;
+  const connection = new AbortController();
+  t.after(() => connection.abort());
+  const handshake = assert.rejects(connectCdp(endpoint, connection.signal));
+  await creating.promise;
+  await assert.rejects(connectCdp(endpoint), /browser_cdp_connect_failed/);
+  connection.abort();
+  await handshake;
+  await removed.promise;
+  assert.equal(controller.bindings.size, 0);
+  assert.equal(controller.capacity().workers, 0);
+});
 
 test("controller restart preserves worker binding, original endpoint and retained generation", async (t) => {
   const f = await fixture(t);

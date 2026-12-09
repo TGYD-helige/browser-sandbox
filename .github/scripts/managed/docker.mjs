@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -69,6 +69,8 @@ try {
     "-e",
     "BROWSER_CONTROLLER_ORIGIN=http://controller:8080",
     "-e",
+    `BROWSER_DIRECT_CDP_TOKEN=${randomBytes(32).toString("hex")}`,
+    "-e",
     "TIMEOUT=180000",
     image,
     "controller",
@@ -93,6 +95,13 @@ try {
     "cp",
     ".github/scripts/managed/client.mjs",
     `${controller}:/opt/browser-sandbox/managed-client.mjs`,
+  );
+  await docker(
+    "exec",
+    controller,
+    "node",
+    "/opt/browser-sandbox/managed-client.mjs",
+    "direct-cdp",
   );
   const output = await docker(
     "exec",

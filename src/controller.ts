@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, request as httpRequest, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -131,6 +131,8 @@ export interface ControllerOptions {
   controlPort?: number;
   controlHost?: string;
   publicOrigin?: string;
+  /** Enables direct CDP sessions at /chromium. Keep this credential out of worker environments. */
+  directCdpToken?: string;
   viewerOrigins?: string[];
   creationTimeoutMs?: number;
   maxWorkers?: number;
@@ -185,6 +187,13 @@ export async function createController(options: ControllerOptions) {
     creationTimeoutMs: options.creationTimeoutMs ?? 90000,
   };
   const admission = createWorkerAdmission(capacityLimits);
+  const directCdpToken = options.directCdpToken;
+  if (directCdpToken !== undefined && !/^[A-Za-z0-9_-]{32,256}$/.test(directCdpToken))
+    throw Error("browser_direct_cdp_token_invalid");
+  const directCdpDigest = directCdpToken
+    ? createHash("sha256").update(directCdpToken).digest()
+    : undefined;
+  const directCdpExecutions = new Set<string>();
   const maxExecutionMs = options.maxExecutionMs ?? 3600000;
   const idleRegistrationMs = options.idleRegistrationMs ?? 900000;
   const reconciliationMs = options.reconciliationMs ?? 1000;
@@ -1870,6 +1879,48 @@ export async function createController(options: ControllerOptions) {
     let grant: Access;
     try {
       if (await routeAgent(req, socket, head, forwarded)) return;
+      const direct = /^\/chromium\?token=([A-Za-z0-9_-]{32,256})$/.exec(req.url ?? "");
+      if (direct && !forwarded && directCdpDigest) {
+        const digest = createHash("sha256").update(direct[1]).digest();
+        if (!timingSafeEqual(digest, directCdpDigest) || !allowedOrigin(req))
+          throw Error("browser_access_denied");
+        if (
+          directCdpExecutions.size >=
+          capacityLimits.maxWorkers + capacityLimits.maxQueued
+        )
+          throw Error("browser_worker_capacity_exceeded");
+
+        const executionId = randomUUID();
+        directCdpExecutions.add(executionId);
+        // A WebSocket client waits for the upgrade response. Read EOF during startup.
+        socket.once("end", () => socket.destroy());
+        socket.resume();
+        // The connection owns its registration, including a disconnect during publication.
+        const registered = command(
+          { op: "register", executionId },
+          undefined,
+          AbortSignal.any([life.signal, AbortSignal.timeout(CONTROL_TIMEOUT_MS)]),
+        );
+        socket.once("close", () => {
+          void registered
+            .catch(() => {})
+            .then(async () => {
+              if (bindings.has(executionId))
+                await command(
+                  { op: "finalize", executionId },
+                  undefined,
+                  AbortSignal.timeout(executionRequestTimeout(false)),
+                );
+            })
+            .catch(() => {})
+            .finally(() => directCdpExecutions.delete(executionId));
+        });
+        const { wsEndpoint } = await registered;
+        life.signal.throwIfAborted();
+        const capability = new URL(wsEndpoint).pathname.split("/").at(-1);
+        req.url = `/execution/${capability}`;
+        if (ownership) req.executionId = executionId;
+      }
       if (req.url === "/view/socket" && allowedOrigin(req)) {
         if (closing) throw Error("browser_execution_revoked");
         if (waiting >= 64 || viewers.clients.size >= 64)
@@ -2819,8 +2870,9 @@ export async function createController(options: ControllerOptions) {
       )?.reason;
       if (!finalize) for (const binding of bindings.values()) binding.life.abort();
       for (const binding of bindings.values()) {
+        const preserve = !finalize && !directCdpExecutions.has(binding.executionId);
         try {
-          if (!finalize) {
+          if (preserve) {
             if (
               binding.creationFailure instanceof WorkerCleanupFailure ||
               binding.cleanupUnconfirmed
@@ -2842,7 +2894,7 @@ export async function createController(options: ControllerOptions) {
         } catch (error) {
           failure ??= error;
         } finally {
-          if (!finalize) {
+          if (preserve) {
             binding.storageDisconnect?.();
             binding.storageConnection?.close();
             closeWorkerChannel(binding.worker);
