@@ -98,6 +98,20 @@ async function fixture(t, protocol = "browser-sandbox.worker/v2") {
 const fileUrl = (controller, endpoint) =>
   `${controller.origin + new URL(endpoint.wsEndpoint).pathname}/files/test`;
 
+async function assertForbiddenCdp(endpoint) {
+  const client = new WebSocket(endpoint.wsEndpoint);
+  client.on("error", () => {});
+  try {
+    const [, response] = await once(client, "unexpected-response", {
+      signal: AbortSignal.timeout(5000),
+    });
+    response.resume();
+    assert.equal(response.statusCode, 403);
+  } finally {
+    client.terminate();
+  }
+}
+
 test("controller restart preserves worker binding, original endpoint and retained generation", async (t) => {
   const f = await fixture(t);
   const executionId = randomUUID();
@@ -137,7 +151,7 @@ test("an unused registration can start its first worker after the idle threshold
   assert.equal((await fetch(fileUrl(controller, endpoint))).status, 200);
   assert.equal(f.created, 1);
   await controller.command({ op: "finalize", executionId });
-  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
+  await assertForbiddenCdp(endpoint);
 });
 
 test("unused registrations are revoked at maximum lifetime without allocating workers", async (t) => {
@@ -152,7 +166,7 @@ test("unused registrations are revoked at maximum lifetime without allocating wo
   const endpoint = await controller.command({ op: "register", executionId });
   t.mock.timers.tick(1000);
   await controller.reconcile();
-  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
+  await assertForbiddenCdp(endpoint);
   assert.equal(f.created, 0);
   await assert.rejects(
     controller.command({ op: "register", executionId }),
@@ -1393,12 +1407,16 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
   t.mock.timers.tick(1);
   await controller.reconcile();
   assert.equal(f.resources.size, 0);
-  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
+  await assertForbiddenCdp(endpoint);
 
   const fresh = await controller.command({ op: "register", executionId: randomUUID() });
+  const freshAccepted = once(sockets, "connection");
   const reconnect = new WebSocket(fresh.wsEndpoint);
   t.after(() => reconnect.terminate());
-  await once(reconnect, "open");
+  const freshReady = once(reconnect, "message");
+  const [freshUpstream] = await freshAccepted;
+  freshUpstream.send("ready");
+  await freshReady;
   assert.equal(f.created, 2);
   assert.notEqual([...f.resources.values()][0].id, worker.id);
   reconnect.close();
