@@ -1,13 +1,29 @@
 import type { BrowserAuthPrompt, BrowserAuthResponse } from "../browser-auth.js";
 import type { SessionStatus } from "../session.js";
+import type { ViewerTargetBinding } from "../viewer-target.js";
+
+export type { ViewerTargetBinding } from "../viewer-target.js";
 
 export type ViewerViewport = "follow" | { width: number; height: number };
+
+// Standalone/embedded deployments require one runtime module; mirror the server check locally.
+function validViewerTarget(value: any): value is ViewerTargetBinding {
+  return (
+    !!value &&
+    typeof value.targetId === "string" &&
+    !!value.targetId &&
+    value.targetId.length <= 128 &&
+    typeof value.origin === "string" &&
+    !!value.origin
+  );
+}
 
 export interface ViewerConnection {
   endpoint: string;
   token: string;
   viewport?: ViewerViewport;
   autoAcquire?: boolean;
+  target?: ViewerTargetBinding;
   hideLifecycleControls?: boolean;
   readonlyAddressBar?: boolean;
 }
@@ -80,6 +96,7 @@ export class BrowserViewer extends HTMLElement {
   #human = false;
   #canAcquire = false;
   #autoAcquire = false;
+  #target: ViewerTargetBinding;
   #hideLifecycleControls = false;
   #readonlyAddressBar = false;
   #connected = false;
@@ -187,6 +204,8 @@ export class BrowserViewer extends HTMLElement {
         if (tab && !tab.disabled) {
           this.#queue = [];
           this.#frame = undefined;
+          this.#inputBlocked = true;
+          this.#elements.image.onload = null;
           this.#selectedTarget = tab.dataset.targetId;
           this.#send("selectTarget", { targetId: this.#selectedTarget });
           this.#markTab();
@@ -470,6 +489,7 @@ export class BrowserViewer extends HTMLElement {
     token,
     viewport = "follow",
     autoAcquire = this.hasAttribute("auto-acquire"),
+    target,
     hideLifecycleControls = this.hasAttribute("hide-lifecycle-controls"),
     readonlyAddressBar = this.hasAttribute("readonly-address-bar"),
   }: ViewerConnection) {
@@ -483,12 +503,15 @@ export class BrowserViewer extends HTMLElement {
       url.password
     )
       throw Error("Invalid viewer connection");
+    if (target !== undefined && !validViewerTarget(target))
+      throw Error("Invalid viewer target");
     if (token.includes(".")) {
       const [executionId, capability] = token.split(".");
       url.pathname = `/execution/${executionId}/view/socket`;
       token = capability;
     }
     this.#autoAcquire = autoAcquire;
+    this.#target = target;
     this.#hideLifecycleControls = hideLifecycleControls;
     this.#readonlyAddressBar = readonlyAddressBar;
     this.#update();
@@ -508,6 +531,7 @@ export class BrowserViewer extends HTMLElement {
       this.#connected = false;
       this.#human = false;
       this.#frame = undefined;
+      this.#inputBlocked = true;
       clearTimeout(this.#pending?.timer);
       this.#pending = undefined;
       this.#queue = [];
@@ -525,8 +549,15 @@ export class BrowserViewer extends HTMLElement {
     });
     socket.addEventListener("error", () => socket.close());
   }
-  acquire() {
-    if (this.#canAcquire && !this.#human) this.#send("acquire");
+  /** Acquire the selected tab, or require one verified target and origin for this call. */
+  acquire(binding?: ViewerTargetBinding) {
+    if (binding !== undefined && !validViewerTarget(binding))
+      throw Error("Invalid viewer target");
+    if (this.#canAcquire && !this.#human)
+      this.#send(
+        binding ? "acquire_bound" : "acquire",
+        binding ? { targetId: binding.targetId, origin: binding.origin } : {},
+      );
   }
   disconnect() {
     clearTimeout(this.#refreshTimer);
@@ -542,11 +573,12 @@ export class BrowserViewer extends HTMLElement {
     this.#documentId = undefined;
     this.#lastStatus = undefined;
     this.#canAcquire = false;
+    this.#target = undefined;
     this.#targets = [];
     this.#selectedTarget = "";
     this.#sentViewport = undefined;
     this.#canResize = false;
-    this.#inputBlocked = false;
+    this.#inputBlocked = true;
     if (this.#elements) {
       this.#renderAuth(undefined);
       this.#update();
@@ -876,8 +908,18 @@ export class BrowserViewer extends HTMLElement {
       }
     } else if (message.type === "targets") {
       this.#targets = message.targets;
-      if (!this.#targets.some((target) => target.targetId === this.#selectedTarget))
-        this.#selectedTarget = this.#targets[0]?.targetId ?? "";
+      const selected = this.#targets.some(
+        (target) => target.targetId === this.#selectedTarget,
+      )
+        ? this.#selectedTarget
+        : (this.#targets[0]?.targetId ?? "");
+      if (selected !== this.#selectedTarget) {
+        this.#frame = undefined;
+        this.#queue = [];
+        this.#inputBlocked = true;
+        this.#elements.image.onload = null;
+        this.#selectedTarget = selected;
+      }
       this.#elements.tabs.replaceChildren(
         ...this.#targets.map((target) => {
           const tab = document.createElement("button");
@@ -1003,13 +1045,14 @@ export class BrowserViewer extends HTMLElement {
       this.#autoAcquire &&
       this.#canAcquire &&
       !this.#pending &&
-      this.#targets.some(
-        ({ targetId, url }) =>
-          targetId === this.#selectedTarget && /^https?:/.test(url),
-      )
+      (this.#target ||
+        this.#targets.some(
+          ({ targetId, url }) =>
+            targetId === this.#selectedTarget && /^https?:/.test(url),
+        ))
     ) {
       this.#autoAcquire = false;
-      this.acquire();
+      this.acquire(this.#target);
     }
     this.#update();
     this.#flush();

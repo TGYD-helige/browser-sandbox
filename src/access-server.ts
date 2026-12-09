@@ -5,6 +5,8 @@ import type { AddressInfo } from "node:net";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
 import { attachCdpProxy } from "./cdp-proxy.js";
 import { createHttpHandler } from "./http-routes.js";
+import { MAX_OBSERVATION_TARGETS } from "./observation.js";
+import { validViewerTarget } from "./viewer-target.js";
 import {
   savedViewerReleaseIntent,
   validViewerReleaseIntent,
@@ -526,6 +528,7 @@ export async function createAccessServer({
       : undefined;
     grant.epoch = resumed?.epoch;
     let selected: string = resumed?.targetId;
+    let keepTarget = resumed?.bound === true;
     let generation: string = grant.entry.session.status(
       grant.entry.peers.size,
     ).generation;
@@ -617,19 +620,28 @@ export async function createAccessServer({
           lastTargets = encoded;
           send({ type: "targets", targets });
         }
-        if (!targets.some((target: any) => target.targetId === selected)) {
+        const pinned = human() && keepTarget;
+        let selectedListed = targets.some((target) => target.targetId === selected);
+        if (!pinned && !selectedListed) {
           selected = targets[0]?.targetId;
+          selectedListed = !!selected;
           stream?.abort();
           activeObservation = undefined;
+          outstanding = 0;
         }
         if (!selected) return;
         if (human()) {
           stream?.abort();
           activeObservation = undefined;
-          if (!interaction) {
+          // A full observation list can omit a live pinned target.
+          const checkUnlisted = pinned && targets.length === MAX_OBSERVATION_TARGETS;
+          if (!interaction && (selectedListed || checkUnlisted)) {
             busy = true;
             try {
               await frame();
+            } catch (error) {
+              if (selectedListed || errorCode(error) !== "browser_page_unavailable")
+                throw error;
             } finally {
               busy = false;
             }
@@ -696,6 +708,7 @@ export async function createAccessServer({
         await waitForControl(pollDone, opSignal);
         if (!resolve(grant.token, "view")) throw Error("browser_access_denied");
         let result: any = {};
+        let frameError: string | undefined;
         if (message.type === "authRespond") {
           if (!grant.control) throw Error("browser_control_denied");
           authentication.respond(grant.entry, message.requestId, message.response);
@@ -710,6 +723,7 @@ export async function createAccessServer({
             )
           )
             throw Error("browser_page_unavailable");
+          if (selected !== message.targetId) keepTarget = false;
           selected = message.targetId;
           stream?.abort();
           activeObservation = undefined;
@@ -747,17 +761,60 @@ export async function createAccessServer({
           if (human()) await frame(opSignal);
         } else {
           if (!grant.control) throw Error("browser_control_denied");
-          if (message.type === "acquire") {
-            result = await automationControl.run(grant.entry, opSignal, async () => {
-              await automationControl.pause(grant.entry, opSignal);
-              return control(
-                { op: "acquire", automationStopped: true, targetId: selected },
+          if (["acquire", "acquire_bound"].includes(message.type)) {
+            const bound =
+              message.type === "acquire_bound" ||
+              message.targetId !== undefined ||
+              message.origin !== undefined;
+            if (bound && !validViewerTarget(message))
+              throw Error("browser_takeover_request_invalid");
+            if (bound)
+              await control(
+                {
+                  op: "status_bound",
+                  targetId: message.targetId,
+                  origin: message.origin,
+                },
                 opSignal,
               );
+            result = await automationControl.run(grant.entry, opSignal, async () => {
+              const coordinated = await automationControl.pause(grant.entry, opSignal);
+              try {
+                return await control(
+                  {
+                    op: bound ? "acquire_bound" : "acquire",
+                    automationStopped: true,
+                    targetId: bound ? message.targetId : selected,
+                    origin: bound ? message.origin : undefined,
+                  },
+                  opSignal,
+                );
+              } catch (error) {
+                if (
+                  bound &&
+                  coordinated &&
+                  (grant.entry.takeover?.state ?? "automation") === "automation"
+                ) {
+                  const resumed = await automationControl
+                    .resume(grant.entry, opSignal)
+                    .catch((cause) => {
+                      throw Error("browser_automation_resume_failed", { cause });
+                    });
+                  if (!resumed) throw Error("browser_automation_resume_failed");
+                }
+                throw error;
+              }
             });
             selected = result.targetId;
+            keepTarget =
+              grant.entry.takeover?.resumeViewer(grant.actorId)?.bound === true;
             interaction = undefined;
-            await frame(opSignal);
+            try {
+              await frame(opSignal);
+            } catch (error) {
+              if (!keepTarget) throw error;
+              frameError = errorCode(error);
+            }
           } else if (message.type === "input") {
             if (
               !interaction ||
@@ -823,6 +880,7 @@ export async function createAccessServer({
                 opSignal,
               );
               grant.epoch = undefined;
+              keepTarget = false;
               interaction = undefined;
               activeObservation = undefined;
               let resumed = false;
@@ -839,6 +897,7 @@ export async function createAccessServer({
         delete publicResult.epoch;
         delete publicResult.leaseId;
         send({ type: "result", id: message.id, result: publicResult });
+        if (frameError) send({ type: "error", error: frameError });
       } catch (error) {
         send({ type: "error", id: message.id, error: errorCode(error) });
       } finally {

@@ -377,6 +377,7 @@ test("reconciliation cannot replace a worker channel while host finalization is 
           session: { state: "unused", connectedClients: 0 },
           takeover: "automation",
           pendingAuth: 0,
+          controlPending: false,
         };
       finalizing = true;
       entered.resolve();

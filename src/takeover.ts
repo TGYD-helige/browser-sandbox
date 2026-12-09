@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { connectCdp } from "./cdp.js";
 import { readBrowserJson } from "./readback.js";
+import { validViewerTarget } from "./viewer-target.js";
 
 export type ControlState = "automation" | "stopping" | "human" | "uncertain";
 
@@ -14,6 +15,7 @@ export class Takeover {
   private uncertainReason?: "expired" | "stopped" | "stop" | "mutation";
   private origin?: string;
   private targetId?: string;
+  private bound = false;
   private lastRelease?: {
     actorId: string;
     leaseId: string;
@@ -82,7 +84,7 @@ export class Takeover {
   resumeViewer(actorId: string) {
     this.expireLease();
     if (this.state === "human" && actorId === this.actorId && actorId === this.leaseId)
-      return { epoch: this.epoch, targetId: this.targetId };
+      return { epoch: this.epoch, targetId: this.targetId, bound: this.bound };
   }
 
   assertHostReleaseAllowed() {
@@ -107,6 +109,7 @@ export class Takeover {
     this.frame = undefined;
     this.targetId = undefined;
     this.origin = undefined;
+    this.bound = false;
   }
 
   heldBy(actorId: string, leaseId: string, epoch?: string) {
@@ -120,6 +123,12 @@ export class Takeover {
   }
 
   async command(request: any, signal?: AbortSignal) {
+    const bound = request.op === "acquire_bound";
+    const boundStatus = request.op === "status_bound";
+    if (bound || boundStatus) {
+      if (!validViewerTarget(request)) throw Error("browser_takeover_request_invalid");
+      request = { ...request, op: bound ? "acquire" : "status" };
+    }
     if (request.op === "readback") {
       if (this.state !== "automation") throw Error("browser_control_busy");
       this.state = "stopping";
@@ -169,7 +178,9 @@ export class Takeover {
         (typeof targetId !== "string" || !targetId || targetId.length > 128)
       )
         throw Error("browser_page_unavailable");
-      const page = await this.page(signal, targetId);
+      const page = boundStatus
+        ? await this.verifiedPage(targetId, request.origin, signal)
+        : await this.page(signal, targetId);
       this.expireLease();
       return {
         state: this.state,
@@ -193,9 +204,28 @@ export class Takeover {
       )
         throw Error("browser_takeover_request_invalid");
       const same = request.actorId === this.actorId && request.leaseId === this.leaseId;
-      if (this.state === "human" && same && Date.now() < this.expiresAt) {
-        const page = await this.page(signal);
+      if (
+        this.state === "human" &&
+        same &&
+        Date.now() < this.expiresAt &&
+        (!bound || request.targetId === this.targetId)
+      ) {
+        const epoch = this.epoch;
+        const page = bound
+          ? await this.verifiedPage(request.targetId, request.origin, signal)
+          : await this.page(signal);
         this.checkMutation();
+        if (bound) {
+          signal?.throwIfAborted();
+          if (!this.heldBy(request.actorId, request.leaseId, epoch))
+            throw Error(
+              this.uncertainReason === "expired"
+                ? "browser_control_expired"
+                : "browser_control_stale",
+            );
+          if (page.origin !== this.origin) throw Error("browser_origin_mismatch");
+          this.bound = true;
+        }
         return {
           state: this.state,
           epoch: this.epoch,
@@ -203,15 +233,21 @@ export class Takeover {
           ...page,
         };
       }
-      if (
+      const busy = () =>
         this.state !== "automation" &&
         !(
           this.state !== "stopping" &&
           (Date.now() >= this.expiresAt ||
             (request.replaceExisting === true && request.actorId === this.actorId))
-        )
-      )
-        throw Error("browser_control_busy");
+        );
+      if (busy()) throw Error("browser_control_busy");
+      if (bound) {
+        await this.verifiedPage(request.targetId, request.origin, signal);
+        signal?.throwIfAborted();
+        this.checkMutation();
+      }
+      if (busy()) throw Error("browser_control_busy");
+      const previous = this.state;
       this.uncertainReason = undefined;
       this.actorId = request.actorId;
       this.leaseId = request.leaseId;
@@ -221,13 +257,16 @@ export class Takeover {
       let stopped = false;
       try {
         await this.stopAutomation();
-        await this.stopTargets(signal);
+        await this.stopTargets(signal, bound ? request.targetId : undefined);
         stopped = true;
-        const page = await this.page(signal, request.targetId ?? this.targetId);
+        const page = bound
+          ? await this.verifiedPage(request.targetId, request.origin, signal)
+          : await this.page(signal, request.targetId ?? this.targetId);
         signal?.throwIfAborted();
         this.checkMutation();
         this.origin = page.origin;
         this.targetId = page.targetId;
+        this.bound = bound;
         this.expiresAt = Date.now() + 10 * 60_000;
         this.frame = undefined;
         this.state = "human";
@@ -238,6 +277,20 @@ export class Takeover {
           ...page,
         };
       } catch (error) {
+        if (
+          bound &&
+          stopped &&
+          previous === "automation" &&
+          error instanceof Error &&
+          ["browser_page_unavailable", "browser_origin_mismatch"].includes(
+            error.message,
+          )
+        ) {
+          this.checkMutation();
+          this.uncertainReason = undefined;
+          this.state = "automation";
+          throw error;
+        }
         this.checkMutation();
         this.uncertainReason = stopped ? "stopped" : "stop";
         this.state = "uncertain";
@@ -378,6 +431,9 @@ export class Takeover {
       if (!target || !/^https?:/.test(target.url))
         throw Error("browser_page_unavailable");
       const origin = new URL(target.url).origin;
+      // Selecting another tab for an interactive frame explicitly ends the lease pin.
+      if (request.op === "frame" && target.targetId !== this.targetId)
+        this.bound = false;
       if (
         request.op !== "frame" &&
         (request.targetId !== target.targetId || request.origin !== origin)
@@ -562,6 +618,15 @@ export class Takeover {
       cdp.close();
     }
   }
+  private async verifiedPage(
+    targetId: string | undefined,
+    origin: string,
+    signal?: AbortSignal,
+  ) {
+    const page = await this.page(signal, targetId);
+    if (page.origin !== origin) throw Error("browser_origin_mismatch");
+    return page;
+  }
   private async page(signal?: AbortSignal, targetId = this.targetId) {
     const cdp = await this.connect(this.endpoint, signal);
     try {
@@ -579,20 +644,32 @@ export class Takeover {
       cdp.close();
     }
   }
-  private async stopTargets(signal?: AbortSignal) {
+  private async stopTargets(signal?: AbortSignal, boundTargetId?: string) {
     const cdp = await this.connect(this.endpoint, signal);
     try {
       const { targetInfos } = await cdp.call("Target.getTargets");
       for (const target of targetInfos.filter((item: any) => item.type === "page")) {
-        const { sessionId } = await cdp.call("Target.attachToTarget", {
-          targetId: target.targetId,
-          flatten: true,
-        });
         try {
-          await cdp.call("Runtime.terminateExecution", {}, sessionId);
-          await cdp.call("Page.stopLoading", {}, sessionId);
-        } finally {
-          await cdp.call("Target.detachFromTarget", { sessionId });
+          const { sessionId } = await cdp.call("Target.attachToTarget", {
+            targetId: target.targetId,
+            flatten: true,
+          });
+          try {
+            await cdp.call("Runtime.terminateExecution", {}, sessionId);
+            await cdp.call("Page.stopLoading", {}, sessionId);
+          } finally {
+            await cdp.call("Target.detachFromTarget", { sessionId });
+          }
+        } catch (error) {
+          if (
+            target.targetId !== boundTargetId ||
+            !(error instanceof Error) ||
+            error.message !== "browser_cdp_operation_failed"
+          )
+            throw error;
+          // The binding check will report a closed tab after the other pages stop.
+          const { targetInfos: current } = await cdp.call("Target.getTargets");
+          if (current.some((item: any) => item.targetId === boundTargetId)) throw error;
         }
       }
     } finally {

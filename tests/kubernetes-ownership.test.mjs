@@ -1400,6 +1400,7 @@ test("a stale orphan discovery after another owner finished does not reclaim twi
               session: { state: "unused", connectedClients: 0 },
               takeover: "automation",
               pendingAuth: 0,
+              controlPending: false,
             }
           : { stopped: true, used: false };
       },
