@@ -125,7 +125,20 @@ test("a bound acquisition verifies its target and origin before stopping automat
   assert.equal(lease.targetId, "page");
   assert.equal(lease.origin, "https://example.com");
   assert.equal(stops, 1);
-  assert.equal((await control.command(request)).epoch, lease.epoch);
+  const retry = await control.command(request);
+  assert.equal(retry.epoch, lease.epoch);
+  assert.equal(retry.expiresAt, lease.expiresAt);
+  b.navigate("https://other.example/login");
+  await assert.rejects(
+    control.command({ ...request, origin: "https://other.example" }),
+    /browser_origin_mismatch/,
+  );
+  b.navigate("https://example.com/login");
+  assert.equal(
+    (await control.command({ ...request, op: "renew", epoch: lease.epoch })).origin,
+    lease.origin,
+  );
+  assert.equal(stops, 1);
 });
 
 test("a bound target that changes after preflight leaves automation unleased", async () => {
@@ -320,48 +333,53 @@ test("lease expiry fences input and replacement requires another confirmed autom
   await assert.rejects(control.command({ ...identity, op: "renew" }), /control_stale/);
 });
 
-test("renewal preserves the lease deadline when it expires during the page lookup", {
-  timeout: 3000,
-}, async (t) => {
-  const b = browser();
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
-  const entered = Promise.withResolvers();
-  const reply = Promise.withResolvers();
-  t.after(reply.resolve);
-  let renewing = false;
-  const control = new Takeover(
-    "ws://unused",
-    async () => {},
-    async () => {
-      const cdp = await b.connect();
-      return {
-        ...cdp,
-        async call(method, params) {
-          if (renewing && method === "Target.getTargets") {
-            entered.resolve();
-            await reply.promise;
-          }
-          return cdp.call(method, params);
-        },
-      };
-    },
-  );
-  const grant = { actorId: "human", leaseId: "lease", automationStopped: true };
-  const lease = await control.command({ ...grant, op: "acquire" });
-  renewing = true;
-  const identity = { ...grant, epoch: lease.epoch };
-  const renewal = control.command({ ...identity, op: "renew" });
-  const rejected = assert.rejects(renewal, /browser_control_expired/);
-  await entered.promise;
-  now = lease.expiresAt;
-  assert.equal(control.heldBy(grant.actorId, grant.leaseId, lease.epoch), false);
-  reply.resolve();
-  await rejected;
-  assert.equal(control.leaseExpiresAt, lease.expiresAt);
-  const next = await control.command({ ...grant, actorId: "next", op: "acquire" });
-  assert.equal(next.state, "human");
-});
+for (const op of ["renew", "acquire_bound"])
+  test(`${op} preserves the lease deadline when it expires during the page lookup`, {
+    timeout: 3000,
+  }, async (t) => {
+    const b = browser();
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const entered = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    t.after(reply.resolve);
+    let checking = false;
+    const control = new Takeover(
+      "ws://unused",
+      async () => {},
+      async () => {
+        const cdp = await b.connect();
+        return {
+          ...cdp,
+          async call(method, params) {
+            if (checking && method === "Target.getTargets") {
+              entered.resolve();
+              await reply.promise;
+            }
+            return cdp.call(method, params);
+          },
+        };
+      },
+    );
+    const grant = { actorId: "human", leaseId: "lease", automationStopped: true };
+    const lease = await control.command({ ...grant, op: "acquire" });
+    checking = true;
+    const identity = { ...grant, epoch: lease.epoch };
+    const pending = control.command({
+      ...identity,
+      op,
+      targetId: "page",
+      origin: "https://example.com",
+    });
+    const rejected = assert.rejects(pending, /browser_control_expired/);
+    await entered.promise;
+    now = lease.expiresAt;
+    reply.resolve();
+    await rejected;
+    assert.equal(control.leaseExpiresAt, lease.expiresAt);
+    const next = await control.command({ ...grant, actorId: "next", op: "acquire" });
+    assert.equal(next.state, "human");
+  });
 
 test("host release recovers an expired lease and keeps an unconfirmed stop fenced", async (t) => {
   const b = browser();

@@ -51,13 +51,15 @@ export function createAutomationControl(
     canPause: (entry: Execution) =>
       !isTransitioning(entry) && (available(entry) || confirmed(entry)),
     async pause(entry: Execution, signal: AbortSignal) {
-      if (available(entry)) await automation.pause(entry.executionId, signal);
+      const coordinated = available(entry);
+      if (coordinated) await automation.pause(entry.executionId, signal);
       else {
         const stopped = confirmed(entry);
         confirmations.delete(entry);
         if (!stopped) throw Error("browser_automation_stop_required");
       }
       signal.throwIfAborted();
+      return coordinated;
     },
     async resume(entry: Execution, signal: AbortSignal) {
       if (!available(entry)) return false;

@@ -210,11 +210,22 @@ export class Takeover {
         Date.now() < this.expiresAt &&
         (!bound || request.targetId === this.targetId)
       ) {
+        const epoch = this.epoch;
         const page = bound
           ? await this.verifiedPage(request.targetId, request.origin, signal)
           : await this.page(signal);
         this.checkMutation();
-        if (bound) this.bound = true;
+        if (bound) {
+          signal?.throwIfAborted();
+          if (!this.heldBy(request.actorId, request.leaseId, epoch))
+            throw Error(
+              this.uncertainReason === "expired"
+                ? "browser_control_expired"
+                : "browser_control_stale",
+            );
+          if (page.origin !== this.origin) throw Error("browser_origin_mismatch");
+          this.bound = true;
+        }
         return {
           state: this.state,
           epoch: this.epoch,

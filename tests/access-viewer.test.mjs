@@ -698,19 +698,20 @@ test("bound viewer acquisition rejects a closed or navigated tab before pausing"
   assert.equal(pauses, 1);
 });
 
-for (const resumeFails of [false, true])
-  test(`bound viewer acquisition ${resumeFails ? "reports failed" : "resumes"} automation recovery when its target closes during pause`, async (t) => {
+for (const recovery of ["resumed", "throws", "unavailable"])
+  test(`bound viewer acquisition after target closure during pause: coordinator ${recovery}`, async (t) => {
     let pauses = 0,
       resumes = 0;
     const f = await fixture(t, {
       automation: {
+        available: () => recovery !== "unavailable" || pauses === 0,
         async pause() {
           pauses++;
           f.removeTarget("second");
         },
         async resume() {
           resumes++;
-          if (resumeFails) throw Error("coordinator unavailable");
+          if (recovery === "throws") throw Error("coordinator unavailable");
         },
       },
     });
@@ -730,10 +731,12 @@ for (const resumeFails of [false, true])
     });
     assert.equal(
       acquired.error,
-      resumeFails ? "browser_automation_resume_failed" : "browser_page_unavailable",
+      recovery === "resumed"
+        ? "browser_page_unavailable"
+        : "browser_automation_resume_failed",
     );
     assert.equal(pauses, 1);
-    assert.equal(resumes, 1);
+    assert.equal(resumes, recovery === "unavailable" ? 0 : 1);
     const status = await f.host({
       op: "takeover",
       executionId: f.executionId,
@@ -743,7 +746,9 @@ for (const resumeFails of [false, true])
   });
 
 for (const targetClosed of [true, false])
-  test(`bound acquire ${targetClosed ? "recovers a closed target" : "keeps an uncertain stop fenced"} during attachment`, async (t) => {
+  test(`bound acquire ${targetClosed ? "recovers a closed target" : "keeps an uncertain stop fenced"} during attachment`, {
+    timeout: 5000,
+  }, async (t) => {
     let resumes = 0;
     const f = await fixture(t, {
       automation: {
@@ -769,7 +774,14 @@ for (const targetClosed of [true, false])
       targetId: "second",
       origin: "https://second.example",
     });
-    await attachment.entered;
+    await Promise.race([
+      attachment.entered,
+      acquiring.then((result) =>
+        assert.fail(
+          `Acquire completed before attachment: ${result.error ?? result.type}`,
+        ),
+      ),
+    ]);
     if (targetClosed) f.removeTarget("second");
     attachment.release("reject");
 
@@ -811,9 +823,10 @@ test("a bound viewer reports a committed acquisition even if its first frame fai
   });
   assert.equal(acquired.type, "result");
   assert.equal(acquired.result.targetId, "second");
-  await view.wait(
+  const frameError = await view.wait(
     (message) => message.error === "browser_page_unavailable" && !message.id,
   );
+  assert.ok(view.messages.indexOf(acquired) < view.messages.indexOf(frameError));
   await view.wait((message) => message.leasedByYou === true);
 });
 

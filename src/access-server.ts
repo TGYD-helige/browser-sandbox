@@ -778,7 +778,7 @@ export async function createAccessServer({
                 opSignal,
               );
             result = await automationControl.run(grant.entry, opSignal, async () => {
-              await automationControl.pause(grant.entry, opSignal);
+              const coordinated = await automationControl.pause(grant.entry, opSignal);
               try {
                 return await control(
                   {
@@ -792,15 +792,15 @@ export async function createAccessServer({
               } catch (error) {
                 if (
                   bound &&
+                  coordinated &&
                   (grant.entry.takeover?.state ?? "automation") === "automation"
                 ) {
-                  try {
-                    await automationControl.resume(grant.entry, opSignal);
-                  } catch (resumeError) {
-                    throw Error("browser_automation_resume_failed", {
-                      cause: resumeError,
+                  const resumed = await automationControl
+                    .resume(grant.entry, opSignal)
+                    .catch((cause) => {
+                      throw Error("browser_automation_resume_failed", { cause });
                     });
-                  }
+                  if (!resumed) throw Error("browser_automation_resume_failed");
                 }
                 throw error;
               }
