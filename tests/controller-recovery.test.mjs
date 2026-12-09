@@ -114,7 +114,12 @@ for (const requiresToken of [false, true])
     t.after(() => new Promise((resolve) => upstream.close(resolve)));
     const token = requiresToken ? randomBytes(32).toString("hex") : undefined;
     const controller = await f.start({ directCdpToken: token });
-    const endpoint = `${controller.origin.replace(/^http/, "ws")}/chromium`;
+    const endpoint = controller.origin.replace(/^http/, "ws");
+    assert.equal((await fetch(controller.origin)).status, 403);
+    await assert.rejects(
+      connectCdp(`${endpoint}/chromium${token ? `?token=${token}` : ""}`),
+      /browser_cdp_connect_failed/,
+    );
     if (requiresToken) {
       await assert.rejects(connectCdp(endpoint), /browser_cdp_connect_failed/);
       await assert.rejects(
@@ -178,7 +183,7 @@ test("closing a fixed CDP handshake cancels its pending worker", {
       if (event.type === "removed") removed.resolve();
     },
   });
-  const endpoint = `${controller.origin.replace(/^http/, "ws")}/chromium?token=${token}`;
+  const endpoint = `${controller.origin.replace(/^http/, "ws")}?token=${token}`;
   const connection = new AbortController();
   t.after(() => connection.abort());
   const handshake = assert.rejects(connectCdp(endpoint, connection.signal));

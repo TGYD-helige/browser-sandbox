@@ -85,7 +85,7 @@ try {
   if (process.argv[2] === "direct-cdp") {
     const seen = new Set();
     const token = process.env.BROWSER_DIRECT_CDP_TOKEN;
-    const endpoint = `ws://127.0.0.1:8080/chromium${token ? `?token=${token}` : ""}`;
+    const endpoint = `ws://127.0.0.1:8080${token ? `?token=${token}` : ""}`;
     for (let index = 0; index < 2; index++) {
       const cdp = await connectCdp(endpoint);
       try {

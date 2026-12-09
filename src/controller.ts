@@ -131,7 +131,7 @@ export interface ControllerOptions {
   controlPort?: number;
   controlHost?: string;
   publicOrigin?: string;
-  /** Optional credential for direct CDP sessions at /chromium. */
+  /** Optional credential for direct CDP sessions at the controller root. */
   directCdpToken?: string;
   viewerOrigins?: string[];
   creationTimeoutMs?: number;
@@ -1879,9 +1879,7 @@ export async function createController(options: ControllerOptions) {
     let grant: Access;
     try {
       if (await routeAgent(req, socket, head, forwarded)) return;
-      const direct = /^\/chromium(?:\?token=([A-Za-z0-9_-]{32,256}))?$/.exec(
-        req.url ?? "",
-      );
+      const direct = /^\/(?:\?token=([A-Za-z0-9_-]{32,256}))?$/.exec(req.url ?? "");
       if (direct && !forwarded) {
         if (!allowedOrigin(req)) throw Error("browser_access_denied");
         if (directCdpDigest) {
