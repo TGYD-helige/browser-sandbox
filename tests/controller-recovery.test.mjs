@@ -1368,15 +1368,24 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
     idleRegistrationMs: 100,
     reconciliationMs: 60000,
   });
+  async function connect(endpoint) {
+    const signal = AbortSignal.timeout(5000);
+    const accepted = once(sockets, "connection", { signal }).then(([upstream]) => {
+      upstream.send("ready");
+      return upstream;
+    });
+    const client = new WebSocket(endpoint.wsEndpoint);
+    client.on("error", () => {});
+    t.after(() => client.terminate());
+    const [upstream] = await Promise.all([
+      accepted,
+      once(client, "message", { signal }),
+    ]);
+    return { client, upstream };
+  }
   const executionId = randomUUID();
   const endpoint = await controller.command({ op: "register", executionId });
-  const accepted = once(sockets, "connection");
-  const client = new WebSocket(endpoint.wsEndpoint);
-  t.after(() => client.terminate());
-  const ready = once(client, "message");
-  const [upstream] = await accepted;
-  upstream.send("ready");
-  await ready;
+  const { client, upstream } = await connect(endpoint);
   const worker = [...f.resources.values()][0];
   const request = worker.runtime.request;
   worker.runtime.request = async (input) => {
@@ -1396,7 +1405,11 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
   t.mock.timers.tick(150);
   await controller.reconcile();
   assert.equal(f.resources.size, 1);
-  const closed = Promise.all([once(client, "close"), once(upstream, "close")]);
+  const signal = AbortSignal.timeout(5000);
+  const closed = Promise.all([
+    once(client, "close", { signal }),
+    once(upstream, "close", { signal }),
+  ]);
   client.close();
   await closed;
   await controller.reconcile();
@@ -1410,17 +1423,12 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
   await assertForbiddenCdp(endpoint);
 
   const fresh = await controller.command({ op: "register", executionId: randomUUID() });
-  const freshAccepted = once(sockets, "connection");
-  const reconnect = new WebSocket(fresh.wsEndpoint);
-  t.after(() => reconnect.terminate());
-  const freshReady = once(reconnect, "message");
-  const [freshUpstream] = await freshAccepted;
-  freshUpstream.send("ready");
-  await freshReady;
+  const { client: reconnect } = await connect(fresh);
   assert.equal(f.created, 2);
   assert.notEqual([...f.resources.values()][0].id, worker.id);
+  const completed = once(reconnect, "close", { signal: AbortSignal.timeout(5000) });
   reconnect.close();
-  await once(reconnect, "close");
+  await completed;
 });
 
 test("a seeded legacy blocked temporary binding resumes automatic recovery", async (t) => {
