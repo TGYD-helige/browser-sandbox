@@ -176,6 +176,10 @@ try {
     await finish(current);
     report.idleBlockers = true;
 
+    const unused = await sessions.open();
+    const delayed = { handle: unused, cdp: undefined };
+    active.set(unused.executionId, delayed);
+    const idleAt = Date.now() + limits.idleRegistrationMs;
     const occupied = [];
     for (let index = 0; index < limits.maxWorkers; index++) {
       const item = await open();
@@ -213,14 +217,24 @@ try {
     assert.equal((await status()).workers, limits.maxWorkers);
     await queued.finalize();
     active.delete(queued.executionId);
+
+    // The retained worker was registered after the unused execution. A second
+    // observation proves an entire pass began after the idle threshold.
+    const retainedStatus = () => status(occupied[0].handle.executionId);
+    const observed = await wait(
+      "No idle reconciliation check after the unused registration reached its threshold",
+      retainedStatus,
+      (value) => value.execution.checkedAt >= idleAt,
+      limits.idleRegistrationMs + 20000,
+    );
+    await wait(
+      "No subsequent idle reconciliation pass",
+      retainedStatus,
+      (value) => value.execution.checkedAt > observed.execution.checkedAt,
+    );
     for (const item of occupied) await finish(item);
     report.queueOverflowAndDisconnect = true;
 
-    const unused = await sessions.open();
-    const delayed = { handle: unused, cdp: undefined };
-    active.set(unused.executionId, delayed);
-    // Allow at least one default reconciliation interval after the idle threshold.
-    await delay(limits.idleRegistrationMs + 2000);
     const beforeFirstUse = await status(unused.executionId);
     assert.equal(beforeFirstUse.execution.phase, "registered");
     assert.equal(beforeFirstUse.workers, 0);

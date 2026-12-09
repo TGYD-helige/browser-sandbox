@@ -140,7 +140,7 @@ test("an unused registration can start its first worker after the idle threshold
   assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
 });
 
-test("unused registrations expire at maximum lifetime without allocating workers", async (t) => {
+test("unused registrations are revoked at maximum lifetime without allocating workers", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);
   const controller = await f.start({
@@ -149,9 +149,10 @@ test("unused registrations expire at maximum lifetime without allocating workers
     reconciliationMs: 60000,
   });
   const executionId = randomUUID();
-  await controller.command({ op: "register", executionId });
+  const endpoint = await controller.command({ op: "register", executionId });
   t.mock.timers.tick(1000);
   await controller.reconcile();
+  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
   assert.equal(f.created, 0);
   await assert.rejects(
     controller.command({ op: "register", executionId }),
@@ -1392,6 +1393,16 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
   t.mock.timers.tick(1);
   await controller.reconcile();
   assert.equal(f.resources.size, 0);
+  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 403);
+
+  const fresh = await controller.command({ op: "register", executionId: randomUUID() });
+  const reconnect = new WebSocket(fresh.wsEndpoint);
+  t.after(() => reconnect.terminate());
+  await once(reconnect, "open");
+  assert.equal(f.created, 2);
+  assert.notEqual([...f.resources.values()][0].id, worker.id);
+  reconnect.close();
+  await once(reconnect, "close");
 });
 
 test("a seeded legacy blocked temporary binding resumes automatic recovery", async (t) => {

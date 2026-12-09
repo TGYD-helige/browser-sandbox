@@ -22,7 +22,7 @@ Creation is shared by clients waiting for the same execution. Disconnecting the 
 
 ## Reclamation and failure recovery
 
-An unused registration stays available for its first connection until the host finishes the execution or the maximum registration lifetime expires. If an idle worker is finalized, the execution ends and its endpoint is revoked. To start a browser for a new execution, register a fresh execution ID.
+An unused registration stays available for its first connection until the host finishes it or reconciliation finalizes it at the maximum registration lifetime. If an idle worker is finalized, the execution ends and its endpoint is revoked. To start a browser for a new execution, register a fresh execution ID.
 
 The controller reads the worker's session, connected-client count, takeover state and pending sign-in count. Clients, unexpired retention, human/uncertain takeover and pending sign-in keep a worker alive. Failed or unsupported status is unknown state and does not authorize idle deletion. Closing a CDP or viewer tunnel starts a fresh inactivity window. Before finalization, the worker rechecks idle eligibility and the expected browser generation atomically. A renewal between the controller's preflight and this check prevents reclamation. Maximum execution lifetime uses normal finalization even when the execution remains retained; it never bypasses required save confirmation.
 
