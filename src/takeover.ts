@@ -214,7 +214,7 @@ export class Takeover {
           ? await this.verifiedPage(request.targetId, request.origin, signal)
           : await this.page(signal);
         this.checkMutation();
-        this.bound = bound;
+        if (bound) this.bound = true;
         return {
           state: this.state,
           epoch: this.epoch,
@@ -246,7 +246,7 @@ export class Takeover {
       let stopped = false;
       try {
         await this.stopAutomation();
-        await this.stopTargets(signal);
+        await this.stopTargets(signal, bound ? request.targetId : undefined);
         stopped = true;
         const page = bound
           ? await this.verifiedPage(request.targetId, request.origin, signal)
@@ -633,20 +633,32 @@ export class Takeover {
       cdp.close();
     }
   }
-  private async stopTargets(signal?: AbortSignal) {
+  private async stopTargets(signal?: AbortSignal, boundTargetId?: string) {
     const cdp = await this.connect(this.endpoint, signal);
     try {
       const { targetInfos } = await cdp.call("Target.getTargets");
       for (const target of targetInfos.filter((item: any) => item.type === "page")) {
-        const { sessionId } = await cdp.call("Target.attachToTarget", {
-          targetId: target.targetId,
-          flatten: true,
-        });
         try {
-          await cdp.call("Runtime.terminateExecution", {}, sessionId);
-          await cdp.call("Page.stopLoading", {}, sessionId);
-        } finally {
-          await cdp.call("Target.detachFromTarget", { sessionId });
+          const { sessionId } = await cdp.call("Target.attachToTarget", {
+            targetId: target.targetId,
+            flatten: true,
+          });
+          try {
+            await cdp.call("Runtime.terminateExecution", {}, sessionId);
+            await cdp.call("Page.stopLoading", {}, sessionId);
+          } finally {
+            await cdp.call("Target.detachFromTarget", { sessionId });
+          }
+        } catch (error) {
+          if (
+            target.targetId !== boundTargetId ||
+            !(error instanceof Error) ||
+            error.message !== "browser_cdp_operation_failed"
+          )
+            throw error;
+          // The binding check will report a closed tab after the other pages stop.
+          const { targetInfos: current } = await cdp.call("Target.getTargets");
+          if (current.some((item: any) => item.targetId === boundTargetId)) throw error;
         }
       }
     } finally {

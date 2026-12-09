@@ -43,7 +43,11 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
         await targetRead.gate.promise;
         if (socket.readyState !== WebSocket.OPEN) return;
       }
-      if (request.method === blockedCommand?.method) {
+      if (
+        request.method === blockedCommand?.method &&
+        (!blockedCommand.targetId ||
+          request.params?.targetId === blockedCommand.targetId)
+      ) {
         blockedCommand.entered.resolve(socket);
         const outcome = await blockedCommand.gate.promise;
         if (outcome === "reject") {
@@ -348,10 +352,10 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
       for (const socket of upstream.clients) socket.terminate();
     },
     executionId,
-    blockBrowserCommand(method) {
+    blockBrowserCommand(method, targetId) {
       const entered = Promise.withResolvers();
       const gate = Promise.withResolvers();
-      blockedCommand = { method, entered, gate };
+      blockedCommand = { method, targetId, entered, gate };
       return { entered: entered.promise, release: gate.resolve };
     },
     blockTargetReads({ firstOnly = false } = {}) {

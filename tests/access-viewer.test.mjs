@@ -726,6 +726,81 @@ for (const resumeFails of [false, true])
     assert.equal(status.state, "automation");
   });
 
+for (const targetClosed of [true, false])
+  test(`bound acquire ${targetClosed ? "recovers a closed target" : "keeps an uncertain stop fenced"} during attachment`, async (t) => {
+    let resumes = 0;
+    const f = await fixture(t, {
+      automation: {
+        async pause() {},
+        async resume() {
+          resumes++;
+        },
+      },
+    });
+    f.addTarget({
+      type: "page",
+      targetId: "second",
+      title: "Second",
+      url: "https://second.example/login",
+    });
+    const access = await f.issue({ control: true });
+    await f.agent(access.cdpUrl);
+    const view = await f.viewer(access.viewerUrl);
+    await view.wait((message) => message.type === "frame");
+    const attachment = f.blockBrowserCommand("Target.attachToTarget", "second");
+    t.after(() => attachment.release("reject"));
+    const acquiring = view.command("acquire_bound", {
+      targetId: "second",
+      origin: "https://second.example",
+    });
+    await attachment.entered;
+    if (targetClosed) f.removeTarget("second");
+    attachment.release("reject");
+
+    assert.equal(
+      (await acquiring).error,
+      targetClosed ? "browser_page_unavailable" : "browser_stop_uncertain",
+    );
+    const status = await f.host({
+      op: "takeover",
+      executionId: f.executionId,
+      action: { op: "status", targetId: "page" },
+    });
+    assert.equal(status.state, targetClosed ? "automation" : "uncertain");
+    assert.equal(resumes, targetClosed ? 1 : 0);
+  });
+
+test("a bound viewer reports a committed acquisition even if its first frame fails", async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://second.example/login",
+  });
+  const command = Takeover.prototype.command;
+  t.mock.method(Takeover.prototype, "command", function (request, signal) {
+    if (request.op === "frame" && request.targetId === "second")
+      f.removeTarget("second");
+    return command.call(this, request, signal);
+  });
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+
+  const acquired = await view.command("acquire_bound", {
+    targetId: "second",
+    origin: "https://second.example",
+  });
+  assert.equal(acquired.type, "result");
+  assert.equal(acquired.result.targetId, "second");
+  await view.wait(
+    (message) => message.error === "browser_page_unavailable" && !message.id,
+  );
+  await view.wait((message) => message.leasedByYou === true);
+});
+
 test("a bound viewer lease keeps a closed target pinned after reconnect", async (t) => {
   const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
   f.addTarget({
@@ -754,6 +829,10 @@ test("a bound viewer lease keeps a closed target pinned after reconnect", async 
   await reconnected.wait((message) => message.leasedByYou === true);
   await reconnected.wait(
     (message) => message.interactive && message.targetId === "second",
+  );
+  assert.equal(
+    (await reconnected.command("selectTarget", { targetId: "second" })).type,
+    "result",
   );
   const before = reconnected.messages.length;
   f.removeTarget("second");
@@ -803,7 +882,7 @@ test("an unbound viewer lease keeps its fallback after reconnect", async (t) => 
   );
 });
 
-test("plain-to-bound reacquisition preserves the pin after reconnect", async (t) => {
+test("a plain acquire retry preserves the pin after bound reacquisition", async (t) => {
   const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
   f.addTarget({
     type: "page",
@@ -826,6 +905,7 @@ test("plain-to-bound reacquisition preserves the pin after reconnect", async (t)
     ).result.targetId,
     "second",
   );
+  assert.equal((await view.command("acquire")).result.targetId, "second");
   const closed = once(view.client, "close");
   view.client.close();
   await closed;

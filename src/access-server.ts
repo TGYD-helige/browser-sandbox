@@ -704,6 +704,7 @@ export async function createAccessServer({
         await waitForControl(pollDone, opSignal);
         if (!resolve(grant.token, "view")) throw Error("browser_access_denied");
         let result: any = {};
+        let frameError: string | undefined;
         if (message.type === "authRespond") {
           if (!grant.control) throw Error("browser_control_denied");
           authentication.respond(grant.entry, message.requestId, message.response);
@@ -718,8 +719,8 @@ export async function createAccessServer({
             )
           )
             throw Error("browser_page_unavailable");
+          if (selected !== message.targetId) keepTarget = false;
           selected = message.targetId;
-          keepTarget = false;
           stream?.abort();
           activeObservation = undefined;
           interaction = undefined;
@@ -801,9 +802,15 @@ export async function createAccessServer({
               }
             });
             selected = result.targetId;
-            keepTarget = bound;
+            keepTarget =
+              grant.entry.takeover?.resumeViewer(grant.actorId)?.bound === true;
             interaction = undefined;
-            await frame(opSignal);
+            try {
+              await frame(opSignal);
+            } catch (error) {
+              if (!keepTarget) throw error;
+              frameError = errorCode(error);
+            }
           } else if (message.type === "input") {
             if (
               !interaction ||
@@ -886,6 +893,7 @@ export async function createAccessServer({
         delete publicResult.epoch;
         delete publicResult.leaseId;
         send({ type: "result", id: message.id, result: publicResult });
+        if (frameError) send({ type: "error", error: frameError });
       } catch (error) {
         send({ type: "error", id: message.id, error: errorCode(error) });
       } finally {
