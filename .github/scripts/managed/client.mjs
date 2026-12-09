@@ -22,9 +22,9 @@ const summary = (values) => {
     samples: sorted.length,
   };
 };
-const workers = () =>
+const workers = (includeStopped = false) =>
   api(
-    `/containers/json?filters=${encodeURIComponent(JSON.stringify({ label: [`browser-sandbox.installation=${installation}`] }))}`,
+    `/containers/json?all=${includeStopped ? 1 : 0}&filters=${encodeURIComponent(JSON.stringify({ label: [`browser-sandbox.installation=${installation}`] }))}`,
   );
 async function workerFor(executionId) {
   return (await workers()).find(
@@ -84,7 +84,8 @@ async function page(cdp) {
 try {
   if (process.argv[2] === "direct-cdp") {
     const seen = new Set();
-    const endpoint = `ws://127.0.0.1:8080/chromium?token=${process.env.BROWSER_DIRECT_CDP_TOKEN}`;
+    const token = process.env.BROWSER_DIRECT_CDP_TOKEN;
+    const endpoint = `ws://127.0.0.1:8080/chromium${token ? `?token=${token}` : ""}`;
     for (let index = 0; index < 2; index++) {
       const cdp = await connectCdp(endpoint);
       try {
@@ -104,7 +105,7 @@ try {
         await cdp.closed;
       }
       const deadline = Date.now() + 30000;
-      while ((await workers()).length) {
+      while ((await workers(true)).length) {
         assert(Date.now() < deadline, "Direct CDP worker was not cleaned up");
         await delay(25);
       }

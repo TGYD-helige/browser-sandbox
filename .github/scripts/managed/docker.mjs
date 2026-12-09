@@ -226,6 +226,18 @@ try {
     ".github/scripts/managed/profiles-client.mjs",
     `${noStoreController}:/opt/browser-sandbox/profiles-client.mjs`,
   );
+  await docker(
+    "cp",
+    ".github/scripts/managed/client.mjs",
+    `${noStoreController}:/opt/browser-sandbox/managed-client.mjs`,
+  );
+  await docker(
+    "exec",
+    noStoreController,
+    "node",
+    "/opt/browser-sandbox/managed-client.mjs",
+    "direct-cdp",
+  );
   const missingStorage = JSON.parse(
     await docker(
       "exec",

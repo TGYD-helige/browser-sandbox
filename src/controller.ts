@@ -131,7 +131,7 @@ export interface ControllerOptions {
   controlPort?: number;
   controlHost?: string;
   publicOrigin?: string;
-  /** Enables direct CDP sessions at /chromium. Keep this credential out of worker environments. */
+  /** Optional credential for direct CDP sessions at /chromium. */
   directCdpToken?: string;
   viewerOrigins?: string[];
   creationTimeoutMs?: number;
@@ -1879,11 +1879,22 @@ export async function createController(options: ControllerOptions) {
     let grant: Access;
     try {
       if (await routeAgent(req, socket, head, forwarded)) return;
-      const direct = /^\/chromium\?token=([A-Za-z0-9_-]{32,256})$/.exec(req.url ?? "");
-      if (direct && !forwarded && directCdpDigest) {
-        const digest = createHash("sha256").update(direct[1]).digest();
-        if (!timingSafeEqual(digest, directCdpDigest) || !allowedOrigin(req))
-          throw Error("browser_access_denied");
+      const direct = /^\/chromium(?:\?token=([A-Za-z0-9_-]{32,256}))?$/.exec(
+        req.url ?? "",
+      );
+      if (direct && !forwarded) {
+        if (!allowedOrigin(req)) throw Error("browser_access_denied");
+        if (directCdpDigest) {
+          const token = direct[1];
+          if (
+            !token ||
+            !timingSafeEqual(
+              createHash("sha256").update(token).digest(),
+              directCdpDigest,
+            )
+          )
+            throw Error("browser_access_denied");
+        }
         if (
           directCdpExecutions.size >=
           capacityLimits.maxWorkers + capacityLimits.maxQueued
