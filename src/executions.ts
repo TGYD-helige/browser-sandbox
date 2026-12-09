@@ -96,6 +96,7 @@ export async function createExecutions({
   maxSessionMs,
   workerExecutionId = undefined as string | undefined,
   onBrowserStarting = undefined as ((entry: Execution) => void) | undefined,
+  controlPending = (_entry: Execution) => false,
 }) {
   if (!Number.isSafeInteger(maxBrowsers) || maxBrowsers < 1)
     fail("browser_capacity_invalid");
@@ -219,6 +220,7 @@ export async function createExecutions({
           session: new BrowserSession(() => {
             if (
               !entry.peers.size &&
+              !controlPending(entry) &&
               (!entry.takeover || entry.takeover.state === "automation")
             )
               retire(entry);
@@ -290,6 +292,7 @@ export async function createExecutions({
           !entry.peers.size &&
           !entry.session.retained &&
           !entry.revoked &&
+          !controlPending(entry) &&
           (!entry.takeover || entry.takeover.state === "automation"),
       )
       .sort((a, b) => a.idleAt - b.idleAt);
@@ -323,6 +326,7 @@ export async function createExecutions({
       session: entry.session.status(entry.peers.size),
       takeover: entry.takeover?.state ?? "automation",
       pendingAuth: entry.authPending ? 1 : 0,
+      controlPending: controlPending(entry),
     };
   }
   function takeoverFor(entry: Execution, endpoint: string) {
@@ -441,9 +445,14 @@ export async function createExecutions({
       const { viewport } = entry;
       if (
         viewport?.closed &&
-        ["acquire", "readback", "release", "completeRequest", "frame"].includes(
-          request.action?.op,
-        )
+        [
+          "acquire",
+          "acquire_bound",
+          "readback",
+          "release",
+          "completeRequest",
+          "frame",
+        ].includes(request.action?.op)
       ) {
         const cleanup = viewport.close();
         await (signal ? waitForControl(cleanup, signal) : cleanup);
@@ -743,6 +752,7 @@ export async function createExecutions({
       entry.revoked ||
       !entry.starting ||
       entry.session.retained ||
+      controlPending(entry) ||
       (entry.takeover && entry.takeover.state !== "automation")
     )
       return;
@@ -753,6 +763,7 @@ export async function createExecutions({
         !entry.peers.size &&
         !entry.revoked &&
         !entry.session.retained &&
+        !controlPending(entry) &&
         (!entry.takeover || entry.takeover.state === "automation")
       )
         retire(entry);

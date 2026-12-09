@@ -41,7 +41,11 @@ export async function createGateway({
   };
   if (workerExecutionId) timing.subscribe(prepared);
   let remote: Awaited<ReturnType<typeof createAccessServer>>;
-  const executions = await createExecutions({
+  let executions: Awaited<ReturnType<typeof createExecutions>>;
+  const automationControl = createAutomationControl(access?.automation, (entry) =>
+    executions.disconnected(entry),
+  );
+  executions = await createExecutions({
     launch,
     workerExecutionId,
     dataRoot,
@@ -51,10 +55,10 @@ export async function createGateway({
     profileArchive,
     startupTimeoutMs,
     maxSessionMs,
+    controlPending: automationControl.isTransitioning,
     onBrowserStarting: (entry) => remote?.browserStarting(entry),
   });
   const fileTransfers = { active: 0 };
-  const automationControl = createAutomationControl(access?.automation);
   const authentication = createAuthRequests(
     executions,
     automationControl,

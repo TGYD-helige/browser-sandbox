@@ -50,6 +50,9 @@ async function fixture(t, protocol = "browser-sandbox.worker/v2") {
                 },
                 takeover: "automation",
                 pendingAuth: 0,
+                ...(protocol === "browser-sandbox.worker/v2"
+                  ? { controlPending: false }
+                  : {}),
               };
             if (request.op === "session")
               return { state: "retained", generation: "original" };
@@ -323,6 +326,7 @@ test("incompatible worker protocol and lost generation reject renewal while reta
           session: { state: "lost", generation: "original", connectedClients: 0 },
           takeover: "automation",
           pendingAuth: 0,
+          controlPending: false,
         }
       : original(request);
   const third = await f.start();
@@ -486,6 +490,7 @@ test("slow worker creation refreshes idle activity before the first CDP connecti
             session: { state: "unused", connectedClients: 0 },
             takeover: "automation",
             pendingAuth: 0,
+            controlPending: false,
           }
         : request(message);
     return worker;
@@ -1355,6 +1360,7 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
         },
         takeover: "automation",
         pendingAuth: 0,
+        controlPending: false,
       };
     return request(input);
   };

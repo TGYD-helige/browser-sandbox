@@ -46,6 +46,7 @@ export interface WorkerStatus {
   session: SessionStatus;
   takeover: ControlState;
   pendingAuth: number;
+  controlPending?: boolean;
   viewerReplacementSupported?: true;
   viewerReleasePending?: true;
   viewerReleasePreparing?: true;
@@ -62,7 +63,13 @@ export type WorkerViewerReleaseResult =
     }
   | { rejectedBusy: true; viewerToken: string };
 
-export type IdleProtection = "unknown" | "auth" | "takeover" | "clients" | "retention";
+export type IdleProtection =
+  | "unknown"
+  | "auth"
+  | "takeover"
+  | "clients"
+  | "retention"
+  | "transition";
 
 /** One conservative classification drives controller reporting and the worker's atomic recheck. */
 export function workerIdleProtection(
@@ -87,9 +94,11 @@ export function workerIdleProtection(
     session.connectedClients < 0 ||
     !Number.isSafeInteger(status.pendingAuth) ||
     status.pendingAuth < 0 ||
-    !["automation", "stopping", "human", "uncertain"].includes(status.takeover)
+    !["automation", "stopping", "human", "uncertain"].includes(status.takeover) ||
+    typeof status.controlPending !== "boolean"
   )
     return "unknown";
+  if (status.controlPending) return "transition";
   if (status.pendingAuth) return "auth";
   if (status.takeover !== "automation") return "takeover";
   if (session.connectedClients) return "clients";
