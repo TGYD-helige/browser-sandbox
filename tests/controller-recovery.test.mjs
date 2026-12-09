@@ -102,6 +102,20 @@ async function fixture(t, protocol = "browser-sandbox.worker/v2") {
 const fileUrl = (controller, endpoint) =>
   `${controller.origin + new URL(endpoint.wsEndpoint).pathname}/files/test`;
 
+async function assertForbiddenCdp(endpoint) {
+  const client = new WebSocket(endpoint.wsEndpoint);
+  client.on("error", () => {});
+  try {
+    const [, response] = await once(client, "unexpected-response", {
+      signal: AbortSignal.timeout(5000),
+    });
+    response.resume();
+    assert.equal(response.statusCode, 403);
+  } finally {
+    client.terminate();
+  }
+}
+
 for (const requiresToken of [false, true])
   test(`a fixed CDP URL starts a new temporary worker for each connection (${requiresToken ? "token" : "default"})`, {
     timeout: 5000,
@@ -222,7 +236,7 @@ test("controller restart preserves worker binding, original endpoint and retaine
   );
 });
 
-test("unused registrations expire without allocating workers and remain fenced", async (t) => {
+test("an unused registration can start its first worker after the idle threshold", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);
   const controller = await f.start({
@@ -230,9 +244,30 @@ test("unused registrations expire without allocating workers and remain fenced",
     reconciliationMs: 60000,
   });
   const executionId = randomUUID();
-  await controller.command({ op: "register", executionId });
+  const endpoint = await controller.command({ op: "register", executionId });
   t.mock.timers.tick(100);
   await controller.reconcile();
+  assert.equal(f.created, 0);
+
+  assert.equal((await fetch(fileUrl(controller, endpoint))).status, 200);
+  assert.equal(f.created, 1);
+  await controller.command({ op: "finalize", executionId });
+  await assertForbiddenCdp(endpoint);
+});
+
+test("unused registrations are revoked at maximum lifetime without allocating workers", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({
+    idleRegistrationMs: 100,
+    maxExecutionMs: 1000,
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  t.mock.timers.tick(1000);
+  await controller.reconcile();
+  await assertForbiddenCdp(endpoint);
   assert.equal(f.created, 0);
   await assert.rejects(
     controller.command({ op: "register", executionId }),
@@ -931,7 +966,7 @@ test("a failed recovery journal write does not stop reclamation of other executi
     if (input.op === "worker_status") throw Error("browser_control_disconnected");
     return request(input);
   };
-  const second = await f.start({ reconciliationMs: 60000, idleRegistrationMs: 100 });
+  const second = await f.start({ reconciliationMs: 60000, maxExecutionMs: 100 });
   const unused = randomUUID();
   await second.command({ op: "register", executionId: unused });
   const parked = `${f.directory}-unavailable`;
@@ -1436,15 +1471,24 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
     idleRegistrationMs: 100,
     reconciliationMs: 60000,
   });
+  async function connect(endpoint) {
+    const signal = AbortSignal.timeout(5000);
+    const accepted = once(sockets, "connection", { signal }).then(([upstream]) => {
+      upstream.send("ready");
+      return upstream;
+    });
+    const client = new WebSocket(endpoint.wsEndpoint);
+    client.on("error", () => {});
+    t.after(() => client.terminate());
+    const [upstream] = await Promise.all([
+      accepted,
+      once(client, "message", { signal }),
+    ]);
+    return { client, upstream };
+  }
   const executionId = randomUUID();
   const endpoint = await controller.command({ op: "register", executionId });
-  const accepted = once(sockets, "connection");
-  const client = new WebSocket(endpoint.wsEndpoint);
-  t.after(() => client.terminate());
-  const ready = once(client, "message");
-  const [upstream] = await accepted;
-  upstream.send("ready");
-  await ready;
+  const { client, upstream } = await connect(endpoint);
   const worker = [...f.resources.values()][0];
   const request = worker.runtime.request;
   worker.runtime.request = async (input) => {
@@ -1465,7 +1509,11 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
   t.mock.timers.tick(150);
   await controller.reconcile();
   assert.equal(f.resources.size, 1);
-  const closed = Promise.all([once(client, "close"), once(upstream, "close")]);
+  const signal = AbortSignal.timeout(5000);
+  const closed = Promise.all([
+    once(client, "close", { signal }),
+    once(upstream, "close", { signal }),
+  ]);
   client.close();
   await closed;
   await controller.reconcile();
@@ -1476,6 +1524,15 @@ test("a long CDP tunnel receives a fresh idle window when it disconnects", async
   t.mock.timers.tick(1);
   await controller.reconcile();
   assert.equal(f.resources.size, 0);
+  await assertForbiddenCdp(endpoint);
+
+  const fresh = await controller.command({ op: "register", executionId: randomUUID() });
+  const { client: reconnect } = await connect(fresh);
+  assert.equal(f.created, 2);
+  assert.notEqual([...f.resources.values()][0].id, worker.id);
+  const completed = once(reconnect, "close", { signal: AbortSignal.timeout(5000) });
+  reconnect.close();
+  await completed;
 });
 
 test("a seeded legacy blocked temporary binding resumes automatic recovery", async (t) => {

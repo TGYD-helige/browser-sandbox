@@ -14,13 +14,15 @@ In private-journal mode, do not run multiple controllers against the same instal
 | `BROWSER_MAX_QUEUED` | `capacity.maxQueued` | `32` | Maximum queued execution creations |
 | `BROWSER_WORKER_CREATION_TIMEOUT` | `capacity.creationTimeoutMs` | `90000` | End-to-end creation budget, including queue, scheduling, image pull and readiness |
 | `BROWSER_MAX_EXECUTION_MS` | `capacity.maxExecutionMs` | `3600000` | Maximum registration lifetime before normal finalization |
-| `BROWSER_IDLE_REGISTRATION_MS` | `capacity.idleRegistrationMs` | `900000` | Inactivity before an unused registration or idle worker becomes eligible for finalization |
+| `BROWSER_IDLE_REGISTRATION_MS` | `capacity.idleRegistrationMs` | `900000` | Inactivity before an allocated worker becomes eligible for idle finalization |
 
 The trusted host operation `controller_status` reports capacity, configured limits, and an optional execution's lifecycle phase, last idle protection/error and reclamation reason. An execution with `idleProtection: "transition"` has an unsettled automation pause/resume or takeover transition that defers idle reclamation. Maximum-lifetime finalization still applies. The response contains no worker addresses or access grants.
 
 Creation is shared by clients waiting for the same execution. Disconnecting the last waiter cancels queued or incomplete creation. A cancelled partial allocation continues to consume capacity until owned cleanup or a complete discovery confirms its outcome. Queue overflow returns `browser_worker_queue_full`; status and cleanup errors never create a replacement worker or replay browser commands.
 
 ## Reclamation and failure recovery
+
+An unused registration stays available for its first connection until the host finishes it or reconciliation finalizes it at the maximum registration lifetime. If an idle worker is finalized, the execution ends and its endpoint is revoked. To start a browser for a new execution, register a fresh execution ID.
 
 The controller reads the worker's session, connected-client count, takeover state, pending sign-in count and control-transition state. Clients, unexpired retention, human/uncertain takeover, pending sign-in and an unsettled control transition prevent idle reclamation. Current workers explicitly report controlPending as false or true; an older worker that omits it, a non-boolean value, or failed/unsupported status is unknown state and does not authorize idle deletion. Closing a CDP or viewer tunnel starts a fresh inactivity window. An unsettled control transition defers idle finalization and does not reset that window when it settles. Before idle finalization, the worker rechecks idle eligibility and the expected browser generation atomically, including the transition flag. A renewal between the controller's preflight and this check prevents reclamation. Maximum execution lifetime uses normal finalization even when the execution remains retained; it never bypasses required save confirmation.
 
