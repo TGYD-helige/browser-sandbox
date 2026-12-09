@@ -1,5 +1,7 @@
 import { connectCdp } from "./cdp.js";
 
+export const MAX_OBSERVATION_TARGETS = 64;
+
 export const viewablePage = (target: any) =>
   target.type === "page" &&
   (/^https?:/.test(target.url) || target.url === "about:blank");
@@ -33,7 +35,7 @@ export class Observation {
       signal.throwIfAborted();
       const targets = targetInfos
         .filter(viewablePage)
-        .slice(0, 64)
+        .slice(0, MAX_OBSERVATION_TARGETS)
         .map(({ targetId, title, url }) => {
           const displayUrl = new URL(url);
           displayUrl.username = "";

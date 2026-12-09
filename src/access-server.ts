@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
 import { attachCdpProxy } from "./cdp-proxy.js";
 import { createHttpHandler } from "./http-routes.js";
+import { MAX_OBSERVATION_TARGETS } from "./observation.js";
 import { validViewerTarget } from "./viewer-target.js";
 import {
   savedViewerReleaseIntent,
@@ -619,25 +620,28 @@ export async function createAccessServer({
           lastTargets = encoded;
           send({ type: "targets", targets });
         }
-        if (
-          !(human() && keepTarget) &&
-          !targets.some((target: any) => target.targetId === selected)
-        ) {
+        const pinned = human() && keepTarget;
+        let selectedListed = targets.some((target) => target.targetId === selected);
+        if (!pinned && !selectedListed) {
           selected = targets[0]?.targetId;
+          selectedListed = !!selected;
           stream?.abort();
           activeObservation = undefined;
+          outstanding = 0;
         }
         if (!selected) return;
         if (human()) {
           stream?.abort();
           activeObservation = undefined;
-          if (
-            !interaction &&
-            targets.some((target: any) => target.targetId === selected)
-          ) {
+          // A full observation list can omit a live pinned target.
+          const checkUnlisted = pinned && targets.length === MAX_OBSERVATION_TARGETS;
+          if (!interaction && (selectedListed || checkUnlisted)) {
             busy = true;
             try {
               await frame();
+            } catch (error) {
+              if (selectedListed || errorCode(error) !== "browser_page_unavailable")
+                throw error;
             } finally {
               busy = false;
             }

@@ -13,7 +13,30 @@ import { createControllerRuntime } from "../dist/network-control.js";
 async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
   const executionId = randomUUID();
   const root = await mkdtemp(join(tmpdir(), "browser-view-"));
-  const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  let upstream, gateway, controller, runtime;
+  const clients = [];
+  t.after(async () => {
+    for (const client of clients) client.terminate();
+    runtime?.close();
+    try {
+      await controller?.stop();
+    } finally {
+      try {
+        await gateway?.stop();
+      } finally {
+        try {
+          if (upstream) {
+            for (const client of upstream.clients) client.terminate();
+            await new Promise((resolve) => upstream.close(resolve));
+          }
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    }
+  });
+  let worker, releaseError, lostPrepareReply, lostReleaseReply, legacyWorker;
+  upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(upstream, "listening");
   const calls = [];
   const extraTargets = [];
@@ -115,7 +138,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     }),
   );
   const socketPath = join(root, "control.sock");
-  const gateway = await createGateway({
+  gateway = await createGateway({
     WebSocket,
     WebSocketServer,
     port: 0,
@@ -142,29 +165,6 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     },
   });
   const workerOrigin = `http://127.0.0.1:${gateway.accessPort}`;
-  let controller,
-    runtime,
-    worker,
-    releaseError,
-    lostPrepareReply,
-    lostReleaseReply,
-    legacyWorker;
-  const clients = [];
-  t.after(async () => {
-    for (const client of clients) client.terminate();
-    runtime?.close();
-    try {
-      await controller?.stop();
-    } finally {
-      try {
-        await gateway.stop();
-      } finally {
-        for (const client of upstream.clients) client.terminate();
-        await new Promise((resolve) => upstream.close(resolve));
-        await rm(root, { recursive: true, force: true });
-      }
-    }
-  });
   async function startController(port = 0) {
     controller = await createController({
       port,

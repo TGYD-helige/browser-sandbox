@@ -10,6 +10,7 @@ import { basename, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket, { WebSocketServer } from "ws";
+import { createAutomationControl } from "../dist/automation-control.js";
 import { connectCdp } from "../dist/cdp.js";
 import { createExecutions } from "../dist/executions.js";
 import { createGateway } from "../dist/gateway.js";
@@ -62,6 +63,59 @@ test("takeover awaiting launch cannot attach to a retired generation", {
   await assert.rejects(status, /browser_view_lost/);
   await Promise.all([retired, started]);
   assert.equal(entry.takeover, null);
+});
+
+test("an armed idle timer defers retirement during a control transition", {
+  timeout: 3000,
+}, async (t) => {
+  const dataRoot = await mkdtemp(join(tmpdir(), "pending-control-idle-"));
+  const resumeEntered = Promise.withResolvers();
+  const resumeGate = Promise.withResolvers();
+  const retired = Promise.withResolvers();
+  const control = createAutomationControl(undefined, (entry) =>
+    executions.disconnected(entry),
+  );
+  const executions = await createExecutions({
+    dataRoot,
+    getPort: () => 0,
+    maxBrowsers: 1,
+    startupTimeoutMs: 1000,
+    maxSessionMs: 30000,
+    controlPending: control.isTransitioning,
+    launch: async () => ({
+      endpoint: "ws://unused",
+      async close() {
+        retired.resolve();
+      },
+    }),
+  });
+  t.after(async () => {
+    resumeGate.resolve();
+    await executions.stop();
+    await rm(dataRoot, { recursive: true, force: true });
+  });
+  const executionId = ids[0];
+  await executions.command({ op: "register", executionId }, true);
+  const entry = executions.get(executionId);
+  await executions.ensureStarted(entry);
+  const live = entry.starting;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  executions.disconnected(entry);
+  const transition = control.run(entry, t.signal, async () => {
+    resumeEntered.resolve();
+    await resumeGate.promise;
+  });
+  await resumeEntered.promise;
+  t.mock.timers.tick(1000);
+  assert.equal(entry.starting, live);
+
+  resumeGate.resolve();
+  await transition;
+  t.mock.timers.tick(999);
+  assert.equal(entry.starting, live);
+  t.mock.timers.tick(1);
+  assert.equal(entry.starting, null);
+  await retired.promise;
 });
 
 test("startup cancellation reaches Profile acquisition and prevents a late launch", async () => {

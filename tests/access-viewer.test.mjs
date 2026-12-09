@@ -10,7 +10,11 @@ import { browserAuthRequest } from "../dist/browser-auth.js";
 import { hostRequest } from "../dist/host-client.js";
 import { sessionRequest } from "../dist/session.js";
 import { Takeover } from "../dist/takeover.js";
-import { workerIdle } from "../dist/worker-protocol.js";
+import {
+  WORKER_PROTOCOL,
+  workerIdle,
+  workerIdleProtection,
+} from "../dist/worker-protocol.js";
 
 import { authSpec, fixture } from "./access-fixture.mjs";
 
@@ -616,8 +620,20 @@ test("an older worker rejects a bound viewer acquisition before host pause", asy
     action: { op: "status" },
   });
   assert.equal(status.state, "automation");
-  assert.equal(status.controlPending, undefined);
-  assert.equal(workerIdle(status), false);
+  const workerStatus = await f.host({
+    op: "worker_status",
+    executionId: f.executionId,
+  });
+  assert.equal(workerStatus.protocol, WORKER_PROTOCOL);
+  assert.equal(workerStatus.session.state, "live");
+  assert.ok(workerStatus.session.generation);
+  assert.equal(workerStatus.takeover, "automation");
+  assert.equal(Object.hasOwn(workerStatus, "controlPending"), false);
+  assert.equal(workerIdleProtection(workerStatus), "unknown");
+  assert.equal(
+    workerIdleProtection({ ...workerStatus, controlPending: false }),
+    "clients",
+  );
 });
 
 test("bound viewer acquisition rejects a closed or navigated tab before pausing", async (t) => {
@@ -849,6 +865,74 @@ test("a bound viewer lease keeps a closed target pinned after reconnect", async 
       .some((message) => message.interactive && message.targetId === "page"),
     false,
   );
+});
+
+test("a bound viewer renders a tab beyond the observation list on reconnect", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t, { automation: { async pause() {}, async resume() {} } });
+  for (let index = 1; index <= 64; index++) {
+    f.addTarget({
+      type: "page",
+      targetId: `page-${index}`,
+      title: `Tab ${index}`,
+      url: "https://example.com/tab",
+    });
+  }
+  const access = await f.issue({ control: true });
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  const binding = { targetId: "page-64", origin: "https://example.com" };
+  assert.equal(
+    (await view.command("acquire_bound", binding)).result.targetId,
+    binding.targetId,
+  );
+  const closed = once(view.client, "close");
+  view.client.close();
+  await closed;
+
+  const reconnected = await f.viewer(access.viewerUrl);
+  const { targets } = await reconnected.wait((message) => message.type === "targets");
+  assert.equal(targets.length, 64);
+  assert.equal(
+    targets.some(({ targetId }) => targetId === binding.targetId),
+    false,
+  );
+  const frame = await reconnected.wait((message) => message.interactive, 1000);
+  assert.equal(frame.targetId, binding.targetId);
+});
+
+test("observation fallback replaces an unacknowledged frame from a closed tab", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t);
+  f.addTarget({
+    type: "page",
+    targetId: "second",
+    title: "Second",
+    url: "https://example.com/second",
+  });
+  const access = await f.issue();
+  await f.agent(access.cdpUrl);
+  const view = await f.viewer(access.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  assert.equal(
+    (await view.command("selectTarget", { targetId: "second" })).type,
+    "result",
+  );
+  const discarded = await view.wait(
+    (message) => message.type === "frame" && message.targetId === "second",
+  );
+  f.removeTarget("second");
+  await view.wait(
+    (message) => message.type === "targets" && message.targets.length === 1,
+  );
+  const replacement = await view.wait(
+    (message) => message.type === "frame" && message.sequence > discarded.sequence,
+    1000,
+  );
+  assert.equal(replacement.targetId, "page");
 });
 
 test("an unbound viewer lease keeps its fallback after reconnect", async (t) => {
@@ -1175,7 +1259,6 @@ for (const managed of [false, true])
     f.removeTarget("second");
     stopping.release();
     await resumeEntered.promise;
-    await delay(1200);
     const pending = await f.gateway.command(
       { op: "worker_status", executionId: f.executionId },
       true,
