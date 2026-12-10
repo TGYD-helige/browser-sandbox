@@ -23,6 +23,8 @@ export interface ManagedWorker {
   epoch?: number;
   /** An owned cleanup resource with no surviving browser process or Profile disk. */
   infrastructureOnly?: boolean;
+  /** The backend confirmed the worker process exited and cannot restart. */
+  stopped?: true;
   runtime: BrowserRuntime & {
     close?(): void;
     setEpoch?(epoch: number, ownerUid?: string): void;

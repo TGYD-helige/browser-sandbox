@@ -1022,6 +1022,106 @@ test("unconfirmed persistent recovery becomes visible and retains its lease unti
   });
 });
 
+for (const outcome of [
+  "worker recovers",
+  "worker returns absent",
+  "worker Pod terminates",
+])
+  test(`a blocked Profile rechecks its exact worker after control loss: ${outcome}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+    const f = await fixture(t);
+    const events = [];
+    const recoveryOptions = {
+      profileStore: { open: () => ({ close: async () => {} }) },
+      reconciliationMs: 60000,
+      onWorkerEvent: (event) => events.push(event),
+    };
+    let controller = await f.start(recoveryOptions);
+    const executionId = randomUUID();
+    const profileId = "control-loss-profile";
+    const endpoint = await controller.command({
+      op: "register",
+      executionId,
+      profileId,
+    });
+    await fetch(fileUrl(controller, endpoint));
+    const [worker] = f.resources.values();
+    const request = worker.runtime.request;
+    let workerCalls = 0;
+    worker.runtime.request = async () => {
+      workerCalls++;
+      throw Error("browser_control_unavailable");
+    };
+    const status = async () =>
+      (await controller.command({ op: "controller_status", executionId })).execution;
+    const nextExecution = { op: "register", executionId: randomUUID(), profileId };
+    try {
+      await assert.rejects(
+        controller.command({ op: "finish", executionId }),
+        /browser_control_unavailable/,
+      );
+      for (const delay of [0, 1000, 2000]) {
+        t.mock.timers.tick(delay);
+        await controller.reconcile();
+      }
+      assert.equal((await status()).phase, "recovery-blocked");
+      await assert.rejects(controller.command(nextExecution), /browser_profile_busy/);
+
+      const callsWhileBlocked = workerCalls;
+      t.mock.timers.tick(59999);
+      await controller.reconcile();
+      assert.equal(workerCalls, callsWhileBlocked);
+      t.mock.timers.tick(1);
+      await controller.reconcile();
+      assert.ok(
+        workerCalls > callsWhileBlocked,
+        "retry the unreachable worker at the slower cadence",
+      );
+      assert.equal((await status()).phase, "recovery-blocked");
+      assert.equal(f.resources.size, 1);
+      const callsAfterRetry = workerCalls;
+      await controller.reconcile();
+      assert.equal(
+        workerCalls,
+        callsAfterRetry,
+        "keep the slower cadence after a failed probe",
+      );
+
+      if (outcome === "worker Pod terminates") {
+        await controller.stop();
+        worker.stopped = true;
+        controller = await f.start(recoveryOptions);
+      } else if (outcome === "worker returns absent") {
+        worker.runtime.request = async (input) =>
+          input.op === "finalize" ? { status: "absent" } : request(input);
+      } else worker.runtime.request = request;
+      t.mock.timers.tick(60000);
+      await controller.reconcile();
+
+      if (outcome === "worker returns absent") {
+        assert.equal((await status()).phase, "recovery-blocked");
+        assert.equal((await status()).statusError, "browser_profile_finalization_lost");
+        await assert.rejects(controller.command(nextExecution), /browser_profile_busy/);
+      } else {
+        if (outcome === "worker Pod terminates") {
+          assert.equal(workerCalls, callsAfterRetry);
+          assert.equal(
+            events.find(
+              (event) => event.type === "removed" && event.executionId === executionId,
+            )?.error,
+            "browser_profile_finalization_lost",
+          );
+        }
+        assert.equal((await status()).phase, "finished");
+        assert.equal(f.resources.size, 0);
+        await controller.command(nextExecution);
+      }
+    } finally {
+      worker.runtime.request = request;
+      await controller.stop();
+    }
+  });
+
 test("late protocol mismatch preserves the original endpoint through compatible rollback", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);

@@ -213,7 +213,10 @@ async function fixture(
                     uid: state.listOwner,
                   })),
                 },
-                status: { phase: "Running", podIP: "10.42.1.4" },
+                status: state.statusOverride ?? {
+                  phase: "Running",
+                  podIP: "10.42.1.4",
+                },
               },
               ...state.extraPods,
             ],
@@ -549,6 +552,30 @@ test("Kubernetes discovery recovers exact UID and rejects foreign release owners
     /browser_kubernetes_operation_failed/,
   );
   assert.equal(state.deleted, false);
+});
+
+test("Kubernetes discovery only confirms exit for a terminal non-restarting worker Pod", async (t) => {
+  const { backend, state } = await fixture(t);
+  const signal = AbortSignal.timeout(5000);
+  const original = await backend.create({ executionId, incarnation }, signal);
+  t.after(() => original.runtime.close());
+  const terminated = { name: "worker", state: { terminated: { exitCode: 1 } } };
+  for (const status of [
+    { phase: "Running", containerStatuses: [terminated] },
+    { phase: "Failed", containerStatuses: [{ ...terminated, state: {} }] },
+  ]) {
+    state.statusOverride = status;
+    const [worker] = await backend.list(signal);
+    assert.equal(worker.stopped, undefined);
+  }
+  state.statusOverride = {
+    phase: "Failed",
+    reason: "DeadlineExceeded",
+    containerStatuses: [terminated],
+  };
+  const [worker] = await backend.list(signal);
+  assert.equal(worker.id, original.id);
+  assert.equal(worker.stopped, true);
 });
 
 test("unschedulable and image-pull failures return explicit errors after owned cleanup", async (t) => {
