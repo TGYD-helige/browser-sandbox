@@ -141,6 +141,13 @@ export interface ControllerOptions {
   maxExecutionMs?: number;
   idleRegistrationMs?: number;
   reconciliationMs?: number;
+  onConnectionEvent?: (event: {
+    type: "registration" | "cdp-connection";
+    executionId?: string;
+    elapsedMs: number;
+    error?: string;
+    httpStatus?: number;
+  }) => void;
   onWorkerEvent?: (event: {
     type: "creating" | "ready" | "failed" | "removed" | "recovery-blocked" | "fenced";
     executionId: string;
@@ -163,6 +170,15 @@ export interface ControllerOptions {
 
 /** Single-controller temporary executions; infrastructure and worker addresses stay behind this interface. */
 export async function createController(options: ControllerOptions) {
+  const executionIdPattern =
+    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+  const connectionEvent = (
+    event: Parameters<NonNullable<ControllerOptions["onConnectionEvent"]>>[0],
+  ) => {
+    try {
+      options.onConnectionEvent?.(event);
+    } catch {}
+  };
   const bindings = new Map<string, ExecutionBinding>();
   const grants = new Map<string, Access>();
   const storageAttachments = new Set<ExecutionBinding>();
@@ -443,7 +459,7 @@ export async function createController(options: ControllerOptions) {
         /^\/execution\/([a-f0-9]{64})(\/(?:session|auth|files\/[^/?]+))$/.exec(
           req.url ?? "",
         );
-      grant = match && (await access(match[1], "cdp", req));
+      grant = match && (await access(grants.get(match[1]), "cdp", req));
       if (!grant) {
         res.writeHead(403).end();
         return;
@@ -614,11 +630,10 @@ export async function createController(options: ControllerOptions) {
     return grant;
   }
   async function access(
-    token: string,
+    grant: Access | undefined,
     kind: Access["kind"],
     request,
   ): Promise<Access | undefined> {
-    const grant = grants.get(token);
     if (
       !grant ||
       closing ||
@@ -1214,9 +1229,7 @@ export async function createController(options: ControllerOptions) {
     if (
       !request ||
       typeof request.op !== "string" ||
-      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(
-        request.executionId ?? "",
-      )
+      !executionIdPattern.test(request.executionId ?? "")
     )
       throw Error("browser_request_invalid");
     const id = request.executionId;
@@ -1617,6 +1630,38 @@ export async function createController(options: ControllerOptions) {
     signal = AbortSignal.timeout(CONTROL_TIMEOUT_MS),
     forwarded = false,
   ) {
+    if (request?.op !== "register" || forwarded || !options.onConnectionEvent)
+      return routeCommand(request, peer, signal, forwarded);
+    const started = performance.now();
+    const executionId =
+      typeof request.executionId === "string" &&
+      executionIdPattern.test(request.executionId)
+        ? request.executionId
+        : undefined;
+    try {
+      const result = await routeCommand(request, peer, signal, forwarded);
+      connectionEvent({
+        type: "registration",
+        executionId,
+        elapsedMs: performance.now() - started,
+      });
+      return result;
+    } catch (error) {
+      connectionEvent({
+        type: "registration",
+        executionId,
+        elapsedMs: performance.now() - started,
+        error: errorCode(error),
+      });
+      throw error;
+    }
+  }
+  async function routeCommand(
+    request: any,
+    peer: ControlPeer | undefined,
+    signal: AbortSignal,
+    forwarded: boolean,
+  ) {
     signal.throwIfAborted();
     const registration = ["register", "storage_attach"].includes(request?.op);
     if (registration && closing) throw Error("browser_execution_revoked");
@@ -1644,7 +1689,7 @@ export async function createController(options: ControllerOptions) {
               errorCode(error) === "browser_controller_fenced" &&
               ownership.lookup(request.executionId)?.uid !== owner.uid
             )
-              return command(request, peer, signal, forwarded);
+              return routeCommand(request, peer, signal, forwarded);
             throw error;
           }
         }
@@ -1674,7 +1719,9 @@ export async function createController(options: ControllerOptions) {
         throw error;
       }
     });
-    return result === resolveAgain ? command(request, peer, signal, forwarded) : result;
+    return result === resolveAgain
+      ? routeCommand(request, peer, signal, forwarded)
+      : result;
   }
   const controlServer = createServer((_req, res) => res.writeHead(404).end());
   controlServer.on("upgrade", (req, socket) => {
@@ -1695,7 +1742,13 @@ export async function createController(options: ControllerOptions) {
     rawConnections.add(socket);
     socket.once("close", () => rawConnections.delete(socket));
   });
-  function tunnel(client: WebSocket, target: string, grant: Access, auth?: any) {
+  function tunnel(
+    client: WebSocket,
+    target: string,
+    grant: Access,
+    auth?: any,
+    onCdpConnect?: (error?: string, httpStatus?: number) => void,
+  ) {
     const upstream = new WebSocket(target, {
       maxPayload: 32 * 1024 * 1024,
       handshakeTimeout: 30000,
@@ -1824,10 +1877,22 @@ export async function createController(options: ControllerOptions) {
       }
     }, 30000);
     heartbeat.unref();
+    const reportCdp = (error?: string, httpStatus?: number) => {
+      const report = onCdpConnect;
+      onCdpConnect = undefined;
+      report?.(error, httpStatus);
+    };
     let closed = false;
     const close = () => {
       if (closed) return;
       closed = true;
+      if (onCdpConnect) {
+        const error =
+          grant.binding.recoveryError === "browser_session_lost"
+            ? "browser_session_lost"
+            : errorCode(Error("browser_cdp_connect_failed"), grant);
+        reportCdp(error);
+      }
       grant.binding.lastActivityAt = Date.now();
       clearInterval(heartbeat);
       client.off("pong", clientPong);
@@ -1863,12 +1928,20 @@ export async function createController(options: ControllerOptions) {
           upstream.send(JSON.stringify(auth));
         } else {
           downstream.pipe(incoming).pipe(downstream);
+          reportCdp();
         }
-      } catch {
+      } catch (error) {
+        if (onCdpConnect) reportCdp(errorCode(error, grant));
         close();
       }
     });
-    upstream.on("error", close);
+    upstream.on("error", (error) => {
+      if (onCdpConnect) {
+        const status = /^Unexpected server response: ([1-5]\d{2})$/.exec(error.message);
+        if (status) reportCdp("browser_cdp_connect_failed", Number(status[1]));
+      }
+      close();
+    });
   }
   const cdp = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   const handleUpgrade = async (req, socket, head, forwarded = false) => {
@@ -1876,11 +1949,37 @@ export async function createController(options: ControllerOptions) {
     socket.on("error", () => socket.destroy());
     const life = new AbortController();
     socket.once("close", () => life.abort());
+    const started = performance.now();
+    const cdpPath =
+      /^\/execution\/(?:(?<executionId>[a-f0-9-]{36})\/)?[a-f0-9]{64}$/.exec(
+        req.url ?? "",
+      );
+    const direct =
+      !forwarded && /^\/(?:\?token=([A-Za-z0-9_-]{32,256}))?$/.exec(req.url ?? "");
+    let requestedExecutionId = cdpPath?.groups?.executionId;
+    const reportCdp = (executionId?: string, error?: string, httpStatus?: number) =>
+      connectionEvent({
+        type: "cdp-connection",
+        executionId,
+        elapsedMs: performance.now() - started,
+        ...(error ? { error } : {}),
+        ...(httpStatus === undefined ? {} : { httpStatus }),
+      });
     let grant: Access;
     try {
-      if (await routeAgent(req, socket, head, forwarded)) return;
-      const direct = /^\/(?:\?token=([A-Za-z0-9_-]{32,256}))?$/.exec(req.url ?? "");
-      if (direct && !forwarded) {
+      if (
+        await routeAgent(
+          req,
+          socket,
+          head,
+          forwarded,
+          cdpPath
+            ? (id) => reportCdp(id, "browser_controller_owner_moved", 503)
+            : undefined,
+        )
+      )
+        return;
+      if (direct) {
         if (!allowedOrigin(req)) throw Error("browser_access_denied");
         if (directCdpDigest) {
           const token = direct[1];
@@ -1900,6 +1999,7 @@ export async function createController(options: ControllerOptions) {
           throw Error("browser_worker_capacity_exceeded");
 
         const executionId = randomUUID();
+        requestedExecutionId = executionId;
         directCdpExecutions.add(executionId);
         // A WebSocket client waits for the upgrade response. Read EOF during startup.
         socket.once("end", () => socket.destroy());
@@ -1970,7 +2070,7 @@ export async function createController(options: ControllerOptions) {
               }
               grant =
                 auth?.type === "authenticate" &&
-                (await access(auth.token, "view", req));
+                (await access(grants.get(auth.token), "view", req));
               if (!grant) throw Error("browser_access_denied");
               const { control, resize, connections } = grant;
               // A replacement may overlap an authenticated control tunnel, not a startup.
@@ -2017,7 +2117,10 @@ export async function createController(options: ControllerOptions) {
         return;
       }
       const match = /^\/execution\/([a-f0-9]{64})$/.exec(req.url ?? "");
-      grant = match && (await access(match[1], "cdp", req));
+      const candidate = match ? grants.get(match[1]) : undefined;
+      if (candidate?.kind === "cdp")
+        requestedExecutionId ??= candidate.binding.executionId;
+      grant = await access(candidate, "cdp", req);
       if (!grant) throw Error("browser_access_denied");
       await ensureWorker(
         grant.binding,
@@ -2025,12 +2128,35 @@ export async function createController(options: ControllerOptions) {
       );
       if (socket.destroyed || grant.life.signal.aborted)
         throw Error("browser_execution_revoked");
-      cdp.handleUpgrade(req, socket, head, (client) =>
-        tunnel(client, grant.binding.endpoint.cdpUrl, grant),
-      );
+      let upgraded = false;
+      cdp.handleUpgrade(req, socket, head, (client) => {
+        upgraded = true;
+        tunnel(
+          client,
+          grant.binding.endpoint.cdpUrl,
+          grant,
+          undefined,
+          (error, httpStatus) =>
+            reportCdp(grant.binding.executionId, error, httpStatus),
+        );
+      });
+      // With no verifyClient hook, ws rejects malformed upgrades synchronously.
+      if (!upgraded)
+        reportCdp(grant.binding.executionId, "browser_cdp_handshake_rejected");
     } catch (error) {
       const status = errorStatus(error, grant);
-      const body = JSON.stringify({ error: errorCode(error, grant) });
+      const code = errorCode(error, grant);
+      const executionId = req.executionId ?? requestedExecutionId;
+      if (cdpPath || direct)
+        reportCdp(
+          grant?.binding.executionId ??
+            (typeof executionId === "string" && executionIdPattern.test(executionId)
+              ? executionId
+              : undefined),
+          code,
+          status,
+        );
+      const body = JSON.stringify({ error: code });
       socket.end(
         `HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
       );
@@ -2476,18 +2602,30 @@ export async function createController(options: ControllerOptions) {
     if (forwarded) throw Error("browser_controller_owner_moved");
     return owner.origin;
   }
-  async function routeAgent(req, destination, head?: Buffer, forwarded = false) {
+  async function routeAgent(
+    req,
+    destination,
+    head?: Buffer,
+    forwarded = false,
+    onUnavailable?: (id: string) => void,
+  ) {
     if (!ownership) return false;
     const match = /^\/execution\/([a-f0-9-]{36})\/(.+)$/.exec(req.url ?? "");
     const legacy = /^\/execution\/([a-f0-9]{64})(?:\/|$)/.exec(req.url ?? "");
     const id = match?.[1] ?? (legacy ? ownership.findCapability(legacy[1]) : undefined);
     if (!id) return false;
+    req.executionId = id;
     const peer = agentPeer(id, forwarded);
     if (peer) {
-      forwardControllerRequest(req, destination, peer, head);
+      forwardControllerRequest(
+        req,
+        destination,
+        peer,
+        head,
+        onUnavailable && (() => onUnavailable(id)),
+      );
       return true;
     }
-    req.executionId = id;
     if (match)
       req.url = match[2] === "view/socket" ? "/view/socket" : `/execution/${match[2]}`;
     return false;

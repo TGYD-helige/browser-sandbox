@@ -4010,6 +4010,7 @@ test("recovering grants report owner movement on agent HTTP, CDP and both viewer
     },
   };
   let worker;
+  const connectionEvents = [];
   const controller = await createController({
     ownership: {
       ...a,
@@ -4023,6 +4024,7 @@ test("recovering grants report owner movement on agent HTTP, CDP and both viewer
     port: 0,
     reconciliationMs: 60000,
     backend: { list: async () => (worker ? [worker] : []), remove: async () => {} },
+    onConnectionEvent: (event) => connectionEvents.push(event),
   });
   const sockets = new Set();
   let recovery;
@@ -4054,6 +4056,7 @@ test("recovering grants report owner movement on agent HTTP, CDP and both viewer
       { kind: "view", token: viewer, control: false, resize: false },
     ],
   });
+  await a.indexLegacy(await a.journal.read(id));
   worker = descriptor;
   recovery = controller.reconcile();
   recovery.catch(() => {});
@@ -4105,6 +4108,7 @@ test("recovering grants report owner movement on agent HTTP, CDP and both viewer
   const moved = "browser_controller_owner_moved";
   const responses = await Promise.all([
     refusedUpgrade(sessionPath),
+    refusedUpgrade(`/execution/${token}`),
     refusedUpgrade(`/execution/${id}/view/socket`),
     waitForControl(closed, signal),
   ]);
@@ -4114,7 +4118,15 @@ test("recovering grants report owner movement on agent HTTP, CDP and both viewer
       [503, moved],
       [503, moved],
       [503, moved],
+      [503, moved],
       [1013, moved],
+    ],
+  );
+  assert.deepEqual(
+    connectionEvents.map(({ elapsedMs, ...event }) => event),
+    [
+      { type: "cdp-connection", executionId: id, error: moved, httpStatus: 503 },
+      { type: "cdp-connection", executionId: id, error: moved, httpStatus: 503 },
     ],
   );
   resume.resolve();
@@ -4225,6 +4237,50 @@ test("released and finished Leases are never forwarded to their previous peer", 
   await b.complete(other);
   await a.refresh();
   assert.deepEqual(await probe(other), [403, "browser_access_denied"]);
+});
+
+test("logs a forwarded CDP handshake when the owning replica is unreachable", {
+  timeout: 5000,
+}, async (t) => {
+  const { a, b, ports, cleanups } = await fixture(t);
+  const events = [];
+  const controller = await createController({
+    ownership: a,
+    peerPort: ports[0],
+    port: 0,
+    reconciliationMs: 60000,
+    backend: { list: async () => [] },
+    onConnectionEvent: (event) => events.push(event),
+  });
+  cleanups.unshift(() => controller.stop({ finalize: false }));
+  await b.resolve(id, true);
+  await a.refresh();
+  const status = await new Promise((resolve, reject) => {
+    const probe = request(
+      `${controller.origin}/execution/${id}/${"a".repeat(64)}`,
+      {
+        headers: { Connection: "Upgrade", Upgrade: "websocket" },
+      },
+      (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      },
+    );
+    probe.once("error", reject);
+    probe.end();
+  });
+  assert.equal(status, 503);
+  assert.deepEqual(
+    events.map(({ elapsedMs, ...event }) => event),
+    [
+      {
+        type: "cdp-connection",
+        executionId: id,
+        error: "browser_controller_owner_moved",
+        httpStatus: 503,
+      },
+    ],
+  );
 });
 
 test("commands on a released finished Lease neither take it over nor discover Pods", async (t) => {
