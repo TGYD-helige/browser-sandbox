@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, request, STATUS_CODES } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -102,8 +102,8 @@ async function fixture(t, protocol = "browser-sandbox.worker/v2") {
 const fileUrl = (controller, endpoint) =>
   `${controller.origin + new URL(endpoint.wsEndpoint).pathname}/files/test`;
 
-async function assertForbiddenCdp(endpoint) {
-  const client = new WebSocket(endpoint.wsEndpoint);
+async function assertForbiddenCdp(endpoint, headers) {
+  const client = new WebSocket(endpoint.wsEndpoint, { headers });
   client.on("error", () => {});
   try {
     const [, response] = await once(client, "unexpected-response", {
@@ -115,6 +115,154 @@ async function assertForbiddenCdp(endpoint) {
     client.terminate();
   }
 }
+
+test("logs registration and managed CDP outcomes without exposing the endpoint", async (t) => {
+  const f = await fixture(t);
+  const upstream = new WebSocketServer({ server: f.worker });
+  upstream.on("connection", (socket) => {
+    socket.on("message", (raw) => {
+      const { id } = JSON.parse(String(raw));
+      socket.send(JSON.stringify({ id, result: {} }));
+    });
+  });
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const events = [];
+  const controller = await f.start({
+    onConnectionEvent: (event) => events.push(event),
+  });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  await assertForbiddenCdp(endpoint, { Origin: "https://other.example" });
+  const response = await new Promise((resolve, reject) => {
+    const malformed = request(
+      endpoint.wsEndpoint.replace(/^ws:/, "http:"),
+      {
+        headers: { Connection: "Upgrade", Upgrade: "websocket" },
+        signal: AbortSignal.timeout(3000),
+      },
+      resolve,
+    );
+    malformed.once("error", reject);
+    malformed.once("close", () =>
+      reject(Error("Malformed CDP upgrade ended without an HTTP rejection")),
+    );
+    malformed.end();
+  });
+  assert.equal(response.statusCode, 400);
+  response.resume();
+  const cdp = await connectCdp(endpoint.wsEndpoint);
+  try {
+    await cdp.call("Browser.getVersion");
+  } finally {
+    cdp.close();
+    await cdp.closed;
+  }
+  await controller.command({ op: "finalize", executionId });
+  await assertForbiddenCdp(endpoint);
+  await assert.rejects(
+    controller.command({ op: "register", executionId }),
+    /browser_execution_revoked/,
+  );
+  assert.deepEqual(
+    events.map(({ elapsedMs, ...event }) => {
+      assert(elapsedMs >= 0);
+      return event;
+    }),
+    [
+      { type: "registration", executionId },
+      {
+        type: "cdp-connection",
+        executionId,
+        error: "browser_access_denied",
+        httpStatus: 403,
+      },
+      { type: "cdp-connection", executionId, error: "browser_cdp_handshake_rejected" },
+      { type: "cdp-connection", executionId },
+      {
+        type: "cdp-connection",
+        executionId: undefined,
+        error: "browser_access_denied",
+        httpStatus: 403,
+      },
+      { type: "registration", executionId, error: "browser_execution_revoked" },
+    ],
+  );
+});
+
+for (const status of [200, 302, 502])
+  test(`logs a worker HTTP ${status} in place of an upstream CDP handshake`, {
+    timeout: 5000,
+  }, async (t) => {
+    const f = await fixture(t);
+    f.worker.on("upgrade", (_request, socket) => {
+      socket.end(
+        `HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\n\r\n`,
+      );
+    });
+    const logged = Promise.withResolvers();
+    const controller = await f.start({
+      onConnectionEvent: (event) => {
+        if (event.type === "cdp-connection") logged.resolve(event);
+      },
+    });
+    const executionId = randomUUID();
+    const { wsEndpoint } = await controller.command({ op: "register", executionId });
+    const cdp = await connectCdp(wsEndpoint, AbortSignal.timeout(3000));
+    await cdp.closed;
+    const { elapsedMs, ...event } = await logged.promise;
+    assert(elapsedMs >= 0);
+    assert.deepEqual(event, {
+      type: "cdp-connection",
+      executionId,
+      error: "browser_cdp_connect_failed",
+      httpStatus: status,
+    });
+  });
+
+test("logs generation loss when revoking an opening CDP connection", {
+  timeout: 5000,
+}, async (t) => {
+  const f = await fixture(t);
+  const upstream = new WebSocketServer({ server: f.worker });
+  upstream.on("connection", (socket) =>
+    socket.on("message", (raw) => {
+      socket.send(JSON.stringify({ id: JSON.parse(String(raw)).id, result: {} }));
+    }),
+  );
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const create = f.backend.create;
+  let checks = 0;
+  f.backend.create = async (placement) => {
+    const worker = await create(placement);
+    const request = worker.runtime.request;
+    worker.runtime.request = async (input) => {
+      const result = await request(input);
+      if (input.op === "worker_status" && ++checks === 3)
+        result.session.generation = "changed";
+      return result;
+    };
+    return worker;
+  };
+  const events = [];
+  const controller = await f.start({
+    onConnectionEvent: (event) => events.push(event),
+  });
+  const executionId = randomUUID();
+  const { wsEndpoint } = await controller.command({ op: "register", executionId });
+  const first = await connectCdp(wsEndpoint, AbortSignal.timeout(3000));
+  try {
+    await first.call("Browser.getVersion");
+  } finally {
+    first.close();
+    await first.closed;
+  }
+  const second = await connectCdp(wsEndpoint, AbortSignal.timeout(3000));
+  await second.closed;
+  assert.deepEqual(
+    events.filter((event) => event.type === "cdp-connection").map(({ error }) => error),
+    [undefined, "browser_session_lost"],
+  );
+});
 
 for (const requiresToken of [false, true])
   test(`a fixed CDP URL starts a new temporary worker for each connection (${requiresToken ? "token" : "default"})`, {

@@ -113,12 +113,14 @@ if (storageServer)
     storageServer.once("error", reject);
     storageServer.listen(8083, "0.0.0.0", resolve);
   });
+const logControllerEvent = (event: object) => console.log(JSON.stringify(event));
 const controller = await createController({
   profileStore: store,
   ownership,
   replicas,
   peerPort: Number(process.env.BROWSER_PEER_PORT ?? 8084),
-  onWorkerEvent: (event) => console.log(JSON.stringify(event)),
+  onWorkerEvent: logControllerEvent,
+  onConnectionEvent: logControllerEvent,
   backend,
   installationId: process.env.BROWSER_INSTALLATION ?? "default",
   stateDirectory: process.env.BROWSER_CONTROLLER_STATE ?? "/controller-data/executions",

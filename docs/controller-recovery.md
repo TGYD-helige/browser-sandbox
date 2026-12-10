@@ -20,6 +20,8 @@ The trusted host operation `controller_status` reports capacity, configured limi
 
 Creation is shared by clients waiting for the same execution. Disconnecting the last waiter cancels queued or incomplete creation. A cancelled partial allocation continues to consume capacity until owned cleanup or a complete discovery confirms its outcome. Queue overflow returns `browser_worker_queue_full`; status and cleanup errors never create a replacement worker or replay browser commands.
 
+Controller logs include JSON `registration` and `cdp-connection` events. Filter by `executionId` to match host registration, CDP connection, and existing worker lifecycle events. Connection success means the worker accepted the upstream socket and passed the generation check. Failures include a sanitized error code. The event includes `httpStatus` for explicit controller rejections and worker HTTP responses in place of an upgrade. When the WebSocket library rejects a malformed client upgrade, the controller records `browser_cdp_handshake_rejected` and the event can omit `httpStatus`. A rejected fixed or legacy endpoint may lack an execution ID if no registration was created or the grant cannot be resolved. Events omit endpoint URLs, access tokens, and Profile IDs.
+
 ## Reclamation and failure recovery
 
 An unused registration stays available for its first connection until the host finishes it or reconciliation finalizes it at the maximum registration lifetime. If an idle worker is finalized, the execution ends and its endpoint is revoked. To start a browser for a new execution, register a fresh execution ID.

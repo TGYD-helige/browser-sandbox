@@ -13,6 +13,7 @@ export function forwardControllerRequest(
   destination: ServerResponse | Duplex,
   origin: string,
   head?: Buffer,
+  onUnavailable?: () => void,
 ) {
   const target = new URL(req.url, origin);
   // URL normalization must never turn an agent execution route into trusted peer control.
@@ -48,10 +49,12 @@ export function forwardControllerRequest(
       if (destination.headersSent) destination.destroy();
       else destination.writeHead(503, { "content-type": "application/json" }).end(body);
     } else if (responseStarted) destination.destroy();
-    else
+    else {
+      onUnavailable?.();
       destination.end(
         `HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
       );
+    }
   });
   const rawHeaders = (response: IncomingMessage, exclude: string[] = []) =>
     response.rawHeaders
