@@ -96,6 +96,7 @@ export interface ExecutionBinding {
   cleanupUnconfirmed?: boolean;
   recoveryPersistPending?: boolean;
   fencePending?: boolean;
+  protocolUnverified?: boolean;
   workerDisappearing?: boolean;
   infrastructureOnly?: boolean;
   checkedAt?: number;
@@ -870,6 +871,7 @@ export async function createController(options: ControllerOptions) {
           "browser_worker_protocol_unsupported";
         throw Error("browser_worker_protocol_unsupported");
       }
+      binding.protocolUnverified = false;
     } catch (error) {
       if (
         !allowRevoked ||
@@ -877,6 +879,25 @@ export async function createController(options: ControllerOptions) {
         errorCode(error) !== "browser_execution_revoked"
       )
         throw error;
+      binding.protocolUnverified = false;
+    }
+  }
+  async function refreshRecoveredWorker(
+    binding: ExecutionBinding,
+    signal: AbortSignal,
+  ) {
+    if (!options.backend.list) return binding.worker;
+    const workers = await options.backend.list(signal);
+    try {
+      const worker = workers.find(
+        (item) =>
+          item.executionId === binding.executionId &&
+          item.incarnation === binding.incarnation,
+      );
+      adoptRecoveredWorker(binding, worker);
+      return worker;
+    } finally {
+      closeUnusedDiscovery(workers);
     }
   }
   function closeWorkerChannel(worker?: ManagedWorker) {
@@ -1418,16 +1439,19 @@ export async function createController(options: ControllerOptions) {
           if (binding.recoveryError === "browser_worker_protocol_unsupported")
             throw Error(binding.recoveryError);
           await waitForControl(binding.starting, signal);
+          if (binding.fencePending || binding.phase === "recovery-blocked") {
+            const worker = await refreshRecoveredWorker(binding, signal);
+            if (!worker || worker.stopped || worker.infrastructureOnly)
+              throw Error("browser_worker_lost");
+          }
           if (
             binding.worker &&
             !binding.worker.stopped &&
             !binding.worker.infrastructureOnly
           ) {
-            const needsProtocolCheck =
-              binding.fencePending || binding.phase === "recovery-blocked";
             if (binding.fencePending)
               await fenceRecoveredWorker(binding, binding.worker, true, signal);
-            if (needsProtocolCheck)
+            if (binding.protocolUnverified || binding.phase === "recovery-blocked")
               await verifyRecoveredWorkerProtocol(
                 binding,
                 binding.worker,
@@ -1461,34 +1485,11 @@ export async function createController(options: ControllerOptions) {
       }
       if (
         !blockedRetry &&
-        binding.phase === "recovery-blocked" &&
+        (binding.phase === "recovery-blocked" || binding.fencePending) &&
         options.backend.list
       ) {
-        const workers = await options.backend.list(signal);
-        try {
-          const worker = workers.find(
-            (item) =>
-              item.executionId === id && item.incarnation === binding.incarnation,
-          );
-          adoptRecoveredWorker(binding, worker);
-          if (!worker) {
-            confirmTerminatedWorker(binding);
-          } else if (
-            !worker.stopped &&
-            !worker.infrastructureOnly &&
-            !binding.stopConfirmed &&
-            !binding.cleanupUnconfirmed &&
-            binding.recoveryError !== "browser_profile_finalization_lost"
-          ) {
-            if (binding.fencePending)
-              await fenceRecoveredWorker(binding, worker, true, signal);
-            await verifyRecoveredWorkerProtocol(binding, worker, true, signal);
-            worker.runtime.setAutomation?.(automationCallbacks(binding));
-            await attachWorkerStorage(binding, signal);
-          }
-        } finally {
-          closeUnusedDiscovery(workers);
-        }
+        const worker = await refreshRecoveredWorker(binding, signal);
+        if (!worker) confirmTerminatedWorker(binding);
       }
       if (binding.worker?.stopped || binding.worker?.infrastructureOnly)
         confirmTerminatedWorker(binding);
@@ -1500,14 +1501,19 @@ export async function createController(options: ControllerOptions) {
         throw Error(binding.recoveryError);
       if (
         !blockedRetry &&
-        binding.fencePending &&
         binding.worker &&
         !binding.stopConfirmed &&
-        !binding.cleanupUnconfirmed
+        !binding.cleanupUnconfirmed &&
+        (binding.phase === "recovery-blocked" ||
+          binding.fencePending ||
+          binding.protocolUnverified)
       ) {
-        await fenceRecoveredWorker(binding, binding.worker, true, signal);
-        await verifyRecoveredWorkerProtocol(binding, binding.worker, true, signal);
+        if (binding.fencePending)
+          await fenceRecoveredWorker(binding, binding.worker, true, signal);
+        if (binding.protocolUnverified || binding.phase === "recovery-blocked")
+          await verifyRecoveredWorkerProtocol(binding, binding.worker, true, signal);
         binding.worker.runtime.setAutomation?.(automationCallbacks(binding));
+        if (!binding.storageConnection) await attachWorkerStorage(binding, signal);
       }
       if (request.ifIdle && binding.worker && !binding.stopConfirmed) {
         try {
@@ -2380,6 +2386,8 @@ export async function createController(options: ControllerOptions) {
       binding.worker = worker;
       binding.starting = Promise.resolve(worker);
       binding.slot = admission.restore();
+      if (!binding.stopConfirmed && (ownership || data.phase === "recovery-blocked"))
+        binding.protocolUnverified = true;
       if (worker.stopped || worker.infrastructureOnly) {
         binding.revoked = true;
         if (
@@ -2455,6 +2463,7 @@ export async function createController(options: ControllerOptions) {
             binding.viewerReleasePending = true;
           if (!supportedProtocol(status.protocol))
             throw Error("browser_worker_protocol_unsupported");
+          binding.protocolUnverified = false;
           if (
             !status.session ||
             (binding.generation &&
@@ -3017,11 +3026,11 @@ export async function createController(options: ControllerOptions) {
                           retryingSave || blockedProfile,
                         );
                       // A failed save has already revoked the worker's live session.
-                      if (!retryingSave)
+                      if (!retryingSave || binding.protocolUnverified)
                         await verifyRecoveredWorkerProtocol(
                           binding,
                           currentWorker,
-                          blockedProfile,
+                          retryingSave || blockedProfile,
                         );
                       if (!binding.storageConnection)
                         await attachWorkerStorage(binding, AbortSignal.timeout(10000));

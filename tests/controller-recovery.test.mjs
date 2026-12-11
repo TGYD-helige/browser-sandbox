@@ -2091,19 +2091,46 @@ test("takeover fence errors preserve durable recovery decision and Profile admis
         assert.equal(finalizeCalls, 0);
         assert.equal(f.resources.size, 1);
       } else if (scenario === "live-incompatible-finish") {
+        // First finish completes fence, then protocol probe times out; second finish must STILL verify protocol.
+        let statusCalls = 0;
+        const prevReq = worker.runtime.request;
+        worker.runtime.request = async (input) => {
+          if (input.op === "worker_status" && ++statusCalls === 1)
+            throw Error("browser_control_timeout");
+          return prevReq(input);
+        };
+        await assert.rejects(
+          replicaB.command({ op: "finish", executionId }),
+          /browser_control_timeout/,
+        );
         await assert.rejects(
           replicaB.command({ op: "finish", executionId }),
           /browser_worker_protocol_unsupported/,
         );
         assert.equal(fenceCount, 2);
+        assert.equal(statusCalls, 2);
         assert.equal(finalizeCalls, 0);
         assert.equal(f.resources.size, 1);
       } else if (scenario === "finalizing-pending-fence") {
-        await replicaB.command({ op: "finish", executionId });
-        assert.equal(fenceCount, 2);
-        assert.equal(currentEpoch, 2);
-        assert.equal(finalizeCalls, 1);
-        assert.equal(f.resources.size, 0);
+        // Reconcile on finalizing must also reject an incompatible live worker before finalize.
+        const reportV1 = true;
+        const prevReq = worker.runtime.request;
+        worker.runtime.request = async (input) => {
+          if (reportV1 && input.op === "worker_status")
+            return {
+              protocol: "browser-sandbox.worker/v1",
+              session: { state: "live" },
+            };
+          return prevReq(input);
+        };
+        await replicaB.reconcile(false);
+        assert.equal(finalizeCalls, 0);
+        assert.equal(f.resources.size, 1);
+        assert.equal(
+          (await replicaB.command({ op: "controller_status", executionId })).execution
+            .statusError,
+          "browser_worker_protocol_unsupported",
+        );
       } else {
         f.backend.fence = async () => {};
         t.mock.timers.tick(60000);
