@@ -1024,8 +1024,10 @@ test("unconfirmed persistent recovery becomes visible and retains its lease unti
 
 for (const outcome of [
   "worker recovers",
+  "worker recovers after revoked session",
   "worker returns absent",
   "worker Pod terminates",
+  "worker disappears from discovery",
 ])
   test(`a blocked Profile rechecks its exact worker after control loss: ${outcome}`, async (t) => {
     t.mock.timers.enable({ apis: ["Date"], now: 1000 });
@@ -1091,9 +1093,16 @@ for (const outcome of [
         await controller.stop();
         worker.stopped = true;
         controller = await f.start(recoveryOptions);
+      } else if (outcome === "worker disappears from discovery") {
+        f.resources.delete(worker.id);
       } else if (outcome === "worker returns absent") {
         worker.runtime.request = async (input) =>
           input.op === "finalize" ? { status: "absent" } : request(input);
+      } else if (outcome === "worker recovers after revoked session") {
+        worker.runtime.request = async (input) => {
+          if (input.op === "worker_status") throw Error("browser_execution_revoked");
+          return request(input);
+        };
       } else worker.runtime.request = request;
       t.mock.timers.tick(60000);
       await controller.reconcile();
@@ -1103,7 +1112,10 @@ for (const outcome of [
         assert.equal((await status()).statusError, "browser_profile_finalization_lost");
         await assert.rejects(controller.command(nextExecution), /browser_profile_busy/);
       } else {
-        if (outcome === "worker Pod terminates") {
+        if (
+          outcome === "worker Pod terminates" ||
+          outcome === "worker disappears from discovery"
+        ) {
           assert.equal(workerCalls, callsAfterRetry);
           assert.equal(
             events.find(
@@ -1121,6 +1133,204 @@ for (const outcome of [
       await controller.stop();
     }
   });
+
+function stoppedWorkerWithoutIp(worker) {
+  return {
+    id: worker.id,
+    executionId: worker.executionId,
+    incarnation: worker.incarnation,
+    profileId: worker.profileId,
+    stopped: true,
+    get origin() {
+      throw Error("browser_worker_not_ready");
+    },
+    get runtime() {
+      throw Error("browser_worker_not_ready");
+    },
+  };
+}
+
+test("terminated worker Pod without IP cleans up before entering recovery-blocked", async (t) => {
+  const f = await fixture(t);
+  const events = [];
+  const recoveryOptions = {
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+    onWorkerEvent: (event) => events.push(event),
+  };
+  const first = await f.start(recoveryOptions);
+  const executionId = randomUUID();
+  const profileId = "terminated-no-ip-profile";
+  const endpoint = await first.command({
+    op: "register",
+    executionId,
+    profileId,
+  });
+  await fetch(fileUrl(first, endpoint));
+  const [worker] = f.resources.values();
+  await first.stop();
+  f.resources.set(worker.id, stoppedWorkerWithoutIp(worker));
+  const second = await f.start(recoveryOptions);
+  try {
+    await second.reconcile();
+    const status = await second.command({ op: "controller_status", executionId });
+    assert.equal(status.execution.phase, "finished");
+    assert.equal(f.resources.size, 0);
+    assert.equal(
+      events.find(
+        (event) => event.type === "removed" && event.executionId === executionId,
+      )?.error,
+      "browser_profile_finalization_lost",
+    );
+    await second.command({
+      op: "register",
+      executionId: randomUUID(),
+      profileId,
+    });
+  } finally {
+    worker.runtime.close?.();
+    await second.stop();
+  }
+});
+
+test("host finish cleans up stopped or vanished Profile workers and browser_worker_not_ready stays retryable", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const events = [];
+  const recoveryOptions = {
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+    onWorkerEvent: (event) => events.push(event),
+  };
+  const first = await f.start(recoveryOptions);
+  const stoppedId = randomUUID();
+  const stoppedProfile = "finish-stopped-profile";
+  const ep1 = await first.command({
+    op: "register",
+    executionId: stoppedId,
+    profileId: stoppedProfile,
+  });
+  await fetch(fileUrl(first, ep1));
+  const [worker1] = f.resources.values();
+  await first.stop();
+  f.resources.set(worker1.id, stoppedWorkerWithoutIp(worker1));
+  const second = await f.start(recoveryOptions);
+  try {
+    // Host finish before reconcile() handles a stopped worker without touching runtime.
+    await second.command({ op: "finish", executionId: stoppedId });
+    assert.equal(
+      events.find(
+        (event) => event.type === "removed" && event.executionId === stoppedId,
+      )?.error,
+      "browser_profile_finalization_lost",
+    );
+    await second.command({
+      op: "register",
+      executionId: randomUUID(),
+      profileId: stoppedProfile,
+    });
+
+    // A blocked Profile with browser_worker_not_ready retries and host finish records loss on absence.
+    const blockedId = randomUUID();
+    const blockedProfile = "not-ready-profile";
+    const ep2 = await second.command({
+      op: "register",
+      executionId: blockedId,
+      profileId: blockedProfile,
+    });
+    await fetch(fileUrl(second, ep2));
+    const worker2 = [...f.resources.values()].find((w) => w.executionId === blockedId);
+    const origRequest = worker2.runtime.request;
+    let calls = 0;
+    worker2.runtime.request = async () => {
+      calls++;
+      throw Error("browser_worker_not_ready");
+    };
+    try {
+      await assert.rejects(
+        second.command({ op: "finish", executionId: blockedId }),
+        /browser_worker_not_ready/,
+      );
+      for (const delay of [0, 1000, 2000]) {
+        t.mock.timers.tick(delay);
+        await second.reconcile();
+      }
+      const blocked = await second.command({
+        op: "controller_status",
+        executionId: blockedId,
+      });
+      assert.equal(blocked.execution.phase, "recovery-blocked");
+      assert.equal(blocked.execution.statusError, "browser_worker_not_ready");
+      const beforeRetry = calls;
+      t.mock.timers.tick(60000);
+      await second.reconcile();
+      assert.ok(calls > beforeRetry, "browser_worker_not_ready must keep retrying");
+      f.resources.delete(worker2.id);
+      await second.command({ op: "finish", executionId: blockedId });
+      assert.equal(
+        events.find(
+          (event) => event.type === "removed" && event.executionId === blockedId,
+        )?.error,
+        "browser_profile_finalization_lost",
+      );
+      await second.command({
+        op: "register",
+        executionId: randomUUID(),
+        profileId: blockedProfile,
+      });
+    } finally {
+      worker2.runtime.request = origRequest;
+    }
+  } finally {
+    worker1.runtime.close?.();
+    await second.stop();
+  }
+});
+
+test("unconfirmed partial creation with a disappeared Profile worker does not report Profile loss", async (t) => {
+  const f = await fixture(t);
+  const events = [];
+  const executionId = randomUUID();
+  const profileId = "partial-creation-profile";
+  const journal = await createExecutionJournal({
+    directory: f.directory,
+    installationId: "test",
+  });
+  await journal.create(executionId, {
+    profileId,
+    storageMode: "volume",
+    incarnation: randomUUID(),
+    allowedDomains: [],
+    registeredAt: Date.now(),
+    lastActivityAt: Date.now(),
+    phase: "recovery-required",
+    cleanupUnconfirmed: true,
+    workerProtocol: "browser-sandbox.worker/v1",
+    grants: [],
+  });
+  const controller = await f.start({
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+    onWorkerEvent: (event) => events.push(event),
+  });
+  try {
+    await controller.reconcile();
+    const status = await controller.command({ op: "controller_status", executionId });
+    assert.equal(status.execution.phase, "finished");
+    const removed = events.find(
+      (event) => event.type === "removed" && event.executionId === executionId,
+    );
+    assert.ok(removed);
+    assert.equal(removed.error, undefined);
+    await controller.command({
+      op: "register",
+      executionId: randomUUID(),
+      profileId,
+    });
+  } finally {
+    await controller.stop();
+  }
+});
 
 test("late protocol mismatch preserves the original endpoint through compatible rollback", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });

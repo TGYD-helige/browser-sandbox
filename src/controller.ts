@@ -272,9 +272,8 @@ export async function createController(options: ControllerOptions) {
       const binding = bindings.get(lease.executionId);
       if (!localLease(lease) && binding?.recovered && !recovered.has(id)) {
         adoptRecoveredWorker(binding, undefined);
-        binding.stopConfirmed = true;
-        binding.cleanupUnconfirmed = false;
-        binding.finalResult ??= { stopped: true, used: true, graceful: false };
+        if (!binding.stopConfirmed) confirmTerminatedWorker(binding);
+        else binding.cleanupUnconfirmed = false;
         binding.phase = "cleanup-pending";
         const finish = { op: "finalize", executionId: binding.executionId };
         if (binding.executionId === owningExecutionId) await dispatch(finish);
@@ -728,7 +727,9 @@ export async function createController(options: ControllerOptions) {
     return result;
   }
   function confirmTerminatedWorker(binding: ExecutionBinding) {
-    if (binding.confirmedCommit?.incarnation === binding.incarnation) {
+    if (binding.cleanupUnconfirmed) {
+      binding.finalResult = { stopped: true, used: false };
+    } else if (binding.confirmedCommit?.incarnation === binding.incarnation) {
       binding.finalResult = finalizationResult(binding, { status: "absent" });
     } else {
       binding.finalResult = { stopped: true, used: true, graceful: false };
@@ -1189,6 +1190,7 @@ export async function createController(options: ControllerOptions) {
     request: any,
     peer?: ControlPeer,
     signal = AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+    blockedRetry = false,
   ): Promise<any> {
     if (signal.aborted) throw Error("browser_control_timeout");
     if (request?.op === "controller_status") {
@@ -1374,7 +1376,11 @@ export async function createController(options: ControllerOptions) {
         }
         return { status: "absent" };
       }
-      if (binding.phase === "recovery-blocked" && options.backend.list) {
+      if (
+        !blockedRetry &&
+        binding.phase === "recovery-blocked" &&
+        options.backend.list
+      ) {
         const workers = await options.backend.list(signal);
         try {
           const worker = workers.find(
@@ -1382,13 +1388,11 @@ export async function createController(options: ControllerOptions) {
               item.executionId === id && item.incarnation === binding.incarnation,
           );
           adoptRecoveredWorker(binding, worker);
-          if (worker?.stopped && !binding.stopConfirmed) {
-            confirmTerminatedWorker(binding);
-          } else if (!worker) {
-            binding.stopConfirmed = true;
-            binding.finalResult ??= { stopped: true, used: true, graceful: false };
-            binding.cleanupUnconfirmed = false;
+          if (!worker) {
+            if (!binding.stopConfirmed) confirmTerminatedWorker(binding);
+            else binding.cleanupUnconfirmed = false;
           } else if (
+            !worker.stopped &&
             !binding.stopConfirmed &&
             !binding.cleanupUnconfirmed &&
             binding.recoveryError !== "browser_profile_finalization_lost"
@@ -1400,6 +1404,8 @@ export async function createController(options: ControllerOptions) {
           closeUnusedDiscovery(workers);
         }
       }
+      if (binding.worker?.stopped && !binding.stopConfirmed)
+        confirmTerminatedWorker(binding);
       if (
         binding.recoveryError === "browser_profile_finalization_lost" &&
         !binding.stopConfirmed &&
@@ -1435,7 +1441,7 @@ export async function createController(options: ControllerOptions) {
       }
       binding.reclaimReason ??= "host-finish";
       revokeExecution(binding);
-      binding.phase = "finalizing";
+      if (!blockedRetry) binding.phase = "finalizing";
       await binding.starting?.catch(() => {});
       if (binding.cleanupUnconfirmed) {
         if (!binding.worker) {
@@ -1456,7 +1462,7 @@ export async function createController(options: ControllerOptions) {
         }
         binding.cleanupUnconfirmed = false;
       }
-      await persist(binding);
+      if (!blockedRetry) await persist(binding);
       let finalizationError: Error | undefined;
       let result = binding.finalResult ?? { used: false, stopped: true };
       if (binding.worker) {
@@ -2275,8 +2281,18 @@ export async function createController(options: ControllerOptions) {
       binding.worker = worker;
       binding.starting = Promise.resolve(worker);
       binding.slot = admission.restore();
-      if (worker.stopped && data.phase === "recovery-blocked") {
+      if (worker.stopped) {
         binding.revoked = true;
+        if (!binding.stopConfirmed && !supportedProtocol(binding.workerProtocol)) {
+          binding.phase = "recovery-required";
+          binding.recoveryError = binding.statusError =
+            "browser_worker_protocol_unsupported";
+        } else if (
+          data.phase !== "recovery-blocked" &&
+          data.phase !== "cleanup-pending"
+        ) {
+          binding.phase = "recovery-required";
+        }
         return;
       }
       try {
@@ -2423,13 +2439,13 @@ export async function createController(options: ControllerOptions) {
       }
     }
     try {
-      if (ownership && !worker.infrastructureOnly)
+      if (ownership && !worker.infrastructureOnly && !worker.stopped)
         await options.backend.fence?.(
           worker,
           ownership.epoch(worker.executionId),
           AbortSignal.timeout(15000),
         );
-      if (worker.infrastructureOnly) {
+      if (worker.infrastructureOnly || worker.stopped) {
         await persist(binding);
         return;
       }
@@ -2808,23 +2824,18 @@ export async function createController(options: ControllerOptions) {
                       worker.executionId === binding.executionId &&
                       worker.incarnation === binding.incarnation,
                   );
-                  if (blockedProfile && worker?.stopped) {
+                  if (
+                    worker?.stopped &&
+                    !binding.stopConfirmed &&
+                    binding.recoveryError !== "browser_worker_protocol_unsupported"
+                  ) {
                     adoptRecoveredWorker(binding, worker);
                     confirmTerminatedWorker(binding);
                     binding.phase = "cleanup-pending";
                   } else if (!worker) {
-                    if (blockedProfile)
-                      binding.finalResult = finalizationResult(binding, {
-                        status: "absent",
-                      });
                     adoptRecoveredWorker(binding, undefined);
-                    binding.cleanupUnconfirmed = false;
-                    binding.stopConfirmed = true;
-                    binding.finalResult ??= {
-                      stopped: true,
-                      used: true,
-                      graceful: false,
-                    };
+                    if (!binding.stopConfirmed) confirmTerminatedWorker(binding);
+                    else binding.cleanupUnconfirmed = false;
                     binding.phase = "cleanup-pending";
                   } else if (
                     binding.recoveryError === "browser_worker_protocol_unsupported" &&
@@ -2848,18 +2859,25 @@ export async function createController(options: ControllerOptions) {
                         automationCallbacks(binding),
                       );
                       // A failed save has already revoked the worker's live session.
-                      if (!retryingSave) {
+                      if (
+                        !retryingSave &&
+                        (!blockedProfile || !supportedProtocol(binding.workerProtocol))
+                      ) {
                         const status = await readWorkerStatus(currentWorker);
                         if (!supportedProtocol(status.protocol))
                           throw Error("browser_worker_protocol_unsupported");
                       }
                       if (!binding.storageConnection)
                         await attachWorkerStorage(binding, AbortSignal.timeout(10000));
-                      if (blockedProfile) binding.phase = "finalizing";
-                      await dispatch({
-                        op: "finalize",
-                        executionId: binding.executionId,
-                      });
+                      await dispatch(
+                        {
+                          op: "finalize",
+                          executionId: binding.executionId,
+                        },
+                        undefined,
+                        undefined,
+                        blockedProfile,
+                      );
                     } catch (error) {
                       if (
                         !binding.profileId &&
@@ -2953,14 +2971,20 @@ export async function createController(options: ControllerOptions) {
                 binding.recoveryAttempts >= 3 &&
                 bindings.has(binding.executionId)
               ) {
+                const stateChanged =
+                  !blockedProfile ||
+                  binding.phase !== "recovery-blocked" ||
+                  previousRecoveryError !== binding.statusError;
                 binding.phase = "recovery-blocked";
                 binding.recoveryError = binding.statusError;
                 binding.recoveryRetryAt = binding.checkedAt + relistMs;
-                try {
-                  await persist(binding);
-                } catch {
-                  binding.statusError = binding.recoveryError =
-                    "browser_execution_journal_unavailable";
+                if (stateChanged) {
+                  try {
+                    await persist(binding);
+                  } catch {
+                    binding.statusError = binding.recoveryError =
+                      "browser_execution_journal_unavailable";
+                  }
                 }
                 if (!blockedProfile || previousRecoveryError !== binding.recoveryError)
                   event(binding, "recovery-blocked", { error: binding.recoveryError });
@@ -3137,7 +3161,7 @@ function isOwnershipChange(code: string) {
 }
 
 function retryableProfileRecovery(code?: string) {
-  return /^(?:browser_control_(?:disconnected|unavailable|timeout)|browser_(?:worker_discovery_failed|kubernetes_unavailable|docker_unavailable))$/.test(
+  return /^(?:browser_control_(?:disconnected|unavailable|timeout)|browser_(?:worker_not_ready|worker_discovery_failed|kubernetes_unavailable|docker_unavailable))$/.test(
     code ?? "",
   );
 }

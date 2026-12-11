@@ -213,6 +213,9 @@ async function fixture(
                     uid: state.listOwner,
                   })),
                 },
+                spec: state.specOverride
+                  ? { ...state.pod.spec, ...state.specOverride }
+                  : state.pod.spec,
                 status: state.statusOverride ?? {
                   phase: "Running",
                   podIP: "10.42.1.4",
@@ -573,9 +576,21 @@ test("Kubernetes discovery only confirms exit for a terminal non-restarting work
     reason: "DeadlineExceeded",
     containerStatuses: [terminated],
   };
-  const [worker] = await backend.list(signal);
-  assert.equal(worker.id, original.id);
-  assert.equal(worker.stopped, true);
+  state.specOverride = { restartPolicy: "OnFailure" };
+  assert.equal((await backend.list(signal))[0].stopped, undefined);
+  state.specOverride = undefined;
+  for (const status of [
+    { phase: "Failed", reason: "DeadlineExceeded", containerStatuses: [terminated] },
+    {
+      phase: "Succeeded",
+      containerStatuses: [{ name: "worker", state: { terminated: { exitCode: 0 } } }],
+    },
+  ]) {
+    state.statusOverride = status;
+    const [worker] = await backend.list(signal);
+    assert.equal(worker.id, original.id);
+    assert.equal(worker.stopped, true);
+  }
 });
 
 test("unschedulable and image-pull failures return explicit errors after owned cleanup", async (t) => {
