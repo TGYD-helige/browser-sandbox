@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  open,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer, request, STATUS_CODES } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +19,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { connectCdp } from "../dist/cdp.js";
 import { createController } from "../dist/controller.js";
 import { createExecutionJournal } from "../dist/execution-journal.js";
+import { KubernetesError } from "../dist/kubernetes-api.js";
 
 async function fixture(t, protocol = "browser-sandbox.worker/v2") {
   const directory = await mkdtemp(join(tmpdir(), "controller-recovery-"));
@@ -1112,19 +1121,23 @@ for (const outcome of [
         assert.equal((await status()).statusError, "browser_profile_finalization_lost");
         await assert.rejects(controller.command(nextExecution), /browser_profile_busy/);
       } else {
+        const finishedStatus = await status();
+        assert.equal(finishedStatus.phase, "finished");
         if (
           outcome === "worker Pod terminates" ||
           outcome === "worker disappears from discovery"
         ) {
           assert.equal(workerCalls, callsAfterRetry);
+          assert.equal(finishedStatus.statusError, "browser_profile_finalization_lost");
           assert.equal(
             events.find(
               (event) => event.type === "removed" && event.executionId === executionId,
             )?.error,
             "browser_profile_finalization_lost",
           );
+        } else {
+          assert.equal(finishedStatus.statusError, undefined);
         }
-        assert.equal((await status()).phase, "finished");
         assert.equal(f.resources.size, 0);
         await controller.command(nextExecution);
       }
@@ -1287,17 +1300,18 @@ test("host finish cleans up stopped or vanished Profile workers and browser_work
   }
 });
 
-test("unconfirmed partial creation with a disappeared Profile worker does not report Profile loss", async (t) => {
+test("unconfirmed or unpublished starting creations do not report Profile loss on termination", async (t) => {
   const f = await fixture(t);
   const events = [];
-  const executionId = randomUUID();
-  const profileId = "partial-creation-profile";
+  const partialId = randomUUID();
+  const startingId = randomUUID();
+  const startingIncarnation = randomUUID();
   const journal = await createExecutionJournal({
     directory: f.directory,
     installationId: "test",
   });
-  await journal.create(executionId, {
-    profileId,
+  await journal.create(partialId, {
+    profileId: "partial-creation-profile",
     storageMode: "volume",
     incarnation: randomUUID(),
     allowedDomains: [],
@@ -1308,6 +1322,26 @@ test("unconfirmed partial creation with a disappeared Profile worker does not re
     workerProtocol: "browser-sandbox.worker/v1",
     grants: [],
   });
+  await journal.create(startingId, {
+    profileId: "starting-unpublished-profile",
+    storageMode: "volume",
+    incarnation: startingIncarnation,
+    allowedDomains: [],
+    registeredAt: Date.now(),
+    lastActivityAt: Date.now(),
+    phase: "starting",
+    workerProtocol: "browser-sandbox.worker/v1",
+    grants: [],
+  });
+  f.resources.set(
+    "starting-worker",
+    stoppedWorkerWithoutIp({
+      id: "starting-worker",
+      executionId: startingId,
+      incarnation: startingIncarnation,
+      profileId: "starting-unpublished-profile",
+    }),
+  );
   const controller = await f.start({
     profileStore: { open: () => ({ close: async () => {} }) },
     reconciliationMs: 60000,
@@ -1315,19 +1349,172 @@ test("unconfirmed partial creation with a disappeared Profile worker does not re
   });
   try {
     await controller.reconcile();
-    const status = await controller.command({ op: "controller_status", executionId });
-    assert.equal(status.execution.phase, "finished");
-    const removed = events.find(
-      (event) => event.type === "removed" && event.executionId === executionId,
-    );
-    assert.ok(removed);
-    assert.equal(removed.error, undefined);
-    await controller.command({
-      op: "register",
-      executionId: randomUUID(),
-      profileId,
-    });
+    for (const [id, profileId] of [
+      [partialId, "partial-creation-profile"],
+      [startingId, "starting-unpublished-profile"],
+    ]) {
+      const status = await controller.command({
+        op: "controller_status",
+        executionId: id,
+      });
+      assert.equal(status.execution.phase, "finished");
+      assert.equal(status.execution.statusError, undefined);
+      const removed = events.find(
+        (event) => event.type === "removed" && event.executionId === id,
+      );
+      assert.ok(removed);
+      assert.equal(removed.error, undefined);
+      await controller.command({
+        op: "register",
+        executionId: randomUUID(),
+        profileId,
+      });
+    }
   } finally {
+    await controller.stop();
+  }
+});
+
+test("blocked Profile retries survive transient K8s 503, storage attach race, and journal write failure", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  let listError;
+  const origList = f.backend.list;
+  f.backend.list = async (...args) => {
+    if (listError) throw listError;
+    return origList(...args);
+  };
+  const recoveryOptions = {
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+  };
+  const controller = await f.start(recoveryOptions);
+  const executionId = randomUUID();
+  const profileId = "transient-errors-profile";
+  const endpoint = await controller.command({
+    op: "register",
+    executionId,
+    profileId,
+  });
+  await fetch(fileUrl(controller, endpoint));
+  const [worker] = f.resources.values();
+  const origRequest = worker.runtime.request;
+  const origAttach = worker.runtime.attachStorage;
+  worker.runtime.request = async () => {
+    throw Error("browser_control_unavailable");
+  };
+  const status = async () =>
+    (await controller.command({ op: "controller_status", executionId })).execution;
+  try {
+    await assert.rejects(
+      controller.command({ op: "finish", executionId }),
+      /browser_control_unavailable/,
+    );
+    for (const delay of [0, 1000]) {
+      t.mock.timers.tick(delay);
+      await controller.reconcile();
+    }
+    // Fail the journal write when recording recovery-blocked after the 3rd control failure.
+    worker.runtime.request = async () => {
+      await chmod(f.directory, 0o500);
+      throw Error("browser_control_unavailable");
+    };
+    t.mock.timers.tick(2000);
+    await controller.reconcile();
+    assert.equal((await status()).phase, "recovery-blocked");
+    assert.equal((await status()).statusError, "browser_execution_journal_unavailable");
+    // While the journal is still unwritable, retry preserves the original control cause.
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    assert.equal((await status()).phase, "recovery-blocked");
+    assert.equal((await status()).statusError, "browser_execution_journal_unavailable");
+    await chmod(f.directory, 0o700);
+
+    // Next retry hits transient K8s HTTP 503 during discovery -> stays retryable.
+    listError = new KubernetesError(503);
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    assert.equal((await status()).phase, "recovery-blocked");
+    listError = undefined;
+
+    // Next retry hits storage attach race after re-adopting a discovered worker -> stays retryable.
+    worker.runtime.request = origRequest;
+    worker.runtime.attachStorage = async () => {
+      throw Error("browser_storage_already_attached");
+    };
+    const origList2 = f.backend.list;
+    f.backend.list = async (...args) =>
+      (await origList2(...args)).map((item) => ({ ...item }));
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    f.backend.list = origList2;
+    assert.equal((await status()).phase, "recovery-blocked");
+    assert.equal((await status()).statusError, "browser_storage_already_attached");
+
+    // Once storage attach clears, recovery finishes cleanly.
+    worker.runtime.attachStorage = origAttach;
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    assert.equal((await status()).phase, "finished");
+    assert.equal((await status()).statusError, undefined);
+    await controller.command({ op: "register", executionId: randomUUID(), profileId });
+  } finally {
+    await chmod(f.directory, 0o700).catch(() => {});
+    listError = undefined;
+    f.backend.list = origList;
+    worker.runtime.request = origRequest;
+    worker.runtime.attachStorage = origAttach;
+    await controller.stop();
+  }
+});
+
+test("permanent K8s 403 discovery error stops blocked Profile retries", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  let listCalls = 0;
+  let listError;
+  const origList = f.backend.list;
+  f.backend.list = async (...args) => {
+    listCalls++;
+    if (listError) throw listError;
+    return origList(...args);
+  };
+  const controller = await f.start({
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({
+    op: "register",
+    executionId,
+    profileId: "forbidden-discovery-profile",
+  });
+  await fetch(fileUrl(controller, endpoint));
+  const [worker] = f.resources.values();
+  const origRequest = worker.runtime.request;
+  worker.runtime.request = async () => {
+    throw Error("browser_control_unavailable");
+  };
+  try {
+    await assert.rejects(
+      controller.command({ op: "finish", executionId }),
+      /browser_control_unavailable/,
+    );
+    for (const delay of [0, 1000, 2000]) {
+      t.mock.timers.tick(delay);
+      await controller.reconcile();
+    }
+    listError = new KubernetesError(403);
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    const callsAfterForbidden = listCalls;
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    assert.equal(listCalls, callsAfterForbidden);
+  } finally {
+    listError = undefined;
+    f.backend.list = origList;
+    worker.runtime.request = origRequest;
     await controller.stop();
   }
 });

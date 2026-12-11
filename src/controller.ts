@@ -94,6 +94,8 @@ export interface ExecutionBinding {
   viewerReleasePreparing?: true;
   viewerReleasePreviousToken?: string;
   cleanupUnconfirmed?: boolean;
+  unpublished?: boolean;
+  recoveryPersistPending?: boolean;
   infrastructureOnly?: boolean;
   checkedAt?: number;
   idleProtection?: string;
@@ -727,7 +729,7 @@ export async function createController(options: ControllerOptions) {
     return result;
   }
   function confirmTerminatedWorker(binding: ExecutionBinding) {
-    if (binding.cleanupUnconfirmed) {
+    if (binding.cleanupUnconfirmed || binding.unpublished) {
       binding.finalResult = { stopped: true, used: false };
     } else if (binding.confirmedCommit?.incarnation === binding.incarnation) {
       binding.finalResult = finalizationResult(binding, { status: "absent" });
@@ -1218,7 +1220,11 @@ export async function createController(options: ControllerOptions) {
                 phase: binding?.phase ?? (finished.has(id) ? "finished" : "absent"),
                 checkedAt: binding?.checkedAt,
                 idleProtection: binding?.idleProtection,
-                statusError: binding?.statusError,
+                statusError:
+                  binding?.statusError ??
+                  (record?.data.recoveryError === "browser_profile_finalization_lost"
+                    ? record.data.recoveryError
+                    : undefined),
                 recoveryAttempts: binding?.recoveryAttempts,
                 reclaimReason: binding?.reclaimReason ?? record?.data.reclaimReason,
               },
@@ -2243,6 +2249,7 @@ export async function createController(options: ControllerOptions) {
       // Journal v1 originally described worker protocol v1.
       workerProtocol: data.workerProtocol ?? LEGACY_WORKER_PROTOCOL,
       cleanupUnconfirmed: data.cleanupUnconfirmed,
+      unpublished: data.phase === "starting" && !data.endpoint ? true : undefined,
       recoveryAttempts: data.recoveryAttempts,
       recoveryError: data.recoveryError,
       statusError: data.recoveryError,
@@ -2800,6 +2807,14 @@ export async function createController(options: ControllerOptions) {
                   }
                 }
                 if (Date.now() < (binding.recoveryRetryAt ?? 0)) return;
+                if (binding.recoveryPersistPending) {
+                  try {
+                    await persist(binding);
+                    binding.recoveryPersistPending = false;
+                  } catch {
+                    throw Error("browser_execution_journal_unavailable");
+                  }
+                }
                 if (
                   binding.recoveryError === "browser_worker_protocol_unsupported" &&
                   binding.profileId &&
@@ -2949,7 +2964,14 @@ export async function createController(options: ControllerOptions) {
               });
             } catch (error) {
               binding.checkedAt = Date.now();
-              binding.statusError = errorCode(error);
+              const code = errorCode(error);
+              binding.statusError = code;
+              const recoveryCode = isTransientKubernetesError(error, code)
+                ? "browser_kubernetes_unavailable"
+                : code === "browser_execution_journal_unavailable" &&
+                    retryableProfileRecovery(previousRecoveryError)
+                  ? previousRecoveryError
+                  : code;
               binding.idleProtection = "unknown";
               if (binding.revoked)
                 binding.recoveryRetryAt =
@@ -2974,20 +2996,24 @@ export async function createController(options: ControllerOptions) {
                 const stateChanged =
                   !blockedProfile ||
                   binding.phase !== "recovery-blocked" ||
-                  previousRecoveryError !== binding.statusError;
+                  previousRecoveryError !== recoveryCode ||
+                  binding.recoveryPersistPending === true;
                 binding.phase = "recovery-blocked";
-                binding.recoveryError = binding.statusError;
+                binding.recoveryError = recoveryCode;
                 binding.recoveryRetryAt = binding.checkedAt + relistMs;
                 if (stateChanged) {
                   try {
                     await persist(binding);
+                    binding.recoveryPersistPending = false;
                   } catch {
-                    binding.statusError = binding.recoveryError =
-                      "browser_execution_journal_unavailable";
+                    binding.recoveryPersistPending = true;
+                    binding.statusError = "browser_execution_journal_unavailable";
                   }
                 }
                 if (!blockedProfile || previousRecoveryError !== binding.recoveryError)
-                  event(binding, "recovery-blocked", { error: binding.recoveryError });
+                  event(binding, "recovery-blocked", {
+                    error: binding.statusError ?? binding.recoveryError,
+                  });
               }
               /* Unknown status or failed finalization retains resources and ownership. */
             }
@@ -3160,8 +3186,17 @@ function isOwnershipChange(code: string) {
   );
 }
 
+function isTransientKubernetesError(error: unknown, code: string) {
+  const status = (error as { status?: unknown })?.status;
+  return (
+    code === "browser_kubernetes_operation_failed" &&
+    typeof status === "number" &&
+    (status === 429 || (status >= 500 && status <= 599))
+  );
+}
+
 function retryableProfileRecovery(code?: string) {
-  return /^(?:browser_control_(?:disconnected|unavailable|timeout)|browser_(?:worker_not_ready|worker_discovery_failed|kubernetes_unavailable|docker_unavailable))$/.test(
+  return /^(?:browser_control_(?:disconnected|unavailable|timeout)|browser_(?:worker_not_ready|worker_discovery_failed|kubernetes_unavailable|docker_unavailable|storage_already_attached))$/.test(
     code ?? "",
   );
 }
