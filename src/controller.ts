@@ -2293,15 +2293,17 @@ export async function createController(options: ControllerOptions) {
       binding.slot = admission.restore();
       if (worker.stopped) {
         binding.revoked = true;
-        if (!binding.stopConfirmed && !supportedProtocol(binding.workerProtocol)) {
+        if (
+          !binding.stopConfirmed &&
+          (!supportedProtocol(binding.workerProtocol) ||
+            binding.recoveryError === "browser_worker_protocol_unsupported")
+        ) {
           binding.phase = "recovery-required";
           binding.recoveryError = binding.statusError =
             "browser_worker_protocol_unsupported";
-        } else if (
-          data.phase !== "recovery-blocked" &&
-          data.phase !== "cleanup-pending"
-        ) {
-          binding.phase = "recovery-required";
+        } else {
+          confirmTerminatedWorker(binding);
+          binding.phase = "cleanup-pending";
         }
         return;
       }
@@ -2383,7 +2385,15 @@ export async function createController(options: ControllerOptions) {
       }
     } else if (data.phase !== "registered") {
       binding.revoked = true;
-      if (data.phase !== "recovery-blocked") binding.phase = "recovery-required";
+      if (
+        data.phase === "recovery-blocked" &&
+        binding.recoveryError !== "browser_worker_protocol_unsupported"
+      ) {
+        confirmTerminatedWorker(binding);
+        binding.phase = "cleanup-pending";
+      } else if (data.phase !== "recovery-blocked") {
+        binding.phase = "recovery-required";
+      }
     }
     if (
       [
@@ -2882,13 +2892,19 @@ export async function createController(options: ControllerOptions) {
                         automationCallbacks(binding),
                       );
                       // A failed save has already revoked the worker's live session.
-                      if (
-                        !retryingSave &&
-                        (!blockedProfile || !supportedProtocol(binding.workerProtocol))
-                      ) {
-                        const status = await readWorkerStatus(currentWorker);
-                        if (!supportedProtocol(status.protocol))
-                          throw Error("browser_worker_protocol_unsupported");
+                      if (!retryingSave) {
+                        try {
+                          const status = await readWorkerStatus(currentWorker);
+                          if (!supportedProtocol(status.protocol))
+                            throw Error("browser_worker_protocol_unsupported");
+                        } catch (error) {
+                          if (
+                            !blockedProfile ||
+                            !supportedProtocol(binding.workerProtocol) ||
+                            errorCode(error) !== "browser_execution_revoked"
+                          )
+                            throw error;
+                        }
                       }
                       if (!binding.storageConnection)
                         await attachWorkerStorage(binding, AbortSignal.timeout(10000));

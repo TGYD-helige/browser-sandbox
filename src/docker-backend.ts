@@ -363,6 +363,16 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
         return workers;
       } catch (error) {
         for (const worker of workers) worker.runtime.close?.();
+        if (
+          error?.message === "browser_docker_operation_failed" &&
+          error?.statusCode === 404
+        )
+          throw Object.assign(
+            Error("browser_worker_discovery_failed", { cause: error }),
+            {
+              retryable: true,
+            },
+          );
         throw error;
       }
     },

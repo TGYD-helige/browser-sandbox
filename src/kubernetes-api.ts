@@ -222,12 +222,19 @@ export async function* listKubernetesPages(
     count = 0;
   do {
     if (cursors.size > Math.ceil(maxItems / 100)) throw Error(error);
-    const page = await api(
-      `${path}?labelSelector=${selector}&limit=100&continue=${encodeURIComponent(cursor)}`,
-      "GET",
-      undefined,
-      signal,
-    );
+    let page: any;
+    try {
+      page = await api(
+        `${path}?labelSelector=${selector}&limit=100&continue=${encodeURIComponent(cursor)}`,
+        "GET",
+        undefined,
+        signal,
+      );
+    } catch (failure) {
+      if (failure instanceof KubernetesError && failure.status === 410)
+        throw Object.assign(Error(error, { cause: failure }), { retryable: true });
+      throw failure;
+    }
     cursor = page.metadata?.continue ?? "";
     if (
       !Array.isArray(page.items) ||

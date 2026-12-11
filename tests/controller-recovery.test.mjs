@@ -1112,6 +1112,56 @@ for (const outcome of [
         assert.equal((await status()).phase, "recovery-blocked");
         assert.equal((await status()).statusError, "browser_profile_finalization_lost");
         await assert.rejects(controller.command(nextExecution), /browser_profile_busy/);
+        // Restarting with confirmed terminal or absent worker completes cleanup and preserves loss status.
+        for (const afterRestart of ["stopped", "absent"]) {
+          const secondId = randomUUID();
+          const secondProfile = `lost-restart-${afterRestart}`;
+          const ep = await controller.command({
+            op: "register",
+            executionId: secondId,
+            profileId: secondProfile,
+          });
+          await fetch(fileUrl(controller, ep));
+          const w = [...f.resources.values()].find(
+            (item) => item.executionId === secondId,
+          );
+          w.runtime.request = async (input) =>
+            input.op === "finalize" ? { status: "absent" } : request(input);
+          await assert.rejects(
+            controller.command({ op: "finish", executionId: secondId }),
+            /browser_profile_finalization_lost/,
+          );
+          for (const delay of [0, 1000, 2000]) {
+            t.mock.timers.tick(delay);
+            await controller.reconcile();
+          }
+          assert.equal(
+            (
+              await controller.command({
+                op: "controller_status",
+                executionId: secondId,
+              })
+            ).execution.phase,
+            "recovery-blocked",
+          );
+          await controller.stop();
+          if (afterRestart === "stopped")
+            f.resources.set(w.id, stoppedWorkerWithoutIp(w));
+          else f.resources.delete(w.id);
+          controller = await f.start(recoveryOptions);
+          await controller.reconcile();
+          const done = (
+            await controller.command({ op: "controller_status", executionId: secondId })
+          ).execution;
+          assert.equal(done.phase, "finished");
+          assert.equal(done.statusError, "browser_profile_finalization_lost");
+          await controller.command({
+            op: "register",
+            executionId: randomUUID(),
+            profileId: secondProfile,
+          });
+          w.runtime.close?.();
+        }
       } else {
         const finishedStatus = await status();
         assert.equal(finishedStatus.phase, "finished");
@@ -1470,6 +1520,55 @@ test("blocked Profile retries survive transient K8s 503, storage attach race, an
     f.backend.list = origList;
     worker.runtime.request = origRequest;
     worker.runtime.attachStorage = origAttach;
+    await controller.stop();
+  }
+});
+
+test("blocked Profile verifies recovered worker protocol before sending finalize", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+  });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({
+    op: "register",
+    executionId,
+    profileId: "incompatible-reconnect-profile",
+  });
+  await fetch(fileUrl(controller, endpoint));
+  const [worker] = f.resources.values();
+  const origRequest = worker.runtime.request;
+  worker.runtime.request = async () => {
+    throw Error("browser_control_unavailable");
+  };
+  try {
+    await assert.rejects(
+      controller.command({ op: "finish", executionId }),
+      /browser_control_unavailable/,
+    );
+    for (const delay of [0, 1000, 2000]) {
+      t.mock.timers.tick(delay);
+      await controller.reconcile();
+    }
+    let sawFinalize = false;
+    worker.runtime.request = async (input) => {
+      if (input.op === "worker_status")
+        return { protocol: "browser-sandbox.worker/v3", session: { state: "live" } };
+      if (input.op === "finalize") sawFinalize = true;
+      return origRequest(input);
+    };
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    assert.equal(sawFinalize, false);
+    assert.equal(f.resources.size, 1);
+    const status = (await controller.command({ op: "controller_status", executionId }))
+      .execution;
+    assert.equal(status.phase, "recovery-blocked");
+    assert.equal(status.statusError, "browser_worker_protocol_unsupported");
+  } finally {
+    worker.runtime.request = origRequest;
     await controller.stop();
   }
 });

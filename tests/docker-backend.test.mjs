@@ -445,3 +445,35 @@ test("missing Docker image reports its cause after confirmed network cleanup", a
   );
   assert.equal(removed, true);
 });
+
+test("Docker list treats a container disappearing before inspect as retryable discovery failure", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "docker-backend-list-404-"));
+  const socketPath = join(root, "docker.sock");
+  const server = createServer((req, res) => {
+    if (req.url.startsWith("/v1.47/containers/json?"))
+      res.end(JSON.stringify([{ Id: "vanished-container" }]));
+    else if (req.url === "/v1.47/containers/controller/json")
+      res.end(JSON.stringify({ Id: "controller-id" }));
+    else if (req.url === "/v1.47/containers/vanished-container/json")
+      res.writeHead(404).end("{}");
+    else res.end("{}");
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  const backend = createDockerBackend({
+    installation: "test",
+    controllerContainer: "controller",
+    image: `sha256:${"a".repeat(64)}`,
+    socketPath,
+    seccomp: {},
+  });
+  await assert.rejects(
+    backend.list(AbortSignal.timeout(1000)),
+    (error) =>
+      error.message === "browser_worker_discovery_failed" && error.retryable === true,
+  );
+});

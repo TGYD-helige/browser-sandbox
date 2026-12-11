@@ -198,7 +198,10 @@ async function fixture(
     } else if (request.url.includes("/leases/")) {
       response.writeHead(500).end("{}");
     } else if (request.url.includes("/pods?")) {
-      if (state.listFailure) response.writeHead(503).end("{}");
+      if (state.listFailure)
+        response
+          .writeHead(typeof state.listFailure === "number" ? state.listFailure : 503)
+          .end("{}");
       else
         response.end(
           JSON.stringify({
@@ -591,6 +594,13 @@ test("Kubernetes discovery only confirms exit for a terminal non-restarting work
     assert.equal(worker.id, original.id);
     assert.equal(worker.stopped, true);
   }
+  state.listFailure = 410;
+  await assert.rejects(
+    backend.list(signal),
+    (error) =>
+      error.message === "browser_worker_discovery_failed" && error.retryable === true,
+  );
+  state.listFailure = false;
 });
 
 test("unschedulable and image-pull failures return explicit errors after owned cleanup", async (t) => {
