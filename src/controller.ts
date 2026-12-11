@@ -2310,13 +2310,22 @@ export async function createController(options: ControllerOptions) {
       try {
         if (!binding.stopConfirmed && !supportedProtocol(binding.workerProtocol))
           throw Error("browser_worker_protocol_unsupported");
-        if (ownership)
-          await options.backend.fence?.(
-            worker,
-            ownership.epoch(id),
-            AbortSignal.timeout(15000),
-            binding.stopConfirmed,
-          );
+        if (ownership) {
+          try {
+            await options.backend.fence?.(
+              worker,
+              ownership.epoch(id),
+              AbortSignal.timeout(15000),
+              binding.stopConfirmed,
+            );
+          } catch (error) {
+            if (
+              !["finalizing", "recovery-blocked"].includes(data.phase) ||
+              errorCode(error) !== "browser_execution_revoked"
+            )
+              throw error;
+          }
+        }
         worker.runtime.setAutomation?.(automationCallbacks(binding));
         if (!binding.stopConfirmed && data.phase !== "recovery-blocked")
           await attachWorkerStorage(binding, AbortSignal.timeout(10000));
@@ -3212,7 +3221,7 @@ function isOwnershipChange(code: string) {
 }
 
 function retryableProfileRecovery(code?: string) {
-  return /^browser_(?:control_(?:disconnected|unavailable|timeout)|worker_(?:not_ready|discovery_failed)|storage_already_attached)$/.test(
+  return /^browser_(?:control_(?:disconnected|unavailable|timeout)|worker_(?:not_ready|discovery_failed)|storage_already_attached|(?:kubernetes|docker)_unavailable)$/.test(
     code ?? "",
   );
 }
