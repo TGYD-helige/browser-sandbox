@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import {
-  chmod,
-  mkdtemp,
-  open,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, request, STATUS_CODES } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1414,9 +1406,21 @@ test("blocked Profile retries survive transient K8s 503, storage attach race, an
       t.mock.timers.tick(delay);
       await controller.reconcile();
     }
+    const parked = `${f.directory}-unavailable`;
+    let journalParked = false;
+    const parkJournal = async () => {
+      if (journalParked) return;
+      await rename(f.directory, parked);
+      journalParked = true;
+    };
+    const restoreJournal = async () => {
+      if (!journalParked) return;
+      await rename(parked, f.directory);
+      journalParked = false;
+    };
     // Fail the journal write when recording recovery-blocked after the 3rd control failure.
     worker.runtime.request = async () => {
-      await chmod(f.directory, 0o500);
+      await parkJournal();
       throw Error("browser_control_unavailable");
     };
     t.mock.timers.tick(2000);
@@ -1428,7 +1432,7 @@ test("blocked Profile retries survive transient K8s 503, storage attach race, an
     await controller.reconcile();
     assert.equal((await status()).phase, "recovery-blocked");
     assert.equal((await status()).statusError, "browser_execution_journal_unavailable");
-    await chmod(f.directory, 0o700);
+    await restoreJournal();
 
     // Next retry hits transient K8s HTTP 503 during discovery -> stays retryable.
     listError = new KubernetesError(503);
@@ -1459,7 +1463,7 @@ test("blocked Profile retries survive transient K8s 503, storage attach race, an
     assert.equal((await status()).statusError, undefined);
     await controller.command({ op: "register", executionId: randomUUID(), profileId });
   } finally {
-    await chmod(f.directory, 0o700).catch(() => {});
+    await rename(`${f.directory}-unavailable`, f.directory).catch(() => {});
     listError = undefined;
     f.backend.list = origList;
     worker.runtime.request = origRequest;
