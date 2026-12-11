@@ -1321,7 +1321,9 @@ test("unconfirmed or unpublished starting creations do not report Profile loss o
     allowedDomains: [],
     registeredAt: Date.now(),
     lastActivityAt: Date.now(),
-    phase: "starting",
+    phase: "recovery-blocked",
+    recoveryAttempts: 3,
+    recoveryError: "browser_control_unavailable",
     workerProtocol: "browser-sandbox.worker/v1",
     grants: [],
   });

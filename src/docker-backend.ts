@@ -415,6 +415,7 @@ export function createDockerClient(socketPath = "/var/run/docker.sock") {
         reject(
           Object.assign(Error("browser_docker_unavailable", { cause }), {
             requestSent,
+            retryable: true,
           }),
         );
       const request = httpRequest(
