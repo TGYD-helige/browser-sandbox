@@ -1934,12 +1934,14 @@ test("blocked Profile cleans up Docker network remainder, retries non-retryable 
 
 test("takeover fence errors preserve durable recovery decision and Profile admission cleans network remainders", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
-  // 1. Fence error on intervention-only block does not trigger automatic finalize; browser_worker_lost (initial or retried) still observes disappearance; incompatible protocol stays a hard stop for host finish.
+  // 1. Fence error on intervention-only block does not trigger automatic finalize; browser_worker_lost (initial or retried) still observes disappearance; incompatible protocol (disk or live) stays a hard stop for host finish; pending fence completes before host finish on finalizing and storage_attach.
   for (const scenario of [
     "retryable-lost",
     "retried-fence-lost",
     "intervention-timeout",
     "incompatible-protocol",
+    "live-incompatible-finish",
+    "finalizing-pending-fence",
   ]) {
     const f = await fixture(t);
     const executionId = randomUUID();
@@ -1959,8 +1961,9 @@ test("takeover fence errors preserve durable recovery decision and Profile admis
     const saved = await journal.read(executionId);
     const stored = {
       ...saved.data,
-      phase: "recovery-blocked",
-      recoveryAttempts: 3,
+      phase:
+        scenario === "finalizing-pending-fence" ? "finalizing" : "recovery-blocked",
+      recoveryAttempts: scenario === "finalizing-pending-fence" ? 0 : 3,
       workerProtocol:
         scenario === "incompatible-protocol"
           ? "browser-sandbox.worker/v1"
@@ -1973,8 +1976,16 @@ test("takeover fence errors preserve durable recovery decision and Profile admis
     let revision = saved.revision + 1;
     worker.epoch = 1;
     let finalizeCalls = 0;
+    let currentEpoch = 0;
+    worker.runtime.setEpoch = (epoch) => {
+      currentEpoch = epoch;
+    };
     const origRequest = worker.runtime.request;
     worker.runtime.request = async (input) => {
+      if (scenario === "live-incompatible-finish" && input.op === "worker_status")
+        return { protocol: "browser-sandbox.worker/v1", session: { state: "live" } };
+      if (scenario === "finalizing-pending-fence" && currentEpoch !== 2)
+        throw Error("browser_controller_fenced");
       if (input.op === "finalize") finalizeCalls++;
       return origRequest(input);
     };
@@ -2021,12 +2032,21 @@ test("takeover fence errors preserve durable recovery decision and Profile admis
       },
     };
     let fenceCount = 0;
-    f.backend.fence = async () => {
+    f.backend.fence = async (target, epoch) => {
       fenceCount++;
       if (scenario === "retried-fence-lost") {
         throw Error(
           fenceCount === 1 ? "browser_control_timeout" : "browser_worker_lost",
         );
+      }
+      if (
+        (scenario === "live-incompatible-finish" ||
+          scenario === "finalizing-pending-fence") &&
+        fenceCount > 1
+      ) {
+        target.epoch = epoch;
+        target.runtime.setEpoch?.(epoch, "lease-uid-2");
+        return;
       }
       throw Error(
         scenario === "retryable-lost"
@@ -2070,6 +2090,20 @@ test("takeover fence errors preserve durable recovery decision and Profile admis
         );
         assert.equal(finalizeCalls, 0);
         assert.equal(f.resources.size, 1);
+      } else if (scenario === "live-incompatible-finish") {
+        await assert.rejects(
+          replicaB.command({ op: "finish", executionId }),
+          /browser_worker_protocol_unsupported/,
+        );
+        assert.equal(fenceCount, 2);
+        assert.equal(finalizeCalls, 0);
+        assert.equal(f.resources.size, 1);
+      } else if (scenario === "finalizing-pending-fence") {
+        await replicaB.command({ op: "finish", executionId });
+        assert.equal(fenceCount, 2);
+        assert.equal(currentEpoch, 2);
+        assert.equal(finalizeCalls, 1);
+        assert.equal(f.resources.size, 0);
       } else {
         f.backend.fence = async () => {};
         t.mock.timers.tick(60000);

@@ -857,6 +857,28 @@ export async function createController(options: ControllerOptions) {
     }
     binding.fencePending = false;
   }
+  async function verifyRecoveredWorkerProtocol(
+    binding: ExecutionBinding,
+    worker: ManagedWorker,
+    allowRevoked: boolean,
+    signal?: AbortSignal,
+  ) {
+    try {
+      const status = await readWorkerStatus(worker, signal);
+      if (!supportedProtocol(status.protocol)) {
+        binding.recoveryError = binding.statusError =
+          "browser_worker_protocol_unsupported";
+        throw Error("browser_worker_protocol_unsupported");
+      }
+    } catch (error) {
+      if (
+        !allowRevoked ||
+        !supportedProtocol(binding.workerProtocol) ||
+        errorCode(error) !== "browser_execution_revoked"
+      )
+        throw error;
+    }
+  }
   function closeWorkerChannel(worker?: ManagedWorker) {
     if (worker?.stopped || worker?.infrastructureOnly) return;
     let runtime: ManagedWorker["runtime"];
@@ -1393,7 +1415,26 @@ export async function createController(options: ControllerOptions) {
         }
         if (request.automation && peer) binding.host = peer;
         if (request.op === "storage_attach" && binding.starting) {
+          if (binding.recoveryError === "browser_worker_protocol_unsupported")
+            throw Error(binding.recoveryError);
           await waitForControl(binding.starting, signal);
+          if (
+            binding.worker &&
+            !binding.worker.stopped &&
+            !binding.worker.infrastructureOnly
+          ) {
+            const needsProtocolCheck =
+              binding.fencePending || binding.phase === "recovery-blocked";
+            if (binding.fencePending)
+              await fenceRecoveredWorker(binding, binding.worker, true, signal);
+            if (needsProtocolCheck)
+              await verifyRecoveredWorkerProtocol(
+                binding,
+                binding.worker,
+                true,
+                signal,
+              );
+          }
           if (!binding.storageConnection) await attachWorkerStorage(binding, signal);
         }
         const result =
@@ -1441,6 +1482,7 @@ export async function createController(options: ControllerOptions) {
           ) {
             if (binding.fencePending)
               await fenceRecoveredWorker(binding, worker, true, signal);
+            await verifyRecoveredWorkerProtocol(binding, worker, true, signal);
             worker.runtime.setAutomation?.(automationCallbacks(binding));
             await attachWorkerStorage(binding, signal);
           }
@@ -1456,6 +1498,17 @@ export async function createController(options: ControllerOptions) {
         binding.confirmedCommit?.incarnation !== binding.incarnation
       )
         throw Error(binding.recoveryError);
+      if (
+        !blockedRetry &&
+        binding.fencePending &&
+        binding.worker &&
+        !binding.stopConfirmed &&
+        !binding.cleanupUnconfirmed
+      ) {
+        await fenceRecoveredWorker(binding, binding.worker, true, signal);
+        await verifyRecoveredWorkerProtocol(binding, binding.worker, true, signal);
+        binding.worker.runtime.setAutomation?.(automationCallbacks(binding));
+      }
       if (request.ifIdle && binding.worker && !binding.stopConfirmed) {
         try {
           binding.finalResult = await binding.worker.runtime.request(
@@ -1511,6 +1564,8 @@ export async function createController(options: ControllerOptions) {
       let result = binding.finalResult ?? { used: false, stopped: true };
       if (binding.worker) {
         if (!binding.stopConfirmed) {
+          if (binding.storage && !binding.storageConnection)
+            await attachWorkerStorage(binding, signal);
           try {
             result = await binding.worker.runtime.request(
               { op: "finalize", executionId: id },
@@ -2430,6 +2485,7 @@ export async function createController(options: ControllerOptions) {
           }
         } else {
           binding.phase = "recovery-required";
+          if (ownership) binding.fencePending = true;
           binding.recoveryError = code;
         }
         binding.statusError = code;
@@ -2858,7 +2914,8 @@ export async function createController(options: ControllerOptions) {
             const discoveryOnlyBlocked =
               blockedProfile &&
               !retryableBlocked &&
-              binding.workerDisappearing === true;
+              (binding.workerDisappearing === true ||
+                previousRecoveryError === "browser_worker_lost");
             try {
               if (binding.revoked || binding.cleanupUnconfirmed) {
                 // A shared snapshot cannot prove absence for a newer recovery incarnation.
@@ -2960,20 +3017,12 @@ export async function createController(options: ControllerOptions) {
                           retryingSave || blockedProfile,
                         );
                       // A failed save has already revoked the worker's live session.
-                      if (!retryingSave) {
-                        try {
-                          const status = await readWorkerStatus(currentWorker);
-                          if (!supportedProtocol(status.protocol))
-                            throw Error("browser_worker_protocol_unsupported");
-                        } catch (error) {
-                          if (
-                            !blockedProfile ||
-                            !supportedProtocol(binding.workerProtocol) ||
-                            errorCode(error) !== "browser_execution_revoked"
-                          )
-                            throw error;
-                        }
-                      }
+                      if (!retryingSave)
+                        await verifyRecoveredWorkerProtocol(
+                          binding,
+                          currentWorker,
+                          blockedProfile,
+                        );
                       if (!binding.storageConnection)
                         await attachWorkerStorage(binding, AbortSignal.timeout(10000));
                       await dispatch(
