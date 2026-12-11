@@ -2401,7 +2401,13 @@ export async function createController(options: ControllerOptions) {
       } catch (error) {
         binding.revoked = true;
         const code = errorCode(error);
-        if (["finalizing", "recovery-blocked"].includes(data.phase)) {
+        if (code === "browser_worker_protocol_unsupported") {
+          binding.phase =
+            data.phase === "recovery-blocked"
+              ? "recovery-blocked"
+              : "recovery-required";
+          binding.recoveryError = code;
+        } else if (["finalizing", "recovery-blocked"].includes(data.phase)) {
           binding.phase = data.phase;
           if (ownership) binding.fencePending = true;
           if (code === "browser_worker_lost") binding.workerDisappearing = true;
@@ -2837,6 +2843,11 @@ export async function createController(options: ControllerOptions) {
               !!binding.profileId &&
               !binding.stopConfirmed;
             const previousRecoveryError = binding.recoveryError;
+            const retryableBlocked = retryableProfileRecovery(previousRecoveryError);
+            const discoveryOnlyBlocked =
+              blockedProfile &&
+              !retryableBlocked &&
+              binding.workerDisappearing === true;
             try {
               if (binding.revoked || binding.cleanupUnconfirmed) {
                 // A shared snapshot cannot prove absence for a newer recovery incarnation.
@@ -2851,12 +2862,6 @@ export async function createController(options: ControllerOptions) {
                     throw Error("browser_execution_journal_unavailable");
                   }
                 }
-                const retryableBlocked =
-                  retryableProfileRecovery(previousRecoveryError);
-                const discoveryOnlyBlocked =
-                  blockedProfile &&
-                  !retryableBlocked &&
-                  binding.workerDisappearing === true;
                 if (binding.phase === "recovery-blocked") {
                   if (blockedProfile) {
                     if (
@@ -3053,14 +3058,20 @@ export async function createController(options: ControllerOptions) {
               binding.checkedAt = Date.now();
               const code = errorCode(error);
               binding.statusError = code;
-              const recoveryCode =
-                (error as { retryable?: unknown })?.retryable === true
-                  ? "browser_worker_discovery_failed"
-                  : code === "browser_execution_journal_unavailable" &&
-                      blockedProfile &&
-                      previousRecoveryError
-                    ? previousRecoveryError
-                    : code;
+              if (code === "browser_worker_lost") binding.workerDisappearing = true;
+              const recoveryCode = discoveryOnlyBlocked
+                ? previousRecoveryError
+                : code === "browser_worker_lost" &&
+                    blockedProfile &&
+                    previousRecoveryError
+                  ? previousRecoveryError
+                  : (error as { retryable?: unknown })?.retryable === true
+                    ? "browser_worker_discovery_failed"
+                    : code === "browser_execution_journal_unavailable" &&
+                        blockedProfile &&
+                        previousRecoveryError
+                      ? previousRecoveryError
+                      : code;
               binding.idleProtection = "unknown";
               if (binding.revoked)
                 binding.recoveryRetryAt =

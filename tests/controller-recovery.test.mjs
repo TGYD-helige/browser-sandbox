@@ -1934,8 +1934,13 @@ test("blocked Profile cleans up Docker network remainder, retries non-retryable 
 
 test("takeover fence errors preserve durable recovery decision and Profile admission cleans network remainders", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
-  // 1. Fence error on intervention-only block does not trigger automatic finalize; browser_worker_lost still observes disappearance.
-  for (const scenario of ["retryable-lost", "intervention-timeout"]) {
+  // 1. Fence error on intervention-only block does not trigger automatic finalize; browser_worker_lost (initial or retried) still observes disappearance; incompatible protocol stays a hard stop for host finish.
+  for (const scenario of [
+    "retryable-lost",
+    "retried-fence-lost",
+    "intervention-timeout",
+    "incompatible-protocol",
+  ]) {
     const f = await fixture(t);
     const executionId = randomUUID();
     const profileId = `fence-decision-${scenario}`;
@@ -1956,10 +1961,14 @@ test("takeover fence errors preserve durable recovery decision and Profile admis
       ...saved.data,
       phase: "recovery-blocked",
       recoveryAttempts: 3,
+      workerProtocol:
+        scenario === "incompatible-protocol"
+          ? "browser-sandbox.worker/v1"
+          : saved.data.workerProtocol,
       recoveryError:
-        scenario === "retryable-lost"
-          ? "browser_control_unavailable"
-          : "browser_profile_storage_unavailable",
+        scenario === "intervention-timeout"
+          ? "browser_profile_storage_unavailable"
+          : "browser_control_unavailable",
     };
     let revision = saved.revision + 1;
     worker.epoch = 1;
@@ -2011,7 +2020,14 @@ test("takeover fence errors preserve durable recovery decision and Profile admis
         },
       },
     };
+    let fenceCount = 0;
     f.backend.fence = async () => {
+      fenceCount++;
+      if (scenario === "retried-fence-lost") {
+        throw Error(
+          fenceCount === 1 ? "browser_control_timeout" : "browser_worker_lost",
+        );
+      }
       throw Error(
         scenario === "retryable-lost"
           ? "browser_worker_lost"
@@ -2035,6 +2051,25 @@ test("takeover fence errors preserve durable recovery decision and Profile admis
             .phase,
           "finished",
         );
+      } else if (scenario === "retried-fence-lost") {
+        await replicaB.reconcile(false);
+        assert.equal(fenceCount, 2);
+        f.resources.delete(worker.id);
+        t.mock.timers.tick(60000);
+        await replicaB.reconcile(false);
+        assert.equal(
+          (await replicaB.command({ op: "controller_status", executionId })).execution
+            .phase,
+          "finished",
+        );
+      } else if (scenario === "incompatible-protocol") {
+        assert.equal(fenceCount, 0);
+        await assert.rejects(
+          replicaB.command({ op: "finish", executionId }),
+          /browser_worker_protocol_unsupported/,
+        );
+        assert.equal(finalizeCalls, 0);
+        assert.equal(f.resources.size, 1);
       } else {
         f.backend.fence = async () => {};
         t.mock.timers.tick(60000);
