@@ -1706,7 +1706,14 @@ test("replica takeover preserves blocked Profile finalization retry when worker 
       },
     },
   };
+  let fenceAttempts = 0;
+  let failFirstFence = true;
   f.backend.fence = async (target, epoch, signal, stopped = false) => {
+    fenceAttempts++;
+    if (failFirstFence) {
+      failFirstFence = false;
+      throw Error("browser_control_timeout");
+    }
     target.epoch = epoch;
     target.runtime.setEpoch?.(epoch, "lease-uid-2");
     if (stopped) return;
@@ -1724,13 +1731,16 @@ test("replica takeover preserves blocked Profile finalization retry when worker 
     reconciliationMs: 60000,
   });
   try {
-    assert.equal(fencedEpoch, 2);
+    assert.equal(fenceAttempts, 1);
+    assert.equal(fencedEpoch, undefined);
     assert.equal(
       (await replicaB.command({ op: "controller_status", executionId })).execution
         .phase,
       "recovery-blocked",
     );
     await replicaB.reconcile(false);
+    assert.equal(fenceAttempts, 2);
+    assert.equal(fencedEpoch, 2);
     assert.equal(finalizeCalls, 1);
     assert.equal(f.resources.size, 0);
     assert.equal(
@@ -1742,6 +1752,183 @@ test("replica takeover preserves blocked Profile finalization retry when worker 
     delete f.backend.fence;
     worker.runtime.request = origRequest;
     await replicaB.stop();
+  }
+});
+
+test("blocked Profile cleans up Docker network remainder, retries non-retryable journal persist, and removes late unconfirmed create", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const events = [];
+  const recoveryOptions = {
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+    onWorkerEvent: (event) => events.push(event),
+  };
+  let controller = await f.start(recoveryOptions);
+  const origRequestMap = new Map();
+  try {
+    // 1. Disappeared Docker container leaving only its owned network remainder.
+    const netId = randomUUID();
+    const netProfile = "docker-network-remainder-profile";
+    const ep1 = await controller.command({
+      op: "register",
+      executionId: netId,
+      profileId: netProfile,
+    });
+    await fetch(fileUrl(controller, ep1));
+    const worker1 = [...f.resources.values()].find((w) => w.executionId === netId);
+    origRequestMap.set(worker1, worker1.runtime.request);
+    worker1.runtime.request = async () => {
+      throw Error("browser_control_unavailable");
+    };
+    await assert.rejects(
+      controller.command({ op: "finish", executionId: netId }),
+      /browser_control_unavailable/,
+    );
+    for (const delay of [0, 1000, 2000]) {
+      t.mock.timers.tick(delay);
+      await controller.reconcile();
+    }
+    f.resources.delete(worker1.id);
+    f.resources.set("network/net-remainder", {
+      id: "network/net-remainder",
+      executionId: netId,
+      incarnation: worker1.incarnation,
+      profileId: netProfile,
+      origin: "",
+      infrastructureOnly: true,
+      runtime: {
+        request: async () => {
+          throw Error("browser_worker_unavailable");
+        },
+        attachStorage: async () => {
+          throw Error("browser_worker_unavailable");
+        },
+        close() {},
+      },
+    });
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    const netStatus = (
+      await controller.command({ op: "controller_status", executionId: netId })
+    ).execution;
+    assert.equal(netStatus.phase, "finished");
+    assert.equal(netStatus.statusError, "browser_profile_finalization_lost");
+    assert.equal(f.resources.has("network/net-remainder"), false);
+    await controller.command({
+      op: "register",
+      executionId: randomUUID(),
+      profileId: netProfile,
+    });
+
+    // 2. Non-retryable browser_profile_finalization_lost retries pending journal persist without worker RPCs.
+    const lostId = randomUUID();
+    const lostProfile = "lost-journal-retry-profile";
+    const ep2 = await controller.command({
+      op: "register",
+      executionId: lostId,
+      profileId: lostProfile,
+    });
+    await fetch(fileUrl(controller, ep2));
+    const worker2 = [...f.resources.values()].find((w) => w.executionId === lostId);
+    const origReq2 = worker2.runtime.request;
+    origRequestMap.set(worker2, origReq2);
+    worker2.runtime.request = async () => {
+      throw Error("browser_control_unavailable");
+    };
+    await assert.rejects(
+      controller.command({ op: "finish", executionId: lostId }),
+      /browser_control_unavailable/,
+    );
+    for (const delay of [0, 1000, 2000]) {
+      t.mock.timers.tick(delay);
+      await controller.reconcile();
+    }
+    const parked = `${f.directory}-unavailable`;
+    let worker2Calls = 0;
+    worker2.runtime.request = async (input) => {
+      worker2Calls++;
+      if (input.op === "finalize") {
+        await rename(f.directory, parked);
+        return { status: "absent" };
+      }
+      return origReq2(input);
+    };
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    assert.equal(
+      (await controller.command({ op: "controller_status", executionId: lostId }))
+        .execution.statusError,
+      "browser_execution_journal_unavailable",
+    );
+    await rename(parked, f.directory);
+    const callsBeforePersistRetry = worker2Calls;
+    t.mock.timers.tick(60000);
+    await controller.reconcile();
+    assert.equal(worker2Calls, callsBeforePersistRetry);
+    assert.equal(
+      (await controller.command({ op: "controller_status", executionId: lostId }))
+        .execution.statusError,
+      "browser_profile_finalization_lost",
+    );
+    const journal = await createExecutionJournal({
+      directory: f.directory,
+      installationId: "test",
+    });
+    assert.equal(
+      (await journal.read(lostId)).data.recoveryError,
+      "browser_profile_finalization_lost",
+    );
+
+    // 3. Single-controller restart with cleanupUnconfirmed rechecks late-created worker before releasing lease.
+    await controller.stop();
+    const lateId = randomUUID();
+    const lateIncarnation = randomUUID();
+    const lateProfile = "late-unconfirmed-create-profile";
+    await journal.create(lateId, {
+      profileId: lateProfile,
+      storageMode: "volume",
+      incarnation: lateIncarnation,
+      allowedDomains: [],
+      registeredAt: Date.now(),
+      lastActivityAt: Date.now(),
+      phase: "recovery-blocked",
+      cleanupUnconfirmed: true,
+      recoveryAttempts: 3,
+      recoveryError: "browser_control_unavailable",
+      workerProtocol: "browser-sandbox.worker/v1",
+      grants: [],
+    });
+    controller = await f.start(recoveryOptions);
+    // Late create completes after startup snapshot and before first reconcile().
+    f.resources.set("late-worker", {
+      id: "late-worker",
+      executionId: lateId,
+      incarnation: lateIncarnation,
+      profileId: lateProfile,
+      origin: worker1.origin,
+      runtime: {
+        request: async () => ({ status: "ok" }),
+        attachStorage: async () => ({ close() {} }),
+        close() {},
+      },
+    });
+    await controller.reconcile();
+    assert.equal(f.resources.has("late-worker"), false);
+    const lateStatus = (
+      await controller.command({ op: "controller_status", executionId: lateId })
+    ).execution;
+    assert.equal(lateStatus.phase, "finished");
+    assert.equal(lateStatus.statusError, undefined);
+    await controller.command({
+      op: "register",
+      executionId: randomUUID(),
+      profileId: lateProfile,
+    });
+  } finally {
+    await rename(`${f.directory}-unavailable`, f.directory).catch(() => {});
+    for (const [w, req] of origRequestMap) w.runtime.request = req;
+    await controller.stop();
   }
 });
 
