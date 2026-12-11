@@ -248,24 +248,24 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
       const filter = encodeURIComponent(
         JSON.stringify({ label: [`${prefix}installation=${options.installation}`] }),
       );
-      const containers = await api(
-        `/containers/json?all=true&filters=${filter}`,
-        "GET",
-        undefined,
-        signal,
-      );
-      if (!Array.isArray(containers)) throw Error("browser_docker_response_invalid");
-      const controller = containers.length
-        ? await api(
-            `/containers/${options.controllerContainer}/json`,
-            "GET",
-            undefined,
-            signal,
-          )
-        : undefined;
       const workers: ManagedWorker[] = [];
-      const accounted = new Set<string>();
       try {
+        const containers = await api(
+          `/containers/json?all=true&filters=${filter}`,
+          "GET",
+          undefined,
+          signal,
+        );
+        if (!Array.isArray(containers)) throw Error("browser_docker_response_invalid");
+        const controller = containers.length
+          ? await api(
+              `/containers/${options.controllerContainer}/json`,
+              "GET",
+              undefined,
+              signal,
+            )
+          : undefined;
+        const accounted = new Set<string>();
         for (const item of containers) {
           const state = await api(
             `/containers/${item.Id}/json`,
@@ -363,6 +363,17 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
         return workers;
       } catch (error) {
         for (const worker of workers) worker.runtime.close?.();
+        const status = error?.statusCode;
+        if (
+          error?.message === "browser_docker_operation_failed" &&
+          (status === 404 || status === 429 || (status >= 500 && status <= 599))
+        )
+          throw Object.assign(
+            Error("browser_worker_discovery_failed", { cause: error }),
+            {
+              retryable: true,
+            },
+          );
         throw error;
       }
     },
@@ -415,6 +426,7 @@ export function createDockerClient(socketPath = "/var/run/docker.sock") {
         reject(
           Object.assign(Error("browser_docker_unavailable", { cause }), {
             requestSent,
+            retryable: true,
           }),
         );
       const request = httpRequest(

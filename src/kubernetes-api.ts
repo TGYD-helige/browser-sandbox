@@ -28,13 +28,18 @@ export async function readKubernetesAccess(): Promise<KubernetesAccess> {
 }
 
 export class KubernetesError extends Error {
+  readonly retryable: boolean;
   constructor(
     public status: number,
     public quotaExceeded = false,
   ) {
     super("browser_kubernetes_operation_failed");
+    this.retryable = status === 429 || (status >= 500 && status <= 599);
   }
 }
+
+const kubernetesUnavailable = () =>
+  Object.assign(Error("browser_kubernetes_unavailable"), { retryable: true });
 
 export function createKubernetesClient(options: KubernetesAccess) {
   const server = new URL(options.apiServer ?? defaultApiServer());
@@ -104,7 +109,7 @@ export function createKubernetesClient(options: KubernetesAccess) {
                 }
               }
             });
-            response.on("error", () => reject(Error("browser_kubernetes_unavailable")));
+            response.on("error", () => reject(kubernetesUnavailable()));
             response.on("end", () =>
               input.trim()
                 ? reject(Error("browser_kubernetes_response_invalid"))
@@ -120,7 +125,7 @@ export function createKubernetesClient(options: KubernetesAccess) {
             reject(Error("browser_kubernetes_response_too_large"));
             request.destroy();
           });
-          response.on("error", () => reject(Error("browser_kubernetes_unavailable")));
+          response.on("error", () => reject(kubernetesUnavailable()));
           response.on("end", () => {
             if (response.statusCode < 200 || response.statusCode >= 300) {
               let quotaExceeded = false;
@@ -143,7 +148,7 @@ export function createKubernetesClient(options: KubernetesAccess) {
           });
         },
       );
-      request.on("error", () => reject(Error("browser_kubernetes_unavailable")));
+      request.on("error", () => reject(kubernetesUnavailable()));
       request.end(payload);
     });
   };
@@ -217,12 +222,19 @@ export async function* listKubernetesPages(
     count = 0;
   do {
     if (cursors.size > Math.ceil(maxItems / 100)) throw Error(error);
-    const page = await api(
-      `${path}?labelSelector=${selector}&limit=100&continue=${encodeURIComponent(cursor)}`,
-      "GET",
-      undefined,
-      signal,
-    );
+    let page: any;
+    try {
+      page = await api(
+        `${path}?labelSelector=${selector}&limit=100&continue=${encodeURIComponent(cursor)}`,
+        "GET",
+        undefined,
+        signal,
+      );
+    } catch (failure) {
+      if (failure instanceof KubernetesError && failure.status === 410)
+        throw Object.assign(Error(error, { cause: failure }), { retryable: true });
+      throw failure;
+    }
     cursor = page.metadata?.continue ?? "";
     if (
       !Array.isArray(page.items) ||

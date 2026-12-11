@@ -198,7 +198,10 @@ async function fixture(
     } else if (request.url.includes("/leases/")) {
       response.writeHead(500).end("{}");
     } else if (request.url.includes("/pods?")) {
-      if (state.listFailure) response.writeHead(503).end("{}");
+      if (state.listFailure)
+        response
+          .writeHead(typeof state.listFailure === "number" ? state.listFailure : 503)
+          .end("{}");
       else
         response.end(
           JSON.stringify({
@@ -213,7 +216,13 @@ async function fixture(
                     uid: state.listOwner,
                   })),
                 },
-                status: { phase: "Running", podIP: "10.42.1.4" },
+                spec: state.specOverride
+                  ? { ...state.pod.spec, ...state.specOverride }
+                  : state.pod.spec,
+                status: state.statusOverride ?? {
+                  phase: "Running",
+                  podIP: "10.42.1.4",
+                },
               },
               ...state.extraPods,
             ],
@@ -549,6 +558,49 @@ test("Kubernetes discovery recovers exact UID and rejects foreign release owners
     /browser_kubernetes_operation_failed/,
   );
   assert.equal(state.deleted, false);
+});
+
+test("Kubernetes discovery only confirms exit for a terminal non-restarting worker Pod", async (t) => {
+  const { backend, state } = await fixture(t);
+  const signal = AbortSignal.timeout(5000);
+  const original = await backend.create({ executionId, incarnation }, signal);
+  t.after(() => original.runtime.close());
+  const terminated = { name: "worker", state: { terminated: { exitCode: 1 } } };
+  for (const status of [
+    { phase: "Running", containerStatuses: [terminated] },
+    { phase: "Failed", containerStatuses: [{ ...terminated, state: {} }] },
+  ]) {
+    state.statusOverride = status;
+    const [worker] = await backend.list(signal);
+    assert.equal(worker.stopped, undefined);
+  }
+  state.statusOverride = {
+    phase: "Failed",
+    reason: "DeadlineExceeded",
+    containerStatuses: [terminated],
+  };
+  state.specOverride = { restartPolicy: "OnFailure" };
+  assert.equal((await backend.list(signal))[0].stopped, undefined);
+  state.specOverride = undefined;
+  for (const status of [
+    { phase: "Failed", reason: "DeadlineExceeded", containerStatuses: [terminated] },
+    {
+      phase: "Succeeded",
+      containerStatuses: [{ name: "worker", state: { terminated: { exitCode: 0 } } }],
+    },
+  ]) {
+    state.statusOverride = status;
+    const [worker] = await backend.list(signal);
+    assert.equal(worker.id, original.id);
+    assert.equal(worker.stopped, true);
+  }
+  state.listFailure = 410;
+  await assert.rejects(
+    backend.list(signal),
+    (error) =>
+      error.message === "browser_worker_discovery_failed" && error.retryable === true,
+  );
+  state.listFailure = false;
 });
 
 test("unschedulable and image-pull failures return explicit errors after owned cleanup", async (t) => {

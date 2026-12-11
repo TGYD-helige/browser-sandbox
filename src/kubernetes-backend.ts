@@ -489,6 +489,15 @@ export async function createKubernetesBackend(
           const epoch = podEpoch(pod);
           if (options.ownership && (!Number.isSafeInteger(epoch) || epoch < 0))
             throw Error("browser_worker_discovery_failed");
+          const stopped =
+            pod.spec?.restartPolicy === "Never" &&
+            (pod.status?.phase === "Failed" || pod.status?.phase === "Succeeded") &&
+            Array.isArray(pod.status.containerStatuses) &&
+            pod.status.containerStatuses.some(
+              (container) =>
+                container.name === "worker" &&
+                Number.isInteger(container.state?.terminated?.exitCode),
+            );
           let runtime: ReturnType<typeof createControllerRuntime>;
           workers.push({
             id: `${pod.metadata.name}/${pod.metadata.uid}`,
@@ -496,6 +505,7 @@ export async function createKubernetesBackend(
             executionId,
             incarnation,
             profileId: profileId || undefined,
+            ...(stopped ? { stopped: true } : {}),
             get origin() {
               return origin();
             },
