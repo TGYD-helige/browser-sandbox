@@ -96,6 +96,7 @@ export interface ExecutionBinding {
   cleanupUnconfirmed?: boolean;
   recoveryPersistPending?: boolean;
   fencePending?: boolean;
+  workerDisappearing?: boolean;
   infrastructureOnly?: boolean;
   checkedAt?: number;
   idleProtection?: string;
@@ -273,7 +274,13 @@ export async function createController(options: ControllerOptions) {
       if (profileId && id !== profileId) continue;
       const binding = bindings.get(lease.executionId);
       if (!localLease(lease) && binding?.recovered && !recovered.has(id)) {
-        adoptRecoveredWorker(binding, undefined);
+        const remainder = workers.find(
+          (worker) =>
+            worker.infrastructureOnly &&
+            worker.executionId === binding.executionId &&
+            worker.incarnation === binding.incarnation,
+        );
+        adoptRecoveredWorker(binding, remainder);
         confirmTerminatedWorker(binding);
         binding.phase = "cleanup-pending";
         const finish = { op: "finalize", executionId: binding.executionId };
@@ -2397,10 +2404,13 @@ export async function createController(options: ControllerOptions) {
         if (["finalizing", "recovery-blocked"].includes(data.phase)) {
           binding.phase = data.phase;
           if (ownership) binding.fencePending = true;
-          binding.recoveryError =
-            (error as { retryable?: unknown })?.retryable === true
-              ? "browser_worker_discovery_failed"
-              : code;
+          if (code === "browser_worker_lost") binding.workerDisappearing = true;
+          if (data.phase === "finalizing") {
+            binding.recoveryError =
+              (error as { retryable?: unknown })?.retryable === true
+                ? "browser_worker_discovery_failed"
+                : code;
+          }
         } else {
           binding.phase = "recovery-required";
           binding.recoveryError = code;
@@ -2841,11 +2851,17 @@ export async function createController(options: ControllerOptions) {
                     throw Error("browser_execution_journal_unavailable");
                   }
                 }
+                const retryableBlocked =
+                  retryableProfileRecovery(previousRecoveryError);
+                const discoveryOnlyBlocked =
+                  blockedProfile &&
+                  !retryableBlocked &&
+                  binding.workerDisappearing === true;
                 if (binding.phase === "recovery-blocked") {
                   if (blockedProfile) {
                     if (
                       !options.backend.list ||
-                      !retryableProfileRecovery(previousRecoveryError)
+                      (!retryableBlocked && !discoveryOnlyBlocked)
                     )
                       return;
                   } else {
@@ -2902,6 +2918,10 @@ export async function createController(options: ControllerOptions) {
                   ) {
                     throw Error(binding.recoveryError);
                   } else if (!binding.cleanupUnconfirmed && !binding.stopConfirmed) {
+                    if (discoveryOnlyBlocked) {
+                      binding.recoveryRetryAt = Date.now() + relistMs;
+                      return;
+                    }
                     const retryingSave = binding.phase === "finalizing";
                     const sameResource =
                       binding.worker?.id === worker.id &&

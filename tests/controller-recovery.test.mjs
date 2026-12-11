@@ -1932,6 +1932,175 @@ test("blocked Profile cleans up Docker network remainder, retries non-retryable 
   }
 });
 
+test("takeover fence errors preserve durable recovery decision and Profile admission cleans network remainders", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  // 1. Fence error on intervention-only block does not trigger automatic finalize; browser_worker_lost still observes disappearance.
+  for (const scenario of ["retryable-lost", "intervention-timeout"]) {
+    const f = await fixture(t);
+    const executionId = randomUUID();
+    const profileId = `fence-decision-${scenario}`;
+    const first = await f.start({
+      profileStore: { open: () => ({ close: async () => {} }) },
+      reconciliationMs: 60000,
+    });
+    const endpoint = await first.command({ op: "register", executionId, profileId });
+    await fetch(fileUrl(first, endpoint));
+    const [worker] = f.resources.values();
+    await first.stop();
+    const journal = await createExecutionJournal({
+      directory: f.directory,
+      installationId: "test",
+    });
+    const saved = await journal.read(executionId);
+    const stored = {
+      ...saved.data,
+      phase: "recovery-blocked",
+      recoveryAttempts: 3,
+      recoveryError:
+        scenario === "retryable-lost"
+          ? "browser_control_unavailable"
+          : "browser_profile_storage_unavailable",
+    };
+    let revision = saved.revision + 1;
+    worker.epoch = 1;
+    let finalizeCalls = 0;
+    const origRequest = worker.runtime.request;
+    worker.runtime.request = async (input) => {
+      if (input.op === "finalize") finalizeCalls++;
+      return origRequest(input);
+    };
+    let finishedId;
+    const ownership = {
+      lookup: (id) =>
+        id === executionId
+          ? {
+              replica: finishedId === id ? "" : "replica-b",
+              origin: finishedId === id ? "" : "http://127.0.0.1:8084",
+              epoch: 2,
+              uid: "lease-uid-2",
+              finished: finishedId === id,
+            }
+          : undefined,
+      active: () => (finishedId ? [] : [executionId]),
+      needsRelist: () => true,
+      resolve: async (id) => ownership.lookup(id),
+      assertOwned: async () => ({ epoch: 2, uid: "lease-uid-2" }),
+      epoch: () => 2,
+      owns: (id) => id === executionId && finishedId !== id,
+      onLost: () => {},
+      findCapability: () => undefined,
+      indexLegacy: async () => {},
+      acquireProfile: async () => {},
+      withUnleasedProfile: async (_p, work) => work(),
+      discardRegistration: async () => {},
+      complete: async (id) => {
+        finishedId = id;
+        return true;
+      },
+      refresh: async () => (finishedId ? [] : [executionId]),
+      watch: async () => {},
+      release: async () => {},
+      close: async () => {},
+      journal: {
+        read: async (id) =>
+          id === executionId ? { executionId: id, revision, data: stored } : undefined,
+        create: async (id, data) => ({ executionId: id, revision: ++revision, data }),
+        update: async (id, _rev, data) => {
+          Object.assign(stored, data);
+          return { executionId: id, revision: ++revision, data };
+        },
+      },
+    };
+    f.backend.fence = async () => {
+      throw Error(
+        scenario === "retryable-lost"
+          ? "browser_worker_lost"
+          : "browser_control_timeout",
+      );
+    };
+    const replicaB = await createController({
+      backend: f.backend,
+      ownership,
+      port: 0,
+      peerPort: 0,
+      profileStore: { open: () => ({ close: async () => {} }) },
+      reconciliationMs: 60000,
+    });
+    try {
+      if (scenario === "retryable-lost") {
+        f.resources.delete(worker.id);
+        await replicaB.reconcile(false);
+        assert.equal(
+          (await replicaB.command({ op: "controller_status", executionId })).execution
+            .phase,
+          "finished",
+        );
+      } else {
+        f.backend.fence = async () => {};
+        t.mock.timers.tick(60000);
+        await replicaB.reconcile(false);
+        assert.equal(finalizeCalls, 0);
+        assert.equal(f.resources.size, 1);
+      }
+    } finally {
+      delete f.backend.fence;
+      worker.runtime.request = origRequest;
+      await replicaB.stop();
+    }
+  }
+
+  // 2. Registering the same Profile before first reconcile removes an owned Docker network remainder.
+  const f = await fixture(t);
+  const oldId = randomUUID();
+  const profileId = "admission-network-remainder-profile";
+  const first = await f.start({
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+  });
+  const ep = await first.command({ op: "register", executionId: oldId, profileId });
+  await fetch(fileUrl(first, ep));
+  const [worker] = f.resources.values();
+  await first.stop();
+  f.resources.delete(worker.id);
+  f.resources.set("network/admission-net", {
+    id: "network/admission-net",
+    executionId: oldId,
+    incarnation: worker.incarnation,
+    profileId,
+    origin: "",
+    infrastructureOnly: true,
+    runtime: {
+      request: async () => {
+        throw Error("browser_worker_unavailable");
+      },
+      attachStorage: async () => {
+        throw Error("browser_worker_unavailable");
+      },
+      close() {},
+    },
+  });
+  const second = await f.start({
+    profileStore: { open: () => ({ close: async () => {} }) },
+    reconciliationMs: 60000,
+  });
+  try {
+    await second.command({
+      op: "register",
+      executionId: randomUUID(),
+      profileId,
+    });
+    assert.equal(f.resources.has("network/admission-net"), false);
+    assert.equal(
+      (await second.command({ op: "controller_status", executionId: oldId })).execution
+        .phase,
+      "finished",
+    );
+  } finally {
+    worker.runtime.close?.();
+    await second.stop();
+  }
+});
+
 test("permanent K8s 403 discovery error stops blocked Profile retries", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const f = await fixture(t);
