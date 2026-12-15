@@ -415,6 +415,16 @@ test("unused registrations are revoked at maximum lifetime without allocating wo
   const executionId = randomUUID();
   const endpoint = await controller.command({ op: "register", executionId });
   t.mock.timers.tick(1000);
+  assert.equal(
+    (await fetch(fileUrl(controller, endpoint), { headers: { connection: "close" } }))
+      .status,
+    403,
+  );
+  await assertForbiddenCdp(endpoint);
+  await assert.rejects(
+    controller.command({ op: "endpoint", executionId }),
+    /browser_execution_revoked/,
+  );
   await controller.reconcile();
   await assertForbiddenCdp(endpoint);
   assert.equal(f.created, 0);
@@ -422,6 +432,119 @@ test("unused registrations are revoked at maximum lifetime without allocating wo
     controller.command({ op: "register", executionId }),
     /browser_execution_revoked/,
   );
+});
+
+test("a temporary grant expiring during host authorization cannot start a worker", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({
+    authorizeAccess: async () => t.mock.timers.tick(5000),
+  });
+  const executionId = randomUUID();
+  await controller.command({ op: "register", executionId });
+  const { cdpUrl } = await controller.command({
+    op: "access_create_cdp",
+    executionId,
+    durationMs: 5000,
+  });
+  await assertForbiddenCdp({ wsEndpoint: cdpUrl });
+  assert.equal(f.created, 0);
+});
+
+test("a journal write crossing maximum lifetime cannot publish an expired endpoint", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({ maxExecutionMs: 1000, reconciliationMs: 60000 });
+  const folder = await open(f.directory, "r");
+  const prototype = Object.getPrototypeOf(folder),
+    sync = prototype.sync;
+  await folder.close();
+  const mock = t.mock.method(
+    prototype,
+    "sync",
+    async function () {
+      t.mock.timers.tick(1000);
+      return sync.call(this);
+    },
+    { times: 1 },
+  );
+  try {
+    await assert.rejects(
+      controller.command({ op: "register", executionId: randomUUID() }),
+      /browser_execution_revoked/,
+    );
+    assert.equal(f.created, 0);
+  } finally {
+    mock.mock.restore();
+  }
+});
+
+test("maximum lifetime closes an open tunnel without waiting for reconciliation", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const f = await fixture(t);
+  const upstream = new WebSocketServer({ server: f.worker });
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const controller = await f.start({ maxExecutionMs: 1000, reconciliationMs: 60000 });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  const connected = once(upstream, "connection", { signal: AbortSignal.timeout(3000) });
+  const client = new WebSocket(endpoint.wsEndpoint);
+  client.on("error", () => {});
+  try {
+    await connected;
+    const closed = once(client, "close", { signal: AbortSignal.timeout(3000) });
+    t.mock.timers.tick(1000);
+    await closed;
+    assert.deepEqual(await controller.command({ op: "access_revoke", executionId }), {
+      revoked: true,
+    });
+  } finally {
+    client.terminate();
+  }
+});
+
+test("a slow idle check does not block other workers or start every check at once", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({
+    idleRegistrationMs: 100,
+    reconciliationMs: 60000,
+  });
+  const gate = Promise.withResolvers();
+  const concurrent = Promise.withResolvers();
+  let checks = 0;
+  for (let i = 0; i < 8; i++) {
+    const endpoint = await controller.command({
+      op: "register",
+      executionId: randomUUID(),
+    });
+    await (
+      await fetch(fileUrl(controller, endpoint), { headers: { connection: "close" } })
+    ).text();
+  }
+  for (const { runtime } of f.resources.values()) {
+    const original = runtime.request;
+    runtime.request = async (request) => {
+      if (request.op === "worker_status") {
+        if (++checks === 2) concurrent.resolve();
+        await gate.promise;
+      }
+      return original(request);
+    };
+  }
+  t.mock.timers.tick(100);
+  const scan = controller.reconcile();
+  const timer = setTimeout(() => concurrent.reject(Error("idle checks blocked")), 2000);
+  try {
+    await concurrent.promise;
+    await yieldTurn();
+    assert.ok(checks < 8);
+  } finally {
+    clearTimeout(timer);
+    gate.resolve();
+    await scan;
+  }
+  assert.equal(checks, 8);
 });
 
 test("idle reclamation keeps retained sessions and failed status reads; maximum lifetime uses normal finalization", async (t) => {
@@ -519,9 +642,10 @@ test("failed discovery blocks admission and lost workers never renew into replac
 });
 
 async function until(predicate) {
-  const deadline = Date.now() + 5000;
+  const deadline = performance.now() + 5000;
   while (!predicate()) {
-    if (Date.now() > deadline) assert.fail("reported controller state did not settle");
+    if (performance.now() > deadline)
+      assert.fail("reported controller state did not settle");
     await yieldTurn();
   }
 }
@@ -546,6 +670,74 @@ test("controller queue overflow is explicit and a disconnected queued client nev
   await cancelled;
   await until(() => controller.capacity().queued === 0);
   assert.equal(f.created, 1);
+});
+
+for (const duringCreate of [false, true])
+  for (const shared of [false, true])
+    test(`creation requires a live waiter (shared=${shared}, duringCreate=${duringCreate})`, async (t) => {
+      t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+      const f = await fixture(t);
+      const controller = await f.start({
+        maxWorkers: 1,
+        maxPending: 1,
+        reconciliationMs: 60000,
+      });
+      const first = randomUUID(),
+        executionId = randomUUID();
+      const get = (endpoint) =>
+        fetch(fileUrl(controller, endpoint), { headers: { connection: "close" } });
+      await get(await controller.command({ op: "register", executionId: first }));
+      const durable = await controller.command({ op: "register", executionId });
+      const { cdpUrl } = await controller.command({
+        op: "access_create_cdp",
+        executionId,
+        durationMs: 5000,
+      });
+      const short = get({ wsEndpoint: cdpUrl });
+      await until(() => controller.capacity().queued === 1);
+      const other = shared && get(durable);
+      if (shared) await until(() => controller.capacity().waitingClients === 2);
+      if (duringCreate) {
+        const create = f.backend.create;
+        f.backend.create = async (...args) => {
+          const worker = await create(...args);
+          t.mock.timers.tick(5000);
+          return worker;
+        };
+      } else t.mock.timers.tick(5000);
+      await controller.command({ op: "finish", executionId: first });
+      assert.equal((await short).status, 403);
+      if (other) assert.equal((await other).status, 200);
+      assert.equal(f.created, shared || duringCreate ? 2 : 1);
+      assert.equal(f.resources.size, shared ? 1 : 0);
+    });
+
+test("retention cannot cross maximum lifetime during generation verification", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const f = await fixture(t);
+  const controller = await f.start({ maxExecutionMs: 1000, reconciliationMs: 60000 });
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  await fetch(fileUrl(controller, endpoint), { headers: { connection: "close" } });
+  await controller.command({ op: "session", executionId, action: "status" });
+  const [{ runtime }] = f.resources.values();
+  const original = runtime.request;
+  let retained = false;
+  runtime.request = async (request) => {
+    if (request.op === "worker_status") t.mock.timers.tick(1000);
+    if (request.action === "retain") retained = true;
+    return original(request);
+  };
+  await assert.rejects(
+    controller.command({
+      op: "session",
+      executionId,
+      action: "retain",
+      durationMs: 1000,
+    }),
+    /browser_execution_revoked/,
+  );
+  assert.equal(retained, false);
 });
 
 test("one disconnected client does not cancel a shared creation while another waits", async (t) => {

@@ -179,9 +179,22 @@ test("runtime stages at most one archive copy and cold restores only the same Pr
       if (name === b.profileDir) restoreStagingBytes = await stagedBytes(b.journalDir);
       return mkdir(name, ...options);
     });
+    let active = 0,
+      peak = 0;
+    const chown = fs.chown.bind(fs);
+    const ownership = t.mock.method(fs, "chown", async (...args) => {
+      peak = Math.max(peak, ++active);
+      try {
+        await chown(...args);
+      } finally {
+        active--;
+      }
+    });
     try {
       await archive.restore(b, { seed });
+      assert.equal(peak, 2);
     } finally {
+      ownership.mock.restore();
       makeDirectory.mock.restore();
     }
     assert(

@@ -1,3 +1,19 @@
+function commandId(data: Buffer) {
+  const source = String(data);
+  // Only skip parsing complete parameterless commands. A prefix cannot prove
+  // valid JSON or rule out a later id overriding the first one.
+  const match =
+    source.length <= 256 &&
+    /^\{"id":(0|[1-9]\d*),"method":"\w+\.\w+"(?:,"params":\{\})?(?:,"sessionId":"[a-fA-F0-9]+")?\}$/.exec(
+      source,
+    );
+  if (match) return Number(match[1]);
+  try {
+    const message = JSON.parse(source);
+    if (message.method) return message.id;
+  } catch {}
+}
+
 // Chrome serializes command replies with "id" first; events start with "method" and settle nothing.
 function replyId(data) {
   const head = String(data.subarray?.(0, 32) ?? data);
@@ -77,10 +93,8 @@ export function attachCdpProxy({
       client.on("message", (data, binary) => {
         if (!isCurrentConnection()) return;
         if (entry.takeover && entry.takeover.state !== "automation") return;
-        try {
-          const message = JSON.parse(String(data));
-          if (message.id !== undefined && message.method) pair.inflight.add(message.id);
-        } catch {}
+        const id = commandId(data);
+        if (id !== undefined) pair.inflight.add(id);
         if (pair.inflight.size > 4096) return cleanup();
         if (entry.revoked) return cleanup();
         if ((pair.upstream?.bufferedAmount ?? 0) + data.length > 32 * 1024 * 1024)

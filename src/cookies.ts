@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { domainToASCII } from "node:url";
 
 function cdp(WebSocket, endpoint, method, params = {}) {
   return new Promise<{ cookies: any[] }>((resolve, reject) => {
@@ -31,6 +32,51 @@ function cdp(WebSocket, endpoint, method, params = {}) {
   });
 }
 
+function validHost(host: string) {
+  const ascii = domainToASCII(host);
+  return (
+    ascii.replace(/\.$/, "").split(".").every(Boolean) &&
+    !/[\s/\\?#@%\p{Cc}]/u.test(host)
+  );
+}
+
+// Validate before filtering: a malformed expiry must not become a deletion.
+function validCookie(cookie) {
+  return (
+    typeof cookie?.name === "string" &&
+    !/[;=\p{Cc}]/u.test(cookie.name) &&
+    typeof cookie.value === "string" &&
+    !/[;\p{Cc}]/u.test(cookie.value) &&
+    typeof cookie.domain === "string" &&
+    validHost(cookie.domain.replace(/^\./, "")) &&
+    typeof cookie.path === "string" &&
+    cookie.path.startsWith("/") &&
+    !/\p{Cc}/u.test(cookie.path) &&
+    typeof cookie.session === "boolean" &&
+    Number.isFinite(cookie.expires) &&
+    typeof cookie.secure === "boolean" &&
+    typeof cookie.httpOnly === "boolean" &&
+    (cookie.partitionKeyOpaque === undefined ||
+      typeof cookie.partitionKeyOpaque === "boolean") &&
+    cookie.url === undefined &&
+    (cookie.priority === undefined ||
+      ["Low", "Medium", "High"].includes(cookie.priority)) &&
+    (cookie.sourceScheme === undefined ||
+      ["Unset", "NonSecure", "Secure"].includes(cookie.sourceScheme)) &&
+    (cookie.sourcePort === undefined ||
+      cookie.sourcePort === -1 ||
+      (Number.isInteger(cookie.sourcePort) &&
+        cookie.sourcePort > 0 &&
+        cookie.sourcePort <= 65535)) &&
+    (cookie.sameSite === undefined ||
+      ["Strict", "Lax", "None"].includes(cookie.sameSite)) &&
+    (cookie.partitionKey === undefined ||
+      (typeof cookie.partitionKey?.topLevelSite === "string" &&
+        validHost(URL.parse(cookie.partitionKey.topLevelSite)?.hostname ?? "") &&
+        typeof cookie.partitionKey.hasCrossSiteAncestor === "boolean"))
+  );
+}
+
 // Chrome can exit before its delayed Cookie DB commit. Journal persistent cookies across managed closes.
 export function createCookieStore(
   WebSocket,
@@ -54,6 +100,8 @@ export function createCookieStore(
   const path = join(directory, "cookies.json");
   const profileExisted = existsSync(profileDir);
   const persistent = (cookies) => {
+    if (!Array.isArray(cookies) || !cookies.every(validCookie))
+      throw Error("browser_cookie_invalid");
     const result = cookies.filter(
       (cookie) => !cookie.session && cookie.expires > Date.now() / 1000,
     );
@@ -75,14 +123,23 @@ export function createCookieStore(
         if (!sessionBoundary) return;
         // A new Chrome process is a new browser session, including after an unclean exit.
         const { cookies } = await cdp(WebSocket, endpoint, "Storage.getCookies");
+        const retained = persistent(cookies);
         await cdp(WebSocket, endpoint, "Storage.clearCookies");
-        await cdp(WebSocket, endpoint, "Storage.setCookies", {
-          cookies: persistent(cookies),
-        });
+        await cdp(WebSocket, endpoint, "Storage.setCookies", { cookies: retained });
         return;
       }
       try {
-        const cookies = persistent(JSON.parse(source));
+        const records = JSON.parse(source);
+        // Only a positive, persistent expiry can have been live at save time.
+        if (
+          !Array.isArray(records) ||
+          records.some(
+            (cookie) =>
+              cookie?.session || cookie?.partitionKeyOpaque || cookie?.expires <= 0,
+          )
+        )
+          throw Error("browser_cookie_invalid");
+        const cookies = persistent(records);
         // Replace the prior disk state as well: deleted cookies must not reappear.
         await cdp(WebSocket, endpoint, "Storage.clearCookies");
         await cdp(WebSocket, endpoint, "Storage.setCookies", { cookies });

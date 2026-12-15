@@ -41,7 +41,8 @@ COPY package.json ./
 COPY examples ./examples
 COPY .github/scripts/benchmark-*.mjs .github/scripts/image-smoke.mjs .github/scripts/image-layout.mjs ./.github/scripts/
 COPY config/seccomp-source.json ./seccomp-source.json
-RUN chmod -R go-w /opt/browser-sandbox \
+RUN /opt/google/chrome/chrome --version > /opt/browser-sandbox/chrome-version && test -s /opt/browser-sandbox/chrome-version \
+  && chmod -R go-w /opt/browser-sandbox \
   && chmod 0755 /opt/browser-sandbox/dist/chrome.js \
   && cd "${APP_DIR}" \
   && executable="$(node -p "require('playwright-core').chromium.executablePath()")" \

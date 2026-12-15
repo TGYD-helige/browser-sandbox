@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -43,6 +51,8 @@ const cookie = (name) => ({
   path: "/",
   expires: Date.now() / 1000 + 3600,
   session: false,
+  secure: false,
+  httpOnly: false,
 });
 test("managed closes preserve persistent cookies, deletions and profile isolation without reviving session cookies", async () => {
   const root = await mkdtemp(join(tmpdir(), "browser-cookies-")),
@@ -191,4 +201,64 @@ test("journals preserve Cookie scope/security/partition attributes and reject op
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("a malformed Cookie journal preserves native cookies and the original record", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cookie-invalid-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const f = fixture();
+  const store = createCookieStore(f.Socket, {
+    profileDir: root,
+    journalDir: root,
+    sessionBoundary: true,
+  });
+  const path = join(root, "cookies.json");
+  const native = cookie("native");
+  f.set([native]);
+  for (const invalid of [
+    {},
+    { ...native, expires: "invalid" },
+    { ...native, expires: -1 },
+    { ...native, expires: 0 },
+    { ...native, session: true },
+    { ...native, partitionKeyOpaque: true },
+    { ...native, secure: "false" },
+    { ...native, secure: undefined },
+    { ...native, httpOnly: undefined },
+    { ...native, partitionKey: {} },
+    { ...native, priority: 42 },
+    { ...native, sourceScheme: false },
+    { ...native, sourcePort: "443" },
+    { ...native, sourcePort: 65536 },
+    { ...native, url: 1 },
+    { ...native, name: "broken\nname" },
+    { ...native, domain: " " },
+    { ...native, domain: "[" },
+    { ...native, domain: ".." },
+    {
+      ...native,
+      partitionKey: { topLevelSite: "data:text/plain,a", hasCrossSiteAncestor: false },
+    },
+    { ...native, path: "relative" },
+    { ...native, partitionKey: { topLevelSite: "", hasCrossSiteAncestor: true } },
+    {
+      ...native,
+      partitionKey: { topLevelSite: "bad site", hasCrossSiteAncestor: false },
+    },
+  ]) {
+    const source = JSON.stringify([cookie("valid"), invalid]);
+    await writeFile(path, source);
+    await assert.rejects(
+      store.restore("ws://browser"),
+      /browser_cookie_restore_failed/,
+    );
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.get(), [native]);
+    assert.equal(await readFile(path, "utf8"), source);
+  }
+  // A valid checkpoint may expire between save and restore.
+  await writeFile(path, JSON.stringify([{ ...native, expires: 1 }]));
+  await store.restore("ws://browser");
+  assert.deepEqual(f.get(), []);
+  await assert.rejects(stat(path), { code: "ENOENT" });
 });

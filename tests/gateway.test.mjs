@@ -1419,10 +1419,15 @@ test("CDP replies settle in-flight commands in any field order while events pass
           resolve();
         });
       });
-      for (let i = 0; i < 1000; i++)
+      for (let i = 0; i < 1000; i++) {
+        const id = batch * 1000 + i;
+        const method = "Runtime.evaluate";
         client.send(
-          JSON.stringify({ id: batch * 1000 + i, method: "Runtime.evaluate" }),
+          i % 2
+            ? JSON.stringify({ id, method, params: {} })
+            : `{"id":${id + 10000},"method":"${method}","params":{},"\\u0069d":${id}}`,
         );
+      }
       await settled;
     }
     assert.equal(client.readyState, WebSocket.OPEN);

@@ -52,7 +52,7 @@ Use a fresh UUID for each execution. Every host-control registration must supply
 
 Control requests have a 30-second budget, or 180 seconds for finalization. Browser preparation has a BROWSER_STARTUP_TIMEOUT deadline, 45 seconds by default; clients should allow at least that plus 15 seconds for first use. The runtime allows a roughly one-second transport reconnection grace after the last client disconnects. A client maintaining its connection retains the live browser until Browserless's total timeout. Explicit live-session retention is described below.
 
-Cookie checkpoints preserve persistent Cookies and deletion/expiry behavior. Cold restore excludes Session Cookies, old task windows, and sessionStorage. A normal close flushes native Profile databases. Forced termination and crashes cannot guarantee the last writes were saved.
+Cookie checkpoints preserve persistent Cookies and deletion/expiry behavior. The runtime validates Cookie record structure before clearing native Cookies. If validation fails, it preserves the journal for recovery. Cold restore excludes Session Cookies, old task windows, and sessionStorage. A normal close flushes native Profile databases. Forced termination and crashes cannot guarantee the last writes were saved.
 
 Finish revokes execution access and deletes temporary data. Its credentialsScrubbed field is false for persistent Profiles: keeping login data is intentional. A previous owner receipt after a runtime restart is reported as browser_execution_recovery_required; an orphan Profile receipt is browser_profile_stop_unconfirmed. Investigate and confirm process exit before recovery. The runtime never automatically steals a Profile from an uncertain owner.
 

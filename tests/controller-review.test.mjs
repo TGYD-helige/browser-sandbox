@@ -416,6 +416,40 @@ async function viewer(t, controller, token, options = {}) {
   return client;
 }
 
+test("a delayed viewer authentication reply cannot open an expired tunnel", {
+  timeout: 5000,
+}, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const sockets = new WebSocketServer({ noServer: true });
+  t.after(async () => {
+    for (const peer of sockets.clients) peer.terminate();
+    await new Promise((resolve) => sockets.close(resolve));
+  });
+  const authenticated = Promise.withResolvers();
+  const f = await fixture(t, {
+    maxExecutionMs: 10000,
+    reconciliationMs: 60000,
+    workerUpgrade: (req, socket, head) =>
+      sockets.handleUpgrade(req, socket, head, (peer) => {
+        peer.on("error", () => {});
+        peer.once("message", () => authenticated.resolve(peer));
+      }),
+  });
+  const grant = await f.controller.command({
+    op: "access_create",
+    executionId: f.executionId,
+  });
+  const client = await viewer(t, f.controller, new URL(grant.viewerUrl).hash.slice(1));
+  const peer = await authenticated.promise;
+  const messages = [];
+  client.on("message", (raw) => messages.push(String(raw)));
+  const closed = once(client, "close");
+  t.mock.timers.tick(10000);
+  peer.send("ready");
+  await closed;
+  assert.deepEqual(messages, []);
+});
+
 for (const [flags, limit] of [
   [{ control: true }, 1],
   [{ resize: true }, 1],

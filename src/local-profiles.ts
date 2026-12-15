@@ -114,6 +114,22 @@ export async function clearWindowState(profileDir, signal?: AbortSignal) {
     await profile.close();
   }
 }
+// Drain a failed batch before releasing the parent descriptor or Profile lease.
+export async function visitProfileFiles(
+  entries: import("node:fs").Dirent[],
+  visit: (name: string) => Promise<void>,
+  batchSize = 4,
+) {
+  const files = entries.filter((item) => !item.isDirectory());
+  for (let offset = 0; offset < files.length; offset += batchSize) {
+    const results = await Promise.allSettled(
+      files.slice(offset, offset + batchSize).map(async (item) => visit(item.name)),
+    );
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure) throw failure.reason;
+  }
+}
+
 // Every ancestor is runtime-owned. Pin each node before changing UID; never follow
 // browser-controlled symlinks or transfer a hardlinked file outside this tree.
 async function ownTree(directory, uid, signal?: AbortSignal) {
@@ -133,18 +149,13 @@ async function ownTree(directory, uid, signal?: AbortSignal) {
       if (stat.isDirectory()) {
         const pinned = "/proc/self/fd/" + fd.fd;
         const entries = await fs.readdir(pinned, { withFileTypes: true });
-        const files = entries.filter((item) => !item.isDirectory());
-        const batchSize = parallel ? 4 : 1;
-        for (let offset = 0; offset < files.length; offset += batchSize) {
-          const results = await Promise.allSettled(
-            files.slice(offset, offset + batchSize).map((item) =>
-              // A renamed file may now be a directory; keep that subtree serial.
-              visit(path.join(pinned, item.name), depth + 1, false),
-            ),
-          );
-          const failure = results.find((result) => result.status === "rejected");
-          if (failure?.status === "rejected") throw failure.reason;
-        }
+        await visitProfileFiles(
+          entries,
+          async (name) =>
+            // A renamed file may now be a directory; keep that subtree serial.
+            visit(path.join(pinned, name), depth + 1, false),
+          parallel ? 4 : 1,
+        );
         for (const item of entries)
           if (item.isDirectory())
             await visit(path.join(pinned, item.name), depth + 1, parallel);
