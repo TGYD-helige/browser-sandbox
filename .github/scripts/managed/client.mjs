@@ -261,7 +261,7 @@ try {
       const expired = await runtime.request({
         op: "access_create",
         executionId,
-        durationMs: 1,
+        durationMs: 1000,
       });
       await delay(Math.max(1, expired.expiresAt - Date.now() + 1));
       await assert.rejects(connectCdp(expired.cdpUrl));
