@@ -458,77 +458,53 @@ const runSuite = async () => {
   }
   if (fixtureRefs.length && !clusterAttempted)
     fixtureNodes = nodes.map((node) => node.metadata.name);
-  await run("k3d", ["image", "import", ...candidates, "-c", cluster], {
-    timeout: 300000,
-  });
-  for (const candidate of candidates) {
-    // Docker's containerd image store can export only the config digest as a reference.
-    const candidateName = candidate.includes("/")
-      ? candidate
-      : `docker.io/library/${candidate}`;
-    const imported = await run("docker", [
-      "exec",
-      server,
-      "ctr",
-      "-n",
-      "k8s.io",
-      "images",
-      "ls",
-    ]);
-    if (!imported.split("\n").some((line) => line.split(/\s+/)[0] === candidateName)) {
-      const configDigest = await run("docker", [
-        "image",
-        "inspect",
-        "--format",
-        "{{.Id}}",
-        candidate,
-      ]);
-      assert(
-        imported.split("\n").some((line) => line.split(/\s+/)[0] === configDigest),
-        "Imported image lost its name and config digest",
+  const importImages = async (tags, targets) => {
+    await run("k3d", ["image", "import", ...tags, "-c", cluster], { timeout: 300000 });
+    const refs = new Map();
+    for (const node of targets) {
+      const ctr = ["exec", node, "ctr", "-n", "k8s.io", "images"];
+      const images = await run("docker", [...ctr, "ls"]);
+      const digests = new Map(
+        images.split("\n").map((line) => {
+          const [name, , digest] = line.split(/\s+/);
+          return [name, digest];
+        }),
       );
-      for (const node of nodes)
-        await run("docker", [
-          "exec",
-          node.metadata.name,
-          "ctr",
-          "-n",
-          "k8s.io",
-          "images",
-          "tag",
-          "--force",
-          configDigest,
-          candidateName,
-        ]);
+      for (const tag of tags) {
+        const name = tag.includes("/") ? tag : `docker.io/library/${tag}`;
+        let digest = digests.get(name);
+        if (!digest) {
+          // Docker's containerd store can export only the config digest as a reference.
+          const config = await run("docker", [
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            tag,
+          ]);
+          digest = digests.get(config);
+          assert(digest, "Imported image lost its name and config digest");
+          await run("docker", [...ctr, "tag", "--force", config, name]);
+        }
+        assert(/^sha256:[a-f0-9]{64}$/.test(digest), "Invalid imported image digest");
+        if (refs.has(tag))
+          assert.equal(digest, refs.get(tag).digest, "Image differs across nodes");
+        const repository = name.slice(0, name.lastIndexOf(":"));
+        refs.set(tag, { name, repository, digest, pinned: `${repository}@${digest}` });
+      }
     }
-  }
-  stage = "image digest lookup";
-  const images = await run("docker", [
-    "exec",
-    server,
-    "ctr",
-    "-n",
-    "k8s.io",
-    "images",
-    "ls",
-  ]);
-  const reference = (tag) => {
-    const name = tag.includes("/") ? tag : `docker.io/library/${tag}`;
-    const row = images.split("\n").find((line) => line.split(/\s+/)[0] === name);
-    const digest = row?.split(/\s+/)[2];
-    assert(
-      digest && /^sha256:[a-f0-9]{64}$/.test(digest),
-      "Invalid imported image digest",
-    );
-    const repository = name.slice(0, name.lastIndexOf(":"));
-    return { name, repository, digest, pinned: `${repository}@${digest}` };
+    return refs;
   };
-  const primary = reference(image);
+  const refs = await importImages(
+    candidates,
+    nodes.map((node) => node.metadata.name),
+  );
+  const primary = refs.get(image);
   const { name: normalized, repository, digest, pinned } = primary;
-  const next = runSingleController ? reference(nextImage) : undefined;
+  const next = refs.get(nextImage);
   const nextDigest = next?.digest;
   const nextRepository = next?.repository;
-  const variants = probeAB ? probeImages.map(reference) : [];
+  const variants = probeAB ? probeImages.map((tag) => refs.get(tag)) : [];
   if (releaseImageTag) fixtureRefs.push(pinned);
   if (next) fixtureRefs.push(next.pinned);
   fixtureRefs.push(...variants.map(({ pinned }) => pinned));
@@ -1077,7 +1053,8 @@ const runSuite = async () => {
     await client("image-failure");
     assert.equal((await pods()).length, 0);
   } finally {
-    await run("k3d", ["image", "import", image, "-c", cluster], { timeout: 300000 });
+    const restored = await importImages([image], [workerNode]);
+    assert.equal(restored.get(image).digest, digest, "Restored worker image changed");
     await run("docker", [
       "exec",
       workerNode,
