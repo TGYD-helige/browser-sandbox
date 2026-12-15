@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { globSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { globSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, relative } from "node:path";
 
@@ -16,6 +17,10 @@ assert.deepEqual(
 );
 const chrome = statSync("/opt/google/chrome/chrome");
 assert.equal(chrome.uid, 0);
+assert.equal(
+  readFileSync("/opt/browser-sandbox/chrome-version", "utf8").trim(),
+  execFileSync("/opt/google/chrome/chrome", ["--version"], { encoding: "utf8" }).trim(),
+);
 assert.equal(chrome.mode & 0o022, 0);
 assert.equal(statSync("/tmp").mode & 0o7777, 0o1777);
 assert.equal(statSync("/home/blessuser").uid, 999);

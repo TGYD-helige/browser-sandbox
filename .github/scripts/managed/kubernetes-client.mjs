@@ -394,9 +394,9 @@ try {
       const expiringGrant = await runtime.request({
         op: "access_create",
         executionId,
-        durationMs: 1,
+        durationMs: 1000,
       });
-      while (Date.now() <= expiringGrant.expiresAt) await delay(1);
+      await delay(Math.max(1, expiringGrant.expiresAt - Date.now() + 1));
       await assert.rejects(connectCdp(expiringGrant.cdpUrl), /browser_cdp_/);
       await runtime.request({
         op: "session",

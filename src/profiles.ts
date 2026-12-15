@@ -19,6 +19,7 @@ import {
   noFollowFlags,
   pinnedPath,
   removeTree,
+  visitProfileFiles,
 } from "./local-profiles.js";
 
 // Resolve the pinned archive dependency only when persistence is used.
@@ -28,20 +29,32 @@ const tar = () => require("tar-stream");
 export const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const MAX_PROFILE_BYTES = 512 * 1024 * 1024;
 const MAX_FILES = 100000;
-const version = (signal?: AbortSignal) =>
-  promisify(execFile)("/opt/google/chrome/chrome", ["--version"], {
+const parseVersion = (value: string) =>
+  /^(Google Chrome(?: for Testing)?|Chromium) (\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(value);
+const version = async (signal?: AbortSignal) => {
+  try {
+    const value = (
+      await fs.readFile("/opt/browser-sandbox/chrome-version", {
+        encoding: "utf8",
+        signal,
+      })
+    ).trim();
+    if (!parseVersion(value)) throw Error("browser_profile_restore_incompatible");
+    return value;
+  } catch (error) {
+    // Standalone installations may not have the image's build-time version.
+    if (error.code !== "ENOENT") throw error;
+  }
+  return promisify(execFile)("/opt/google/chrome/chrome", ["--version"], {
     timeout: 10_000,
     signal,
     maxBuffer: 4096,
   }).then((r) => r.stdout.trim());
+};
 function compatibleVersion(saved, current) {
   if (typeof saved !== "string" || typeof current !== "string") return false;
-  const parse = (value) =>
-    /^(Google Chrome(?: for Testing)?|Chromium) (\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(
-      value,
-    );
-  const before = parse(saved),
-    after = parse(current);
+  const before = parseVersion(saved),
+    after = parseVersion(current);
   if (!before || !after || before[1] !== after[1]) return false;
   for (let index = 2; index < 6; index++) {
     if (before[index] !== after[index])
@@ -125,10 +138,16 @@ async function extract(plain, root, uid, gid = uid, signal?: AbortSignal) {
   }
   // Keep the new Profile root private until all descendants have been processed.
   async function own(dir) {
-    for (const item of await fs.readdir(dir, { withFileTypes: true })) {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    await visitProfileFiles(entries, async (name) => {
+      signal?.throwIfAborted();
+      await fs.chown(path.join(dir, name), uid, gid);
+    });
+    for (const item of entries) {
+      if (!item.isDirectory()) continue;
       signal?.throwIfAborted();
       const file = path.join(dir, item.name);
-      if (item.isDirectory()) await own(file);
+      await own(file);
       signal?.throwIfAborted();
       await fs.chown(file, uid, gid);
     }

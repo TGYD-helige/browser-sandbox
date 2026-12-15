@@ -1880,6 +1880,7 @@ test("shutdown rejects new registration before claiming Kubernetes ownership", a
 });
 
 test("automatic takeover continues while another execution is finalizing", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const { a, b, ports, advance, cleanups, state } = await fixture(t);
   const finalizing = Promise.withResolvers();
   const resume = Promise.withResolvers();
@@ -1919,6 +1920,7 @@ test("automatic takeover continues while another execution is finalizing", async
       takenOver.resolve();
   };
   await controller.command({ op: "register", executionId: id });
+  t.mock.timers.tick(1);
   await waitForControl(finalizing.promise, deadline);
   for (const step of [7000, 7000, 1001]) {
     advance(step);

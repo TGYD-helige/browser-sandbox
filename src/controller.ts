@@ -78,7 +78,7 @@ export interface ExecutionBinding {
   persisted?: Promise<void>;
   pendingRecordData?: Record<string, unknown>;
   slot?: WorkerSlot;
-  creation?: { abort: AbortController; waiters: number };
+  creation?: { abort: AbortController; waiters: Map<AbortSignal, Access> };
   creationFailure?: unknown;
   stopConfirmed?: boolean;
   finalResult?: any;
@@ -215,6 +215,20 @@ export async function createController(options: ControllerOptions) {
     : undefined;
   const directCdpExecutions = new Set<string>();
   const maxExecutionMs = options.maxExecutionMs ?? 3600000;
+  const deadline = (binding: ExecutionBinding) => binding.registeredAt + maxExecutionMs;
+  const expired = (binding: ExecutionBinding) => Date.now() >= deadline(binding);
+  function accessEnded(binding: ExecutionBinding, grant?: Access) {
+    return (
+      closing ||
+      binding.revoked ||
+      expired(binding) ||
+      grant?.life.signal.aborted ||
+      (grant?.expiresAt !== undefined && Date.now() >= grant.expiresAt)
+    );
+  }
+  function requireLiveAccess(binding: ExecutionBinding, grant?: Access) {
+    if (accessEnded(binding, grant)) throw Error("browser_execution_revoked");
+  }
   const idleRegistrationMs = options.idleRegistrationMs ?? 900000;
   const reconciliationMs = options.reconciliationMs ?? 1000;
   for (const duration of [maxExecutionMs, idleRegistrationMs, reconciliationMs])
@@ -521,7 +535,7 @@ export async function createController(options: ControllerOptions) {
         res.writeHead(413, { connection: "close" }).end();
         return;
       }
-      await ensureWorker(grant.binding, signal);
+      await ensureWorker(grant, signal);
       signal.throwIfAborted();
       const target = new URL(grant.binding.endpoint.cdpUrl);
       target.protocol = "http:";
@@ -613,6 +627,7 @@ export async function createController(options: ControllerOptions) {
     actorId?: string,
     restored?: { token: string; expiresAt?: number },
   ) {
+    if (!restored && expired(binding)) throw Error("browser_execution_revoked");
     if (grants.size >= 2000) throw Error("browser_access_capacity_exceeded");
     const token = restored?.token ?? randomBytes(32).toString("hex");
     const grant: Access = {
@@ -628,13 +643,14 @@ export async function createController(options: ControllerOptions) {
         restored?.expiresAt ?? (durationMs ? Date.now() + durationMs : undefined),
     };
     grants.set(token, grant);
-    if (durationMs) {
-      grant.timer = setTimeout(
-        () => revoke(grant),
-        Math.max(1, grant.expiresAt - Date.now()),
-      );
-      grant.timer.unref();
-    }
+    // Keep the durable endpoint distinguishable from temporary grants in the journal.
+    const until = Math.min(grant.expiresAt ?? Infinity, deadline(binding));
+    if (durationMs) grant.expiresAt = until;
+    grant.timer = setTimeout(
+      () => revoke(grant),
+      Math.max(1, Math.min(2147483647, until - Date.now())),
+    );
+    grant.timer.unref();
     return grant;
   }
   async function access(
@@ -644,13 +660,10 @@ export async function createController(options: ControllerOptions) {
   ): Promise<Access | undefined> {
     if (
       !grant ||
-      closing ||
       grant.kind !== kind ||
       (kind === "view" && grant.binding.viewerReleasePending) ||
       (request.executionId && request.executionId !== grant.binding.executionId) ||
-      grant.binding.revoked ||
-      grant.life.signal.aborted ||
-      (grant.expiresAt && grant.expiresAt <= Date.now()) ||
+      accessEnded(grant.binding, grant) ||
       !allowedOrigin(request)
     )
       return;
@@ -660,8 +673,7 @@ export async function createController(options: ControllerOptions) {
       throw Error("browser_access_denied");
     }
     if (
-      grant.life.signal.aborted ||
-      grant.binding.revoked ||
+      accessEnded(grant.binding, grant) ||
       (kind === "view" && grant.binding.viewerReleasePending)
     )
       return;
@@ -986,18 +998,19 @@ export async function createController(options: ControllerOptions) {
     }
     if (failure) throw failure;
   }
-  async function ensureWorker(binding: ExecutionBinding, signal: AbortSignal) {
+  async function ensureWorker(grant: Access, signal: AbortSignal) {
+    const { binding } = grant;
     signal.throwIfAborted();
     if (ownership && !ownership.owns(binding.executionId))
       throw Error("browser_controller_fenced");
-    if (binding.revoked || closing) throw Error("browser_execution_revoked");
+    requireLiveAccess(binding, grant);
     if (binding.profileAcquired === false) throw Error("browser_profile_busy");
     if (binding.creation?.abort.signal.aborted) {
       await waitForControl(
         binding.starting.catch(() => {}),
         signal,
       );
-      return ensureWorker(binding, signal);
+      return ensureWorker(grant, signal);
     }
     if (
       binding.cleanupUnconfirmed ||
@@ -1006,19 +1019,22 @@ export async function createController(options: ControllerOptions) {
       throw binding.creationFailure ?? Error("browser_worker_cleanup_unconfirmed");
     if (binding.worker && !binding.endpoint)
       throw binding.creationFailure ?? Error("browser_worker_cleanup_unconfirmed");
-    if ((binding.creation?.waiters ?? 0) >= 64)
+    if ((binding.creation?.waiters.size ?? 0) >= 64)
       throw Error("browser_worker_waiters_full");
     binding.lastActivityAt = Date.now();
     if (binding.worker && binding.generation) await checkGeneration(binding, signal);
     if (!binding.starting && binding.worker && binding.endpoint) {
       await persist(binding);
       signal.throwIfAborted();
-      if (binding.revoked || closing) throw Error("browser_execution_revoked");
+      requireLiveAccess(binding, grant);
       binding.creationFailure = undefined;
       binding.starting = Promise.resolve(binding.worker);
     }
     if (!binding.starting) {
-      const attempt = { abort: new AbortController(), waiters: 0 };
+      const attempt = {
+        abort: new AbortController(),
+        waiters: new Map<AbortSignal, Access>(),
+      };
       binding.creation = attempt;
       binding.recovered = false;
       binding.creationFailure = undefined;
@@ -1035,12 +1051,19 @@ export async function createController(options: ControllerOptions) {
         try {
           binding.slot = await admission.acquire(queuedSignal);
           const creationSignal = AbortSignal.any([queuedSignal, binding.slot.signal]);
-          creationSignal.throwIfAborted();
+          const checkCreation = () => {
+            creationSignal.throwIfAborted();
+            for (const [signal, waiter] of attempt.waiters) {
+              if (!signal.aborted && !accessEnded(binding, waiter)) return;
+            }
+            throw Error("browser_execution_revoked");
+          };
+          checkCreation();
           binding.phase = "starting";
           const persistStartedAt = performance.now();
           await persist(binding);
           startingPersistMs = performance.now() - persistStartedAt;
-          creationSignal.throwIfAborted();
+          checkCreation();
           backendStartedAt = performance.now();
           const worker = await options.backend.create(
             {
@@ -1058,7 +1081,7 @@ export async function createController(options: ControllerOptions) {
             ownership?.epoch(binding.executionId),
             ownership?.lookup(binding.executionId)?.uid,
           );
-          creationSignal.throwIfAborted();
+          checkCreation();
           const registerStartedAt = performance.now();
           const result = await worker.runtime.request<{
             cdpUrl: string;
@@ -1075,9 +1098,9 @@ export async function createController(options: ControllerOptions) {
             { signal: creationSignal },
           );
           workerRegisterMs = performance.now() - registerStartedAt;
-          creationSignal.throwIfAborted();
+          checkCreation();
           await attachWorkerStorage(binding, creationSignal);
-          creationSignal.throwIfAborted();
+          checkCreation();
           binding.slot.ready();
           const { viewerReplacementSupported, ...endpoint } = result;
           binding.endpoint = endpoint;
@@ -1142,13 +1165,18 @@ export async function createController(options: ControllerOptions) {
       });
     }
     const attempt = binding.creation;
-    if (!attempt) return binding.starting;
-    attempt.waiters++;
+    if (!attempt) {
+      requireLiveAccess(binding, grant);
+      return binding.starting;
+    }
+    attempt.waiters.set(signal, grant);
     try {
-      return await waitForControl(binding.starting, signal);
+      const worker = await waitForControl(binding.starting, signal);
+      requireLiveAccess(binding, grant);
+      return worker;
     } finally {
-      attempt.waiters--;
-      if (!attempt.waiters && !binding.endpoint)
+      attempt.waiters.delete(signal);
+      if (!attempt.waiters.size && !binding.endpoint)
         attempt.abort.abort(Error("browser_worker_creation_cancelled"));
     }
   }
@@ -1340,6 +1368,8 @@ export async function createController(options: ControllerOptions) {
       return { detached: true };
     }
     if (request.op === "register" || request.op === "storage_attach") {
+      if (request.op === "register" && binding && expired(binding))
+        throw Error("browser_execution_revoked");
       const storageReconnect =
         request.op === "storage_attach" &&
         binding?.storageMode === "host" &&
@@ -1465,6 +1495,7 @@ export async function createController(options: ControllerOptions) {
           request.op === "storage_attach" ? { attached: true } : endpoint(binding);
         await persist(binding);
         if (ownership) signal.throwIfAborted();
+        if (request.op === "register") requireLiveAccess(binding);
         return result;
       } catch (error) {
         if (previousPeer !== peer && binding.storagePeer === peer)
@@ -1630,11 +1661,20 @@ export async function createController(options: ControllerOptions) {
       if (finalizationError) throw finalizationError;
       return result;
     }
-    if (!binding || binding.revoked || closing)
+    if (
+      !binding ||
+      binding.revoked ||
+      closing ||
+      (expired(binding) &&
+        !["access_revoke", "takeover_release", "takeover_release_if_current"].includes(
+          request.op,
+        ))
+    )
       throw Error(binding?.recoveryError ?? "browser_execution_revoked");
     if (request.op === "endpoint") {
       const result = endpoint(binding);
       await persist(binding, "read-endpoint");
+      requireLiveAccess(binding);
       return result;
     }
     if (request.op === "access_create" || request.op === "access_create_cdp") {
@@ -1662,6 +1702,7 @@ export async function createController(options: ControllerOptions) {
       };
       if (!viewerRequested) {
         await persist(binding);
+        requireLiveAccess(binding, agent);
         return cdp;
       }
       const viewer = issue(
@@ -1674,6 +1715,7 @@ export async function createController(options: ControllerOptions) {
       );
       binding.viewerRevision = randomUUID();
       await persist(binding);
+      requireLiveAccess(binding, agent);
       return {
         ...cdp,
         viewerUrl: `${origin}/view#${scopedCapability(id, viewer.token, ".")}`,
@@ -1745,6 +1787,7 @@ export async function createController(options: ControllerOptions) {
     )
       await checkGeneration(binding, signal);
     const worker = await waitForControl(binding.starting, signal);
+    requireLiveAccess(binding);
     const result = await worker.runtime.request<any>(request, { signal });
     if (request.op === "session" && result.generation && !binding.generation) {
       binding.generation = result.generation;
@@ -2045,12 +2088,12 @@ export async function createController(options: ControllerOptions) {
       try {
         if (grant.life.signal.aborted) return close();
         if (!auth) await checkGeneration(grant.binding, grant.life.signal);
-        if (grant.life.signal.aborted) return close();
+        if (accessEnded(grant.binding, grant)) return close();
         if (auth) {
           if (grant.binding.viewerReleasePending) return close();
           // Wait for worker authentication before forwarding any viewer traffic.
           upstream.once("message", () => {
-            if (grant.life.signal.aborted || grant.binding.viewerReleasePending)
+            if (accessEnded(grant.binding, grant) || grant.binding.viewerReleasePending)
               return close();
             connection.viewerReady = true;
             downstream.pipe(viewerRequests).pipe(incoming).pipe(workerReplies);
@@ -2214,10 +2257,13 @@ export async function createController(options: ControllerOptions) {
               grant.connections.add(reservation);
               client.once("close", () => grant.connections.delete(reservation));
               await ensureWorker(
-                grant.binding,
+                grant,
                 AbortSignal.any([life.signal, grant.life.signal]),
               );
-              if (grant.life.signal.aborted || grant.binding.viewerReleasePending)
+              if (
+                accessEnded(grant.binding, grant) ||
+                grant.binding.viewerReleasePending
+              )
                 throw Error("browser_access_denied");
               tunnel(
                 client,
@@ -2252,10 +2298,7 @@ export async function createController(options: ControllerOptions) {
         requestedExecutionId ??= candidate.binding.executionId;
       grant = await access(candidate, "cdp", req);
       if (!grant) throw Error("browser_access_denied");
-      await ensureWorker(
-        grant.binding,
-        AbortSignal.any([life.signal, grant.life.signal]),
-      );
+      await ensureWorker(grant, AbortSignal.any([life.signal, grant.life.signal]));
       if (socket.destroyed || grant.life.signal.aborted)
         throw Error("browser_execution_revoked");
       let upgraded = false;
@@ -2521,7 +2564,7 @@ export async function createController(options: ControllerOptions) {
       ].includes(data.phase)
     )
       binding.revoked = true;
-    if (binding.revoked) return;
+    if (binding.revoked || expired(binding)) return;
     // Older controllers store grants issued during rollback in the main list.
     const savedGrants = [...data.grants, ...(data.viewerReleaseGrants ?? [])];
     for (const grant of savedGrants) {
@@ -2904,8 +2947,9 @@ export async function createController(options: ControllerOptions) {
           recoveryIncarnations.set(binding, binding.incarnation);
       let discovery: Promise<ManagedWorker[]> | undefined;
       let discovered: ManagedWorker[] | undefined;
-      try {
-        for (const binding of currentBindings) {
+      const remaining = currentBindings.values();
+      const drain = async () => {
+        for (const binding of remaining) {
           if (closing) break;
           await serializeExecution(binding.executionId, async () => {
             if (
@@ -3092,7 +3136,7 @@ export async function createController(options: ControllerOptions) {
                 return;
               }
               const now = Date.now();
-              if (now - binding.registeredAt >= maxExecutionMs) {
+              if (expired(binding)) {
                 binding.reclaimReason = "maximum-lifetime";
                 await dispatch({ op: "finalize", executionId: binding.executionId });
                 return;
@@ -3180,6 +3224,14 @@ export async function createController(options: ControllerOptions) {
             }
           });
         }
+      };
+      try {
+        // Drain all lanes before closing channels from the shared discovery snapshot.
+        const results = await Promise.allSettled(
+          Array.from({ length: Math.min(4, currentBindings.length) }, drain),
+        );
+        const failure = results.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
       } finally {
         if (discovered) closeUnusedDiscovery(discovered);
       }
@@ -3247,7 +3299,7 @@ export async function createController(options: ControllerOptions) {
         (binding) => binding.phase === "recovery-blocked",
       ).length,
       waitingClients: [...bindings.values()].reduce(
-        (sum, binding) => sum + (binding.creation?.waiters ?? 0),
+        (sum, binding) => sum + (binding.creation?.waiters.size ?? 0),
         0,
       ),
     }),
