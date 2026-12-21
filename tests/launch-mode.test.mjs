@@ -454,10 +454,71 @@ test("startVirtualDisplay keeps slot occupied on unconfirmed exit and honours ab
   });
   // Emitting an error on an already-spawned child must not count as proof of exit.
   stubborn.emit("error", Error("ESRCH"));
-  await assert.rejects(() => handle.close(), /browser_display_exit_unconfirmed/);
+  await assert.rejects(
+    () => handle.close(),
+    (error) => error instanceof BrowserCleanupUnconfirmed,
+  );
   assert.deepEqual(stubborn.killedSignals, ["SIGTERM", "SIGKILL"]);
   assert.ok(await lstat(join(socketDir, "X108")));
   assert.ok(await lstat(lockPath));
+
+  // Failed launch (readiness timeout) with a stubborn child must also throw BrowserCleanupUnconfirmed
+  // so executions.ts keeps the Profile lease fenced and blocks a second launch.
+  const stubbornTimeoutChild = fakeChildProcess({ ignoreSignals: true });
+  let leaseReleased = false;
+  let secondLaunchCalls = 0;
+  const execDir = await mkdtemp(join(tmpdir(), "bs-exec-unconfirmed-"));
+  t.after(() => rm(execDir, { recursive: true, force: true }));
+  const { createExecutions } = await import("../dist/executions.js");
+  const executions = await createExecutions({
+    dataRoot: execDir,
+    maxBrowsers: 1,
+    getPort: () => 9222,
+    startupTimeoutMs: 5000,
+    maxSessionMs: 60_000,
+    profileStore: {
+      async acquire(_profileId, _executionId, _uid) {
+        return {
+          profileDir: join(execDir, "p1"),
+          journalDir: join(execDir, "j1"),
+          async release() {
+            leaseReleased = true;
+          },
+        };
+      },
+    },
+    launch: async (opts) => {
+      secondLaunchCalls += 1;
+      await startVirtualDisplay({
+        executionRoot: opts.root,
+        uid: opts.uid,
+        displayNumber: 112,
+        signal: opts.signal,
+        socketDir,
+        readyTimeoutMs: 25,
+        stopTimeoutMs: 25,
+        spawnProcess: () => stubbornTimeoutChild,
+        checkReady: async () => false,
+      });
+      throw Error("unexpected_success");
+    },
+  });
+  const executionId = "00000000-0000-4000-8000-000000000055";
+  await executions.command(
+    { op: "register", executionId, profileId: "prof-unconfirmed", executorUid: 100001 },
+    true,
+  );
+  const entry = executions.get(executionId);
+  await assert.rejects(
+    () => executions.ensureStarted(entry),
+    (error) => error instanceof BrowserCleanupUnconfirmed,
+  );
+  assert.equal(leaseReleased, false);
+  await assert.rejects(
+    () => executions.ensureStarted(entry),
+    (error) => error instanceof BrowserCleanupUnconfirmed,
+  );
+  assert.equal(secondLaunchCalls, 1);
 
   // 2. Abort during the final readiness lstat barrier must cancel and clean up.
   const controller = new AbortController();
@@ -585,10 +646,10 @@ test("launcher propagates unconfirmed display exit as BrowserCleanupUnconfirmed"
   );
 });
 
-test("controller_status refreshes launchMode and displayReady for active workers", async (t) => {
+test("controller_status refreshes launchMode and displayReady, reports refresh errors, and preserves legacy workers", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "bs-ctrl-status-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  let displayReady = true;
+  let statusMode = "ready";
   const executionId = "00000000-0000-4000-8000-000000000040";
   const controller = await createController({
     installationId: "test",
@@ -613,7 +674,16 @@ test("controller_status refreshes launchMode and displayReady for active workers
                   viewerToken: "a".repeat(64),
                   viewerReplacementSupported: true,
                 };
-              if (req.op === "worker_status")
+              if (req.op === "worker_status") {
+                if (statusMode === "fail") throw Error("browser_control_unavailable");
+                if (statusMode === "legacy")
+                  return {
+                    protocol: WORKER_PROTOCOL,
+                    session: { state: "live", connectedClients: 1, generation: "g1" },
+                    takeover: "automation",
+                    pendingAuth: 0,
+                    controlPending: false,
+                  };
                 return {
                   protocol: WORKER_PROTOCOL,
                   session: { state: "live", connectedClients: 1, generation: "g1" },
@@ -621,8 +691,9 @@ test("controller_status refreshes launchMode and displayReady for active workers
                   pendingAuth: 0,
                   controlPending: false,
                   launchMode: "headed",
-                  displayReady,
+                  displayReady: statusMode === "ready",
                 };
+              }
               return { stopped: true };
             },
           },
@@ -644,8 +715,20 @@ test("controller_status refreshes launchMode and displayReady for active workers
   assert.equal(first.launchMode, "headed");
   assert.equal(first.execution.launchMode, "headed");
   assert.equal(first.execution.displayReady, true);
+  assert.equal(first.execution.statusError, undefined);
 
-  displayReady = false;
-  const second = await controller.command({ op: "controller_status", executionId });
-  assert.equal(second.execution.displayReady, false);
+  // Refresh failure clears stale launchMode/displayReady and reports statusError.
+  statusMode = "fail";
+  const failed = await controller.command({ op: "controller_status", executionId });
+  assert.equal(failed.execution.launchMode, undefined);
+  assert.equal(failed.execution.displayReady, undefined);
+  assert.equal(failed.execution.statusError, "browser_control_unavailable");
+
+  // Older worker omitting launchMode must not inherit the controller default.
+  statusMode = "legacy";
+  const legacy = await controller.command({ op: "controller_status", executionId });
+  assert.equal(legacy.launchMode, "headed");
+  assert.equal(legacy.execution.launchMode, undefined);
+  assert.equal(legacy.execution.displayReady, undefined);
+  assert.equal(legacy.execution.statusError, undefined);
 });

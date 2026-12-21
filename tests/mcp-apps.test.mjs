@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { createServer } from "node:http";
 import test from "node:test";
 import {
   buildMcpAppCsp,
@@ -7,7 +9,12 @@ import {
   MCP_APPS_MIME_TYPE,
   selectInteractionSurface,
 } from "../adapters/mcp-apps/index.mjs";
-import { runDemo } from "../examples/mcp-apps/demo.mjs";
+import {
+  createMcpAppsJsonRpcBridge,
+  pickerHtml,
+  records,
+  runDemo,
+} from "../examples/mcp-apps/demo.mjs";
 
 const supportedClient = {
   extensions: {
@@ -440,4 +447,188 @@ test("sandboxed picker UI example renders records, posts selection through host 
   assert.equal(result.renderedStatus, "Confirmed: Quarterly Report");
   assert.equal(result.fallbackSurface, "text-fallback");
   assert.equal(result.continuity.verifiedState.signedIn, true);
+});
+
+test("MCP App host returns text-fallback on invalid CSP and revokes orphaned Live View handoffs on cancel or identity mismatch", async () => {
+  const revoked = [];
+  let releasePendingOpen;
+  let capturedSignal;
+  const host = createMcpAppHost({
+    async resolveResource(uri) {
+      if (uri === "ui://records/bad-csp")
+        return {
+          mimeType: MCP_APPS_MIME_TYPE,
+          html: "<h1>Blocked</h1>",
+          csp: { connectDomains: ["https://*.example.com"] },
+        };
+      if (uri === "ui://records/picker")
+        return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+    },
+    async invokeTool() {
+      return { ok: true };
+    },
+    async openLiveView({ reason, signal }) {
+      capturedSignal = signal;
+      if (reason === "mismatch") {
+        return {
+          automationPaused: true,
+          executionId: "00000000-0000-4000-8000-000000000099",
+          profileId: "wrong-profile",
+          viewerHandle: "vh-mismatch",
+        };
+      }
+      if (reason === "cancel_inflight") {
+        await new Promise((resolve) => {
+          releasePendingOpen = resolve;
+        });
+        return {
+          automationPaused: true,
+          executionId: "00000000-0000-4000-8000-000000000010",
+          profileId: "prof-1",
+          viewerHandle: "vh-cancelled",
+        };
+      }
+      return { automationPaused: true };
+    },
+    revokeLiveView(details) {
+      revoked.push(details);
+    },
+  });
+
+  // Invalid CSP must preserve structured fallback without registering an instance.
+  const cspFallback = await host.openInstance({
+    userId: "alice",
+    taskId: "task-csp",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/bad-csp" } },
+    clientCapabilities: supportedClient,
+    initialResult: { items: ["safe-record"] },
+  });
+  assert.equal(cspFallback.surface, "text-fallback");
+  assert.equal(cspFallback.reason, "app_csp_invalid");
+  assert.deepEqual(cspFallback.fallbackResult, { items: ["safe-record"] });
+
+  const app = await host.openInstance({
+    userId: "alice",
+    taskId: "task-revoke",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    executionId: "00000000-0000-4000-8000-000000000010",
+    profileId: "prof-1",
+    initialResult: { items: [] },
+  });
+
+  // Identity mismatch revokes the orphaned viewer handle.
+  await assert.rejects(
+    () =>
+      host.requestLiveView({
+        instanceId: app.instanceId,
+        userId: "alice",
+        reason: "mismatch",
+      }),
+    /mcp_app_handoff_identity_mismatch/,
+  );
+  assert.equal(revoked.length, 1);
+  assert.equal(revoked[0].viewerHandle, "vh-mismatch");
+  assert.equal(revoked[0].reason, "handoff_identity_mismatch");
+
+  // Task cancellation while openLiveView is in flight aborts its signal and revokes the orphaned viewer.
+  const inflight = host.requestLiveView({
+    instanceId: app.instanceId,
+    userId: "alice",
+    reason: "cancel_inflight",
+  });
+  host.cancelTask("task-revoke");
+  assert.equal(capturedSignal.aborted, true);
+  releasePendingOpen();
+  await assert.rejects(() => inflight, /mcp_app_instance_stale/);
+  assert.equal(revoked.length, 2);
+  assert.equal(revoked[1].viewerHandle, "vh-cancelled");
+  assert.equal(revoked[1].reason, "instance_revoked");
+});
+
+const localChrome =
+  process.env.CHROME_EXECUTABLE ??
+  [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/google-chrome",
+  ].find((candidate) => existsSync(candidate));
+
+test("pickerHtml initializes and executes tools/call inside a real sandboxed Chromium iframe", {
+  skip: !localChrome,
+}, async (t) => {
+  const { chromium } = await import("playwright-core");
+  const browser = await chromium.launch({
+    executablePath: localChrome,
+    headless: true,
+  });
+  t.after(() => browser.close());
+
+  const host = createMcpAppHost({
+    async resolveResource() {
+      return { mimeType: MCP_APPS_MIME_TYPE, html: pickerHtml };
+    },
+    async invokeTool({ args }) {
+      const match = records.find((item) => item.id === args.recordId);
+      return { confirmed: true, record: match };
+    },
+  });
+  const opened = await host.openInstance({
+    userId: "alice",
+    taskId: "task-iframe",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    allowedTools: ["confirm_record"],
+    initialResult: { records },
+  });
+  const hostServer = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html>
+      <html><body>
+        <iframe id="app" sandbox="allow-scripts"></iframe>
+        <script>
+          window.addEventListener("message", (event) => {
+            window.__hostBridge(event.data);
+          });
+        </script>
+      </body></html>`);
+  });
+  await new Promise((resolve) => hostServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => hostServer.close(resolve)));
+  const { port } = hostServer.address();
+
+  const page = await browser.newPage();
+  const methods = [];
+  const bridge = createMcpAppsJsonRpcBridge({
+    host,
+    instanceId: opened.instanceId,
+    userId: "alice",
+    initialRecords: records,
+    sendToApp: (reply) => {
+      page.evaluate((payload) => {
+        document.querySelector("iframe").contentWindow.postMessage(payload, "*");
+      }, reply);
+    },
+  });
+  await page.exposeFunction("__hostBridge", async (msg) => {
+    methods.push(msg?.method);
+    await bridge(msg);
+  });
+  await page.goto(`http://127.0.0.1:${port}/`);
+  await page.evaluate((html) => {
+    document.getElementById("app").srcdoc = html;
+  }, opened.html);
+
+  const frame = page.frameLocator("#app");
+  await frame.locator("button", { hasText: "Quarterly Report" }).waitFor();
+  await frame.locator("button", { hasText: "Quarterly Report" }).click();
+  await frame.locator("#status", { hasText: "Confirmed: Quarterly Report" }).waitFor();
+  assert.deepEqual(methods, [
+    "ui/initialize",
+    "ui/notifications/initialized",
+    "tools/call",
+  ]);
 });

@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import timers from "node:timers/promises";
 import { DEFAULT_VIRTUAL_DISPLAY_SIZE } from "./launch-mode.js";
+import { BrowserCleanupUnconfirmed } from "./lifecycle-errors.js";
 
 export interface VirtualDisplayHandle {
   display: string;
@@ -115,10 +116,12 @@ export async function startVirtualDisplay({
   const lockPath = join(dirname(socketDir), `.X${displayNumber}-lock`);
 
   async function cleanupFiles() {
-    await rm(configPath, { force: true }).catch(() => {});
-    await rm(x11Dir, { recursive: true, force: true }).catch(() => {});
-    await unlink(socketPath).catch(() => {});
-    await unlink(lockPath).catch(() => {});
+    await Promise.all([
+      rm(configPath, { force: true }).catch(() => {}),
+      rm(x11Dir, { recursive: true, force: true }).catch(() => {}),
+      unlink(socketPath).catch(() => {}),
+      unlink(lockPath).catch(() => {}),
+    ]);
   }
 
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
@@ -221,7 +224,9 @@ export async function startVirtualDisplay({
           if (!confirmed && isRunning()) {
             // Keep socket and lock files in place so the display slot stays occupied
             // while an unconfirmed Xvfb process may still be running.
-            throw Error("browser_display_exit_unconfirmed");
+            throw new BrowserCleanupUnconfirmed(
+              Error("browser_display_exit_unconfirmed"),
+            );
           }
         }
       }
@@ -241,7 +246,12 @@ export async function startVirtualDisplay({
       await timers.setTimeout(25, undefined, { signal }).catch(() => {});
     }
   } catch (error) {
-    await close();
+    try {
+      await close();
+    } catch (cleanupError) {
+      if (cleanupError instanceof BrowserCleanupUnconfirmed) throw cleanupError;
+      throw new BrowserCleanupUnconfirmed(cleanupError);
+    }
     if (signal.aborted) throw Error("browser_launch_cancelled", { cause: error });
     throw error;
   }

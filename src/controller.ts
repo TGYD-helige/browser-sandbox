@@ -1318,8 +1318,24 @@ export async function createController(options: ControllerOptions) {
       if (id !== undefined && !/^[a-f0-9-]{36}$/.test(id))
         throw Error("browser_request_invalid");
       const binding = bindings.get(id);
+      let freshStatus: WorkerStatus | undefined;
+      let refreshFailed = false;
       if (binding?.phase === "active" && binding.worker && !binding.revoked) {
-        await readWorkerStatus(binding.worker, signal).catch(() => {});
+        const worker = binding.worker;
+        try {
+          const status = await readWorkerStatus(worker, signal);
+          if (bindings.get(id) === binding && binding.worker === worker) {
+            freshStatus = status;
+            binding.statusError = undefined;
+          }
+        } catch (error) {
+          if (bindings.get(id) === binding && binding.worker === worker) {
+            refreshFailed = true;
+            binding.launchMode = undefined;
+            binding.displayReady = undefined;
+            binding.statusError = errorCode(error);
+          }
+        }
       }
       const record =
         !binding && journal && finished.has(id)
@@ -1328,6 +1344,12 @@ export async function createController(options: ControllerOptions) {
               return undefined;
             })
           : undefined;
+      const executionLaunchMode = refreshFailed
+        ? undefined
+        : (freshStatus?.launchMode ?? binding?.launchMode);
+      const executionDisplayReady = refreshFailed
+        ? undefined
+        : (freshStatus?.displayReady ?? binding?.displayReady);
       return {
         ...admission.status(),
         ...(options.launchMode ? { launchMode: options.launchMode } : {}),
@@ -1342,12 +1364,11 @@ export async function createController(options: ControllerOptions) {
                 phase: binding?.phase ?? (finished.has(id) ? "finished" : "absent"),
                 checkedAt: binding?.checkedAt,
                 idleProtection: binding?.idleProtection,
-                ...((binding?.launchMode ??
-                (binding?.worker ? options.launchMode : undefined))
-                  ? { launchMode: binding?.launchMode ?? options.launchMode }
+                ...(executionLaunchMode !== undefined
+                  ? { launchMode: executionLaunchMode }
                   : {}),
-                ...(binding?.displayReady !== undefined
-                  ? { displayReady: binding.displayReady }
+                ...(executionDisplayReady !== undefined
+                  ? { displayReady: executionDisplayReady }
                   : {}),
                 statusError:
                   binding?.statusError ??

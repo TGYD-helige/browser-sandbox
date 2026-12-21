@@ -7,13 +7,15 @@ import {
   MCP_APPS_MIME_TYPE,
 } from "../../adapters/mcp-apps/index.mjs";
 
+export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26";
+
 export const records = [
   { id: "rec-1", title: "Quarterly Report", requiresSignIn: false },
   { id: "rec-2", title: "Partner Portal Export", requiresSignIn: true },
 ];
 
-// Working sandboxed picker UI: renders records sent from the host, posts a
-// confirm_record tool call over the host bridge, and renders the confirmation.
+// Working sandboxed picker UI speaking the standard MCP Apps JSON-RPC 2.0 bridge:
+// ui/initialize -> ui/notifications/initialized -> ui/notifications/tool-result -> tools/call.
 export const pickerHtml = `<!doctype html>
 <html lang="en">
 <body>
@@ -23,39 +25,136 @@ export const pickerHtml = `<!doctype html>
   <script>
     const list = document.getElementById("records");
     const status = document.getElementById("status");
+    let nextId = 2;
+    const pendingCalls = new Map();
+
+    function renderRecords(items) {
+      list.replaceChildren(...items.map((rec) => {
+        const li = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = rec.title;
+        btn.onclick = () => {
+          btn.disabled = true;
+          const id = nextId++;
+          pendingCalls.set(id, rec);
+          window.parent.postMessage({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: {
+              name: "confirm_record",
+              arguments: { recordId: rec.id },
+            },
+          }, "*");
+        };
+        li.append(btn);
+        return li;
+      }));
+    }
+
     window.addEventListener("message", (event) => {
-      const msg = event.data || {};
-      if (msg.type === "mcp-app:init" && Array.isArray(msg.records)) {
-        list.replaceChildren(...msg.records.map((rec) => {
-          const li = document.createElement("li");
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.textContent = rec.title;
-          btn.onclick = () => {
-            btn.disabled = true;
-            window.parent.postMessage({
-              type: "mcp-app:tool-call",
-              actionId: "confirm-" + rec.id,
-              toolName: "confirm_record",
-              args: { recordId: rec.id },
-            }, "*");
-          };
-          li.append(btn);
-          return li;
-        }));
-      } else if (msg.type === "mcp-app:tool-result" && msg.result?.confirmed) {
-        status.textContent = "Confirmed: " + msg.result.record.title;
+      const msg = event.data;
+      if (msg?.jsonrpc !== "2.0") return;
+      if (msg.id === 1 && msg.result) {
+        window.parent.postMessage({
+          jsonrpc: "2.0",
+          method: "ui/notifications/initialized",
+          params: {},
+        }, "*");
+        return;
+      }
+      if (msg.method === "ui/notifications/tool-result") {
+        const items = msg.params?.structuredContent?.records ?? msg.params?.records;
+        if (Array.isArray(items)) renderRecords(items);
+        return;
+      }
+      if (pendingCalls.has(msg.id)) {
+        pendingCalls.delete(msg.id);
+        const data = msg.result?.structuredContent ?? msg.result;
+        if (data?.confirmed && data.record) {
+          status.textContent = "Confirmed: " + data.record.title;
+        }
       }
     });
+
+    window.parent.postMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ui/initialize",
+      params: {
+        protocolVersion: "${MCP_APPS_PROTOCOL_VERSION}",
+        appInfo: { name: "record-picker", version: "1.0.0" },
+        appCapabilities: {},
+      },
+    }, "*");
   </script>
 </body>
 </html>`;
 
 /**
- * Runs the sandboxed pickerHtml script against a minimal DOM + postMessage
- * host bridge so both the demo and unit tests execute the actual UI script.
+ * Standard MCP Apps JSON-RPC 2.0 host-side message handler backed by createMcpAppHost.
  */
-export async function runSandboxedPickerBridge({ html, onParentMessage }) {
+export function createMcpAppsJsonRpcBridge({
+  host,
+  instanceId,
+  userId,
+  initialRecords,
+  sendToApp,
+}) {
+  let initialized = false;
+  return async function onAppMessage(msg) {
+    if (msg?.jsonrpc !== "2.0") return;
+    if (msg.method === "ui/initialize") {
+      sendToApp({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+          hostInfo: { name: "browser-sandbox-example", version: "1.0.0" },
+          hostCapabilities: { serverTools: {} },
+        },
+      });
+      return;
+    }
+    if (msg.method === "ui/notifications/initialized") {
+      initialized = true;
+      sendToApp({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: { records: initialRecords },
+          content: [{ type: "text", text: `${initialRecords.length} records` }],
+        },
+      });
+      return;
+    }
+    if (msg.method === "tools/call") {
+      assert.ok(initialized, "App must complete ui/initialize before tools/call");
+      const result = await host.handleToolCall({
+        instanceId,
+        userId,
+        actionId: `rpc-${msg.id}`,
+        toolName: msg.params?.name,
+        args: msg.params?.arguments,
+      });
+      sendToApp({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          structuredContent: result,
+          content: [{ type: "text", text: JSON.stringify(result) }],
+        },
+      });
+    }
+  };
+}
+
+/**
+ * Executes the pickerHtml inline script in a sandboxed VM + DOM environment for
+ * headless Node runs without a browser binary.
+ */
+export function runSandboxedPickerBridge({ html, onParentMessage }) {
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, "pickerHtml must include an inline script");
   const makeNode = (tag) => ({
@@ -98,7 +197,9 @@ export async function runSandboxedPickerBridge({ html, onParentMessage }) {
     nodes,
     sendToApp,
     async flushPosted() {
-      await Promise.all(posted.splice(0));
+      while (posted.length) {
+        await Promise.all(posted.splice(0));
+      }
     },
   };
 }
@@ -134,7 +235,7 @@ export async function runDemo() {
     },
   };
 
-  // 1. App-only flow: execute the actual pickerHtml script over the host bridge with zero browser launches.
+  // 1. App-only flow over standard MCP Apps JSON-RPC 2.0: zero browser launches.
   const opened = await host.openInstance({
     userId: "user-1",
     taskId: "task-1",
@@ -147,22 +248,18 @@ export async function runDemo() {
   assert.equal(opened.surface, "mcp-app");
   assert.equal(browserLaunches, 0);
 
-  const sandbox = await runSandboxedPickerBridge({
+  const sandbox = runSandboxedPickerBridge({
     html: opened.html,
-    async onParentMessage(msg) {
-      if (msg.type === "mcp-app:tool-call") {
-        const result = await host.handleToolCall({
-          instanceId: opened.instanceId,
-          userId: "user-1",
-          actionId: msg.actionId,
-          toolName: msg.toolName,
-          args: msg.args,
-        });
-        sandbox.sendToApp({ type: "mcp-app:tool-result", result });
-      }
-    },
+    onParentMessage: (msg) => onAppMessage(msg),
   });
-  sandbox.sendToApp({ type: "mcp-app:init", records });
+  const onAppMessage = createMcpAppsJsonRpcBridge({
+    host,
+    instanceId: opened.instanceId,
+    userId: "user-1",
+    initialRecords: records,
+    sendToApp: (msg) => sandbox.sendToApp(msg),
+  });
+  await sandbox.flushPosted();
   assert.equal(sandbox.nodes.records.children.length, 2);
   const firstButton = sandbox.nodes.records.children[0].children[0];
   assert.equal(firstButton.textContent, "Quarterly Report");
@@ -184,8 +281,7 @@ export async function runDemo() {
   assert.equal(fallback.surface, "text-fallback");
   assert.deepEqual(fallback.fallbackResult, { records });
 
-  // 3. Continuity contract: app -> Live View -> app on the same task.
-  // Note: real browser page verification on handback is exercised by the Live View integration tests.
+  // 3. Continuity contract: app -> Live View -> app on the same task (simulated host callback).
   const handoff = await host.requestLiveView({
     instanceId: opened.instanceId,
     userId: "user-1",

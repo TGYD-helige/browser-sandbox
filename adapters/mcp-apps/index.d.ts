@@ -65,11 +65,21 @@ export function createMcpAppHost(options: {
     profileId?: string;
     reason?: string;
     target?: { targetId: string; origin: string };
+    signal: AbortSignal;
   }) => Promise<{
     automationPaused: boolean;
     executionId?: string;
     profileId?: string;
+    viewerHandle?: string;
   }>;
+  revokeLiveView?: (request: {
+    taskId: string;
+    userId: string;
+    executionId?: string;
+    profileId?: string;
+    viewerHandle?: string;
+    reason: string;
+  }) => Promise<void> | void;
 }): {
   openInstance(options: {
     userId: string;

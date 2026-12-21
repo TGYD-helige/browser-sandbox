@@ -312,7 +312,14 @@ export function createBrowserLauncher({
         held = new WebSocket(url, { handshakeTimeout: 1800000 });
       } catch (error) {
         if (trackingId) launches.delete(trackingId);
-        await display?.close().catch(() => {});
+        if (display) {
+          try {
+            await display.close();
+          } catch (cleanupError) {
+            if (cleanupError instanceof BrowserCleanupUnconfirmed) throw cleanupError;
+            throw new BrowserCleanupUnconfirmed(cleanupError);
+          }
+        }
         throw error;
       }
       const onHeldDisconnect = () => {

@@ -112,7 +112,12 @@ export function assertSafeAppPayload(value) {
  * Keeps MCP resource handling and UI policy outside the CDP runtime and never
  * allocates a browser unless the trusted host explicitly opens Live View.
  */
-export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) {
+export function createMcpAppHost({
+  resolveResource,
+  invokeTool,
+  openLiveView,
+  revokeLiveView,
+}) {
   const instances = new Map();
   const pendingOpens = new Set();
 
@@ -185,7 +190,18 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
         };
       }
       assertSafeAppPayload(resource.html);
-      const csp = buildMcpAppCsp(resource.csp);
+      let csp;
+      try {
+        csp = buildMcpAppCsp(resource.csp);
+      } catch {
+        return {
+          surface: "text-fallback",
+          reason: "app_csp_invalid",
+          taskId,
+          executionId,
+          fallbackResult: initialResult,
+        };
+      }
       if (instances.size >= MAX_INSTANCES)
         throw Error("mcp_app_capacity_exceeded");
       const instanceId = randomUUID();
@@ -202,6 +218,7 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
         pendingActions: new Set(),
         consumedActions: new Set(),
         handoffPending: false,
+        handoffAbort: undefined,
         activeHandoff: undefined,
       });
       return {
@@ -258,19 +275,46 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
       if (instance.handoffPending || instance.activeHandoff)
         throw Error("mcp_app_handoff_in_progress");
       instance.handoffPending = true;
+      const handoffAbort = new AbortController();
+      instance.handoffAbort = handoffAbort;
+      let handoff;
+      const cleanupOrphanedHandoff = async (failureReason) => {
+        if (!handoff || typeof revokeLiveView !== "function") return;
+        await Promise.resolve(
+          revokeLiveView({
+            taskId: instance.taskId,
+            userId: instance.userId,
+            executionId: handoff.executionId ?? instance.executionId,
+            profileId: handoff.profileId ?? instance.profileId,
+            viewerHandle: handoff.viewerHandle,
+            reason: failureReason,
+          }),
+        ).catch(() => {});
+      };
       try {
-        const handoff = await openLiveView({
+        handoff = await openLiveView({
           taskId: instance.taskId,
           userId: instance.userId,
           executionId: instance.executionId,
           profileId: instance.profileId,
           reason,
           target,
+          signal: handoffAbort.signal,
         });
-        if (instance.revoked) throw Error("mcp_app_instance_stale");
-        if (!handoff?.automationPaused)
+        if (instance.revoked) {
+          await cleanupOrphanedHandoff("instance_revoked");
+          throw Error("mcp_app_instance_stale");
+        }
+        if (!handoff?.automationPaused) {
+          await cleanupOrphanedHandoff("automation_pause_required");
           throw Error("mcp_app_automation_pause_required");
-        assertSafeAppPayload(handoff);
+        }
+        try {
+          assertSafeAppPayload(handoff);
+        } catch (error) {
+          await cleanupOrphanedHandoff("secret_leak_blocked");
+          throw error;
+        }
         if (
           (instance.executionId !== undefined &&
             handoff.executionId !== undefined &&
@@ -278,8 +322,10 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
           (instance.profileId !== undefined &&
             handoff.profileId !== undefined &&
             handoff.profileId !== instance.profileId)
-        )
+        ) {
+          await cleanupOrphanedHandoff("handoff_identity_mismatch");
           throw Error("mcp_app_handoff_identity_mismatch");
+        }
         const handoffId = randomUUID();
         instance.executionId ??= handoff.executionId;
         instance.profileId ??= handoff.profileId;
@@ -298,6 +344,8 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
         };
       } finally {
         instance.handoffPending = false;
+        if (instance.handoffAbort === handoffAbort)
+          instance.handoffAbort = undefined;
       }
     },
 
@@ -324,6 +372,7 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
       const instance = instances.get(instanceId);
       if (instance) {
         instance.revoked = true;
+        instance.handoffAbort?.abort();
         instances.delete(instanceId);
       }
     },
@@ -335,6 +384,7 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
       for (const [id, instance] of instances.entries()) {
         if (instance.taskId === taskId) {
           instance.revoked = true;
+          instance.handoffAbort?.abort();
           instances.delete(id);
         }
       }
