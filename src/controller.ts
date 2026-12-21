@@ -101,6 +101,8 @@ export interface ExecutionBinding {
   infrastructureOnly?: boolean;
   checkedAt?: number;
   idleProtection?: string;
+  launchMode?: string;
+  displayReady?: boolean;
   statusError?: string;
   reclaimReason?: "idle" | "maximum-lifetime" | "orphan" | "host-finish";
 }
@@ -138,6 +140,7 @@ export interface ControllerOptions {
   /** Optional credential for direct CDP sessions at the controller root. */
   directCdpToken?: string;
   viewerOrigins?: string[];
+  launchMode?: import("./launch-mode.js").BrowserLaunchMode;
   creationTimeoutMs?: number;
   maxWorkers?: number;
   maxPending?: number;
@@ -1316,6 +1319,7 @@ export async function createController(options: ControllerOptions) {
           : undefined;
       return {
         ...admission.status(),
+        ...(options.launchMode ? { launchMode: options.launchMode } : {}),
         limits: { ...capacityLimits, maxExecutionMs, idleRegistrationMs },
         executions: bindings.size,
         recoveryBlocked: [...bindings.values()].filter(
@@ -1327,6 +1331,10 @@ export async function createController(options: ControllerOptions) {
                 phase: binding?.phase ?? (finished.has(id) ? "finished" : "absent"),
                 checkedAt: binding?.checkedAt,
                 idleProtection: binding?.idleProtection,
+                ...(binding?.launchMode ? { launchMode: binding.launchMode } : {}),
+                ...(binding?.displayReady !== undefined
+                  ? { displayReady: binding.displayReady }
+                  : {}),
                 statusError:
                   binding?.statusError ??
                   (record?.data.recoveryError === "browser_profile_finalization_lost"
@@ -3148,6 +3156,8 @@ export async function createController(options: ControllerOptions) {
               binding.checkedAt = Date.now();
               binding.statusError = undefined;
               binding.idleProtection = workerIdleProtection(status, now, !ownership);
+              binding.launchMode = status.launchMode;
+              binding.displayReady = status.displayReady;
               if (binding.idleProtection) return;
               binding.reclaimReason = "idle";
               await dispatch({

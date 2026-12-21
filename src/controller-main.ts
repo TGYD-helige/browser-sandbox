@@ -1,6 +1,10 @@
 import { createServer } from "node:http";
 import { createController, validateControllerRecord } from "./controller.js";
+import { resolveBrowserLaunchMode } from "./launch-mode.js";
 import { createProfileStore } from "./profile-store.js";
+
+const launchMode = resolveBrowserLaunchMode(process.env.BROWSER_LAUNCH_MODE, "headed");
+const workerEnvironment = { ...process.env, BROWSER_LAUNCH_MODE: launchMode };
 
 const root = process.env.BROWSER_PROFILE_STORE_ROOT;
 const replicas = Number(process.env.BROWSER_CONTROLLER_REPLICAS ?? 1);
@@ -52,7 +56,7 @@ if (backendName === "kubernetes") {
         "utf8",
       ),
     ),
-    environment: process.env,
+    environment: workerEnvironment,
     creationTimeoutMs: Number(process.env.BROWSER_WORKER_CREATION_TIMEOUT ?? 90000),
     maxExecutionMs,
   });
@@ -81,7 +85,7 @@ if (backendName === "kubernetes") {
     image,
     socketPath,
     seccomp: await readDockerSeccomp(),
-    environment: process.env,
+    environment: workerEnvironment,
     extensionsSource: process.env.BROWSER_EXTENSIONS_SOURCE,
   });
 } else throw Error("browser_backend_invalid");
@@ -115,6 +119,7 @@ if (storageServer)
   });
 const logControllerEvent = (event: object) => console.log(JSON.stringify(event));
 const controller = await createController({
+  launchMode,
   profileStore: store,
   ownership,
   replicas,

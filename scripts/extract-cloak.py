@@ -12,3 +12,4 @@ if binary.name != "chrome":
     raise RuntimeError("Expected Chrome executable for AppArmor policy attachment")
 shutil.copytree(binary.parent, "/cloak")
 Path("/cloak/args.json").write_text(json.dumps(build_args(True, [])))
+Path("/cloak/args-headed.json").write_text(json.dumps(build_args(False, [])))

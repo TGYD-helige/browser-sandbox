@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { BrowserLaunchMode } from "./launch-mode.js";
 import type { ControlPeer } from "./network-control.js";
 import type { SessionStatus } from "./session.js";
 import type { ControlState } from "./takeover.js";
@@ -47,6 +48,8 @@ export interface WorkerStatus {
   takeover: ControlState;
   pendingAuth: number;
   controlPending?: boolean;
+  launchMode?: BrowserLaunchMode;
+  displayReady?: boolean;
   viewerReplacementSupported?: true;
   viewerReleasePending?: true;
   viewerReleasePreparing?: true;

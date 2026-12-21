@@ -51,7 +51,7 @@ RUN /opt/google/chrome/chrome --version > /opt/browser-sandbox/chrome-version &&
   && node /opt/browser-sandbox/dist/prepare-seccomp.js /opt/browser-sandbox/seccomp-source.json /opt/browser-sandbox/seccomp.json \
   && command -v flock \
   && node -e "if(typeof process.execve!=='function')throw Error('Node execve required'); const p=require(process.env.APP_DIR+'/package.json'); if(p.version!=='2.57.0')throw Error('Browserless version mismatch'); const tar=require('tar-stream'); if(typeof tar.pack!=='function'||typeof tar.extract!=='function')throw Error('Profile archive dependency missing')"
-RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk fonts-liberation fonts-noto-color-emoji util-linux iptables && fc-cache -f && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk fonts-liberation fonts-noto-color-emoji util-linux iptables xvfb && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix && fc-cache -f && rm -rf /var/lib/apt/lists/*
 WORKDIR ${APP_DIR}
 ENV HOST=127.0.0.1 PORT=3001 CONCURRENT=2 QUEUED=4 TIMEOUT=1800000 TZ=UTC \
     DEBUG=quiet ENABLE_DEBUGGER=false BROWSER_CONTROL_SOCKET=/run/browser-sandbox/control.sock

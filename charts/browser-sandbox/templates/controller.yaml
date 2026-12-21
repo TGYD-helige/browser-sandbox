@@ -20,9 +20,12 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- range $name, $_ := .Values.runtime }}
-{{- if not (has $name (list "TIMEOUT" "TZ" "BROWSER_STARTUP_TIMEOUT" "LANG")) }}
+{{- range $name, $value := .Values.runtime }}
+{{- if not (has $name (list "TIMEOUT" "TZ" "BROWSER_STARTUP_TIMEOUT" "BROWSER_LAUNCH_MODE" "LANG")) }}
 {{- fail (printf "runtime.%s is not a shared worker setting; controller environment is managed by the chart" $name) }}
+{{- end }}
+{{- if and (eq $name "BROWSER_LAUNCH_MODE") (not (has (toString $value) (list "headed" "headless"))) }}
+{{- fail "runtime.BROWSER_LAUNCH_MODE must be headed or headless" }}
 {{- end }}
 {{- end }}
 apiVersion: apps/v1

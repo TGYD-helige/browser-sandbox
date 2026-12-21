@@ -91,7 +91,7 @@ Each accepted connection starts a temporary execution and allocates a worker thr
 | `BROWSER_VIEWER_ORIGINS` | Comma-separated allowed embedding/browser origins |
 | `BROWSER_DOCKER_SOCKET` | Controller Docker API socket; default `/var/run/docker.sock` |
 | `BROWSER_IMAGE` | Optional immutable worker image override; otherwise reuse the controller image |
-| `TIMEOUT`, `TZ`, `BROWSER_STARTUP_TIMEOUT`, `LANG` | Explicit allowlist inherited by workers |
+| `TIMEOUT`, `TZ`, `BROWSER_STARTUP_TIMEOUT`, `BROWSER_LAUNCH_MODE`, `LANG` | Explicit allowlist inherited by workers (`BROWSER_LAUNCH_MODE` defaults to `headed`; set `headless` to roll back newly launched workers without affecting live sessions) |
 | `BROWSER_EXTENSIONS_SOURCE` | Optional Docker-host directory mounted read-only as `/browser-extensions` in workers |
 
 Controller management settings and secrets are never copied into worker environments. Browser UID traffic to the worker loopback control listener is also blocked. The adapter overrides role, execution identity, incarnation labels, private origin, `CONCURRENT=1`, and `QUEUED=0`. `createDockerBackend` accepts worker memory and shared-memory sizes (defaults 2 GiB and 512 MiB). Extensions use the same directory permissions and trust requirements as local extensions.

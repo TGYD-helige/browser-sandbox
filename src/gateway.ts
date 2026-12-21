@@ -10,6 +10,7 @@ import { attachCdpProxy } from "./cdp-proxy.js";
 import { createExecutions } from "./executions.js";
 import { createHostControl } from "./host-control.js";
 import { createHttpHandler } from "./http-routes.js";
+import type { BrowserLaunchMode } from "./launch-mode.js";
 import { WORKER_UID } from "./managed-backend.js";
 import { peerUid } from "./peer-identity.js";
 
@@ -32,6 +33,7 @@ export async function createGateway({
   maxSessionMs = 1800000,
   access = undefined as AccessOptions | undefined,
   workerExecutionId = undefined as string | undefined,
+  launchMode = undefined as BrowserLaunchMode | undefined,
 }) {
   const server = createServer();
   let preparation: Record<string, unknown>;
@@ -48,6 +50,7 @@ export async function createGateway({
   executions = await createExecutions({
     launch,
     workerExecutionId,
+    launchMode,
     dataRoot,
     maxBrowsers,
     getPort: () => (server.address() as AddressInfo).port,

@@ -1,0 +1,383 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { WebSocket, WebSocketServer } from "ws";
+import { createDockerBackend } from "../dist/docker-backend.js";
+import { createGateway } from "../dist/gateway.js";
+import {
+  DEFAULT_VIRTUAL_DISPLAY_SIZE,
+  displayNumberForDebugPort,
+  resolveBrowserLaunchMode,
+} from "../dist/launch-mode.js";
+import { createBrowserLauncher } from "../dist/launcher.js";
+import { buildXauthorityBuffer, startVirtualDisplay } from "../dist/virtual-display.js";
+
+function fakeChildProcess() {
+  const child = new EventEmitter();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.killedSignals = [];
+  child.kill = (sig = "SIGTERM") => {
+    child.killedSignals.push(sig);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.signalCode = sig;
+      queueMicrotask(() => child.emit("exit", null, sig));
+    }
+    return true;
+  };
+  return child;
+}
+
+test("resolveBrowserLaunchMode enforces valid values and role defaults", () => {
+  assert.equal(resolveBrowserLaunchMode(undefined, "headed"), "headed");
+  assert.equal(resolveBrowserLaunchMode("", "headless"), "headless");
+  assert.equal(resolveBrowserLaunchMode("headed", "headless"), "headed");
+  assert.equal(resolveBrowserLaunchMode("headless", "headed"), "headless");
+  assert.throws(
+    () => resolveBrowserLaunchMode("gui", "headed"),
+    /browser_launch_mode_invalid/,
+  );
+  assert.equal(DEFAULT_VIRTUAL_DISPLAY_SIZE, "1280x720x24");
+  assert.equal(displayNumberForDebugPort(42000), 100);
+  assert.equal(displayNumberForDebugPort(42005), 105);
+});
+
+test("buildXauthorityBuffer writes isolated MIT-MAGIC-COOKIE-1 entries", () => {
+  const cookie = Buffer.alloc(16, 0xab);
+  const buf = buildXauthorityBuffer(142, cookie, "worker-a");
+  assert.equal(buf.readUInt16BE(0), 0xffff);
+  assert.ok(buf.includes(Buffer.from("142", "ascii")));
+  assert.ok(buf.includes(Buffer.from("MIT-MAGIC-COOKIE-1", "ascii")));
+  assert.ok(buf.includes(cookie));
+  assert.ok(buf.includes(Buffer.from("worker-a", "utf8")));
+});
+
+test("startVirtualDisplay isolates X11 auth, disables TCP, and cleans up socket and lock file", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "bs-xvfb-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const socketDir = join(root, ".X11-unix");
+  const staleLock = join(root, ".X105-lock");
+  await writeFile(staleLock, "99999\n");
+
+  let spawned;
+  const child = fakeChildProcess();
+  const handle = await startVirtualDisplay({
+    executionRoot: root,
+    uid: process.getuid(),
+    displayNumber: 105,
+    signal: new AbortController().signal,
+    socketDir,
+    spawnProcess: (binary, args, options) => {
+      spawned = { binary, args, options };
+      queueMicrotask(() => {
+        writeFile(join(socketDir, "X105"), "").catch(() => {});
+        writeFile(staleLock, "12345\n").catch(() => {});
+      });
+      return child;
+    },
+  });
+  t.after(() => handle.close());
+
+  assert.equal(handle.display, ":105");
+  assert.equal(spawned.binary, "Xvfb");
+  assert.ok(spawned.args.includes("-nolisten"));
+  assert.ok(spawned.args.includes("tcp"));
+  assert.ok(spawned.args.includes(DEFAULT_VIRTUAL_DISPLAY_SIZE));
+  assert.ok(spawned.args.includes("-auth"));
+  assert.ok(spawned.args.includes(handle.xauthority));
+
+  await handle.close();
+  assert.deepEqual(child.killedSignals, ["SIGTERM"]);
+  await assert.rejects(() => lstat(handle.configPath));
+  await assert.rejects(() => lstat(join(root, "x11")));
+  await assert.rejects(() => lstat(join(socketDir, "X105")));
+  await assert.rejects(() => lstat(staleLock));
+});
+
+test("startVirtualDisplay fails cleanly when Xvfb is unavailable or cancelled", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "bs-xvfb-err-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const socketDir = join(root, ".X11-unix");
+
+  await assert.rejects(
+    () =>
+      startVirtualDisplay({
+        executionRoot: root,
+        uid: process.getuid(),
+        displayNumber: 106,
+        signal: new AbortController().signal,
+        socketDir,
+        spawnProcess: () => {
+          const child = fakeChildProcess();
+          queueMicrotask(() =>
+            child.emit("error", Object.assign(Error("ENOENT"), { code: "ENOENT" })),
+          );
+          return child;
+        },
+      }),
+    /browser_display_unavailable/,
+  );
+  await assert.rejects(() => lstat(join(root, "display.json")));
+
+  const controller = new AbortController();
+  const child = fakeChildProcess();
+  const spawned = Promise.withResolvers();
+  const pending = startVirtualDisplay({
+    executionRoot: root,
+    uid: process.getuid(),
+    displayNumber: 107,
+    signal: controller.signal,
+    socketDir,
+    readyTimeoutMs: 5000,
+    spawnProcess: () => {
+      spawned.resolve();
+      return child;
+    },
+  });
+  await spawned.promise;
+  controller.abort();
+  await assert.rejects(() => pending, /browser_launch_cancelled/);
+  assert.ok(child.killedSignals.includes("SIGTERM"));
+  await assert.rejects(() => lstat(join(root, "display.json")));
+});
+
+test("launcher runs headed mode with isolated display, rejects missing display, and handles mid-session crash", async (t) => {
+  let receivedLaunch;
+  let browserChild;
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    wss.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const { port } = server.address();
+
+  class FakeHooks {
+    after() {}
+  }
+  class FakeBrowserManager {
+    async getBrowserForRequest(req) {
+      const browser = new EventEmitter();
+      browserChild = fakeChildProcess();
+      browser.process = () => browserChild;
+      browser.wsEndpoint = () => "ws://127.0.0.1:42000/devtools/browser/test";
+      browser.browser = {
+        target: () => ({
+          createCDPSession: async () => ({
+            send: async () => {},
+            detach: async () => {},
+          }),
+        }),
+        close: async () => {
+          browserChild.kill("SIGTERM");
+        },
+      };
+      browser.close = async () => {
+        browserChild.kill("SIGTERM");
+      };
+      await launcher.hooks.browser({ browser, req });
+      return browser;
+    }
+  }
+
+  let displayClosed = false;
+  let displayCrash;
+  const launcher = createBrowserLauncher({
+    BrowserManager: FakeBrowserManager,
+    Hooks: FakeHooks,
+    config: {},
+    fileSystem: {},
+    WebSocket,
+    base: `http://127.0.0.1:${port}`,
+    token: "secret",
+    privacyArgs: [],
+    launchMode: "headed",
+    cookieStore: () => ({ restore: async () => {}, save: async () => {} }),
+    startDisplay: async ({ displayNumber }) => {
+      const closed = Promise.withResolvers();
+      displayCrash = () => closed.resolve({ exitCode: 1, signal: null });
+      return {
+        display: `:${displayNumber}`,
+        xauthority: "/tmp/xauth",
+        configPath: "/tmp/display.json",
+        closed: closed.promise,
+        close: async () => {
+          displayClosed = true;
+          closed.resolve({ exitCode: 0, signal: "SIGTERM" });
+        },
+      };
+    },
+  });
+
+  wss.on("connection", async (ws, req) => {
+    const parsed = new URL(req.url, `http://127.0.0.1:${port}`);
+    receivedLaunch = JSON.parse(parsed.searchParams.get("launch"));
+    try {
+      await launcher.browserManager.getBrowserForRequest({ parsed });
+    } catch {
+      ws.close();
+    }
+  });
+
+  const handle = await launcher.launch({
+    executionId: "00000000-0000-4000-8000-000000000001",
+    root: "/tmp/exec-1",
+    uid: 100001,
+    debugPort: 42005,
+    profileDir: "/tmp/exec-1/profile",
+    journalDir: undefined,
+    fingerprint: "12345",
+    signal: new AbortController().signal,
+    sessionBoundary: false,
+  });
+  assert.equal(receivedLaunch.headless, false);
+  assert.ok(receivedLaunch.args.includes("--browser-launch-mode=headed"));
+  assert.ok(receivedLaunch.args.includes("--window-size=1280,720"));
+  assert.equal(handle.launchMode, "headed");
+  assert.equal(handle.displayReady(), true);
+
+  // Simulate mid-session display crash: must mark display not ready and disconnect browser.
+  displayCrash();
+  await handle.closed;
+  assert.equal(handle.displayReady(), false);
+  browserChild.kill("SIGTERM");
+  await handle.close();
+  assert.equal(displayClosed, true);
+
+  // Unavailable display must never fall back to headless.
+  const failingLauncher = createBrowserLauncher({
+    BrowserManager: FakeBrowserManager,
+    Hooks: FakeHooks,
+    config: {},
+    fileSystem: {},
+    WebSocket,
+    base: "http://127.0.0.1:1",
+    token: "secret",
+    privacyArgs: [],
+    launchMode: "headed",
+    startDisplay: async () => {
+      throw Error("browser_display_unavailable");
+    },
+  });
+  await assert.rejects(
+    () =>
+      failingLauncher.launch({
+        executionId: "00000000-0000-4000-8000-000000000002",
+        root: "/tmp/exec-2",
+        uid: 100001,
+        debugPort: 42006,
+        profileDir: "/tmp/exec-2/profile",
+        journalDir: undefined,
+        fingerprint: "12345",
+        signal: new AbortController().signal,
+        sessionBoundary: false,
+      }),
+    /browser_display_unavailable/,
+  );
+});
+
+test("docker backend validates BROWSER_LAUNCH_MODE and propagates default headed and explicit headless", async (t) => {
+  assert.throws(
+    () =>
+      createDockerBackend({
+        installation: "test",
+        controllerContainer: "controller",
+        image: `sha256:${"a".repeat(64)}`,
+        seccomp: {},
+        environment: { BROWSER_LAUNCH_MODE: "invalid" },
+      }),
+    /browser_launch_mode_invalid/,
+  );
+
+  const dir = await mkdtemp(join(tmpdir(), "bs-docker-env-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const socketPath = join(dir, "docker.sock");
+  const createdEnvs = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      if (req.url?.endsWith("/networks/create")) {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ Id: "net-1" }));
+        return;
+      }
+      if (req.url?.includes("/containers/create")) {
+        createdEnvs.push(JSON.parse(body).Env);
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "stop after capture" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({}));
+    });
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  for (const [env, expected] of [
+    [undefined, "BROWSER_LAUNCH_MODE=headed"],
+    [{ BROWSER_LAUNCH_MODE: "headless" }, "BROWSER_LAUNCH_MODE=headless"],
+  ]) {
+    const backend = createDockerBackend({
+      installation: "test",
+      controllerContainer: "controller",
+      image: `sha256:${"a".repeat(64)}`,
+      socketPath,
+      seccomp: {},
+      environment: env,
+    });
+    await assert.rejects(() =>
+      backend.create(
+        {
+          executionId: "00000000-0000-4000-8000-000000000010",
+          incarnation: "00000000-0000-4000-8000-000000000011",
+        },
+        AbortSignal.timeout(5000),
+      ),
+    );
+    const captured = createdEnvs.at(-1);
+    assert.ok(captured.includes(expected));
+    assert.equal(
+      captured.filter((entry) => entry.startsWith("BROWSER_LAUNCH_MODE=")).length,
+      1,
+    );
+  }
+});
+
+test("CDP proxy forwards browser_display_unavailable as a sanitized 1011 close reason", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bs-cdp-display-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const gateway = await createGateway({
+    WebSocket,
+    WebSocketServer,
+    launch: async () => {
+      throw Error("browser_display_unavailable");
+    },
+    healthy: async () => true,
+    socketPath: join(dir, "control.sock"),
+    port: 0,
+    dataRoot: join(dir, "data"),
+    resolvePeerUid: () => 20001,
+    launchMode: "headed",
+  });
+  t.after(() => gateway.stop());
+
+  const { wsEndpoint } = await gateway.command(
+    { op: "register", executionId: "00000000-0000-4000-8000-000000000020" },
+    true,
+  );
+  const closed = await new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsEndpoint);
+    ws.once("close", (code, reason) => resolve({ code, reason: String(reason) }));
+    ws.once("error", reject);
+  });
+  assert.deepEqual(closed, { code: 1011, reason: "browser_display_unavailable" });
+});

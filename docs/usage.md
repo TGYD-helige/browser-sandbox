@@ -133,9 +133,12 @@ Some CDP clients, including Chrome DevTools MCP, treat loopback endpoints as loc
 | CONCURRENT | 2 simultaneous live browsers; Browserless and the runtime both read it |
 | QUEUED | 4 Browserless launches waiting for a slot |
 | BROWSER_STARTUP_TIMEOUT | 45000 ms for Profile preparation, queue wait, and browser launch on first use; 1–600000 |
+| BROWSER_LAUNCH_MODE | `headed` or `headless`; managed workers default to `headed` (1280x720x24 execution-private Xvfb), standalone defaults to `headless` |
 | TIMEOUT | 1800000 ms total Browserless timeout |
 | BROWSER_EXTENSIONS_DIR | Optional absolute directory containing unpacked extension subdirectories |
 | HOST / PORT | Fixed internal Browserless binding 127.0.0.1:3001 |
+
+Configuration precedence for `BROWSER_LAUNCH_MODE`: explicit controller/worker setting overrides the role default (`headed` for managed Docker and Kubernetes workers, `headless` for standalone local mode). The runtime image includes `xvfb` and CloakBrowser's `/opt/google/chrome/args-headed.json` alongside `args.json`; the controller itself needs no display. Older workers that predate `BROWSER_LAUNCH_MODE` continue to report valid `worker_status` without `launchMode` or `displayReady`. Operators can inspect `launchMode` and `displayReady` in `worker_status`, `controller_status`, and `browser_launch_succeeded` logs, and roll back newly launched workers to `BROWSER_LAUNCH_MODE=headless` without interrupting existing sessions. For optional manual sign-in page checks (such as Xiaohongshu or X) outside CI, launch a headed worker, open Live View, and inspect the live page without committing real credentials.
 
 Profile preparation (including acquisition and restore), archive saves, and ownership release share a separate work limit of CONCURRENT active operations. Preparation and saves admit twice CONCURRENT waiting operations; ownership cleanup has a reserved queue bounded by the 1,000 live execution slots and runs before waiting preparation. This keeps failure recovery and shutdown available when the ordinary queue is full. QUEUED still controls Browserless browser admission. A full Profile work queue returns browser_profile_work_queue_full; it does not call storage or start a browser for the rejected attempt. Cancellation removes queued work, and failed saves retain the Profile for an explicit lifecycle retry. Registration and unused finalization do not enter this queue.
 

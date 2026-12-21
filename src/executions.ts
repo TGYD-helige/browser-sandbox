@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type WebSocket from "ws";
 import { requestArchive } from "./archive-channel.js";
 import { waitForControl } from "./automation-control.js";
+import type { BrowserLaunchMode } from "./launch-mode.js";
 import {
   BrowserCleanupUnconfirmed,
   VerifiedBrowserCheckpointFailure,
@@ -29,6 +30,8 @@ import { WORKER_PROTOCOL, type WorkerStatus, workerIdle } from "./worker-protoco
 
 interface BrowserHandle {
   endpoint: string;
+  launchMode?: BrowserLaunchMode;
+  displayReady?(): boolean;
   close(): Promise<void>;
   closed?: Promise<unknown>;
   launchTimings?: Record<string, number>;
@@ -60,6 +63,7 @@ export interface Execution {
   browserRequested?: boolean;
   authPending?: boolean;
   starting?: Promise<BrowserHandle>;
+  activeBrowser?: BrowserHandle;
   closing?: Promise<void>;
   reusable?: Promise<void>;
   abort?: AbortController;
@@ -95,6 +99,7 @@ export async function createExecutions({
   startupTimeoutMs,
   maxSessionMs,
   workerExecutionId = undefined as string | undefined,
+  launchMode = undefined as BrowserLaunchMode | undefined,
   onBrowserStarting = undefined as ((entry: Execution) => void) | undefined,
   controlPending = (_entry: Execution) => false,
 }) {
@@ -251,6 +256,7 @@ export async function createExecutions({
     entry.idle = null;
     entry.session.ended();
     entry.starting = null;
+    entry.activeBrowser = undefined;
     entry.takeover = null;
     entry.observation = null;
     entry.viewport = null;
@@ -321,12 +327,17 @@ export async function createExecutions({
     }
   }
   function workerStatus(entry: Execution): WorkerStatus {
+    const effectiveMode = entry.activeBrowser?.launchMode ?? launchMode;
     return {
       protocol: WORKER_PROTOCOL,
       session: entry.session.status(entry.peers.size),
       takeover: entry.takeover?.state ?? "automation",
       pendingAuth: entry.authPending ? 1 : 0,
       controlPending: controlPending(entry),
+      ...(effectiveMode ? { launchMode: effectiveMode } : {}),
+      ...(effectiveMode === "headed"
+        ? { displayReady: entry.activeBrowser?.displayReady?.() === true }
+        : {}),
     };
   }
   function takeoverFor(entry: Execution, endpoint: string) {
@@ -668,9 +679,12 @@ export async function createExecutions({
         })
         .then((browser) => {
           if (entry.starting === starting && !entry.revoked && !abort.signal.aborted) {
+            entry.activeBrowser = browser;
             entry.session.ready(hardExpiresAt);
             if (managed)
               logWorkerLifecycle("browser_launch_succeeded", {
+                launchMode: browser.launchMode ?? launchMode ?? "headless",
+                displayReady: browser.displayReady?.() === true,
                 preparationMs: launchStarted - preparationStarted,
                 ...phases,
                 ...browser.launchTimings,

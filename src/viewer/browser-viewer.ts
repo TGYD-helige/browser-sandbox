@@ -4,7 +4,37 @@ import type { ViewerTargetBinding } from "../viewer-target.js";
 
 export type { ViewerTargetBinding } from "../viewer-target.js";
 
-export type ViewerViewport = "follow" | { width: number; height: number };
+export type ViewerViewport = "follow" | "fit" | { width: number; height: number };
+
+export function mapViewerPointer({
+  clientX,
+  clientY,
+  rect,
+  naturalWidth,
+  naturalHeight,
+  viewportWidth,
+  viewportHeight,
+}: {
+  clientX: number;
+  clientY: number;
+  rect: { left: number; top: number; width: number; height: number };
+  naturalWidth: number;
+  naturalHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}) {
+  if (!rect.width || !rect.height || !naturalWidth || !naturalHeight) return;
+  const scale = Math.min(rect.width / naturalWidth, rect.height / naturalHeight);
+  const width = naturalWidth * scale;
+  const height = naturalHeight * scale;
+  const x = clientX - rect.left - (rect.width - width) / 2;
+  const y = clientY - rect.top - (rect.height - height) / 2;
+  if (x < 0 || y < 0 || x >= width || y >= height) return;
+  return {
+    x: Math.min(viewportWidth - 1, (x / width) * viewportWidth),
+    y: Math.min(viewportHeight - 1, (y / height) * viewportHeight),
+  };
+}
 
 // Standalone/embedded deployments require one runtime module; mirror the server check locally.
 function validViewerTarget(value: any): value is ViewerTargetBinding {
@@ -36,6 +66,7 @@ export interface ViewerState {
   leaseExpiresAt?: number;
   browser?: string;
   generation?: string;
+  viewportMode?: "fit" | "follow" | "fixed";
 }
 
 export interface ViewerResult {
@@ -83,7 +114,8 @@ type ViewerInput =
   | { op: "reload" };
 
 /** Embeddable viewer. Credentials are supplied by the host, never by remote page content. */
-export class BrowserViewer extends HTMLElement {
+export class BrowserViewer extends (globalThis.HTMLElement ??
+  (class {} as unknown as typeof HTMLElement)) {
   #socket: WebSocket;
   #pending: {
     id: number;
@@ -125,13 +157,14 @@ export class BrowserViewer extends HTMLElement {
   #queue: ViewerInput[] = [];
   #documentId: string;
   #lastStatus: string;
+  #lastState: ViewerState;
   #inputBlocked = false;
   #targets: ViewerTarget[] = [];
   #selectedTarget = "";
   #canResize = false;
   #resizeObserver: ResizeObserver;
   #resizeTimer: ReturnType<typeof setTimeout>;
-  #desiredViewport: Exclude<ViewerViewport, "follow">;
+  #desiredViewport: { width: number; height: number } | undefined;
   #sentViewport: { key: string; rejected?: true };
   #viewportPolicy: ViewerViewport = "follow";
   #authentication: BrowserAuthPrompt;
@@ -155,6 +188,11 @@ export class BrowserViewer extends HTMLElement {
             <button type="button" data-action="renew" disabled>Extend control time</button>
             <button type="button" data-action="refresh" disabled>Refresh image</button>
             <button type="button" data-action="tab" disabled>Send Tab key</button>
+            <div class="viewport-controls" role="group" aria-label="Viewport sizing">
+              <button type="button" data-viewport="fit" aria-pressed="false" disabled>Fit desktop</button>
+              <button type="button" data-viewport="follow" aria-pressed="true" disabled>Follow panel</button>
+            </div>
+            <button type="button" data-action="fullscreen" hidden>Fullscreen</button>
             <details class="alternative"><summary>Insert text…</summary><form class="input"><label>Text to insert<textarea maxlength="2000" disabled></textarea></label><button type="submit" disabled>Insert text</button></form></details>
             <p class="hint">Click the page to type. Escape returns focus to the address bar.</p>
           </div>
@@ -196,6 +234,13 @@ export class BrowserViewer extends HTMLElement {
       this.#resizeTimer = setTimeout(() => this.#syncViewport(), 120);
     });
     this.#resizeObserver.observe(this.#elements.viewport);
+    document.addEventListener(
+      "fullscreenchange",
+      () => {
+        if (this.#elements) this.#update();
+      },
+      options,
+    );
     root.addEventListener(
       "click",
       (event) => {
@@ -211,8 +256,23 @@ export class BrowserViewer extends HTMLElement {
           this.#markTab();
           return;
         }
+        const viewportButton = event.target.closest<HTMLButtonElement>(
+          "button[data-viewport]",
+        );
+        if (viewportButton && !viewportButton.disabled) {
+          this.#elements.menu.open = false;
+          const mode = viewportButton.dataset.viewport;
+          if (mode === "fit" || mode === "follow") this.setViewport(mode);
+          return;
+        }
         const button = event.target.closest<HTMLButtonElement>("button[data-action]");
         if (button && !button.disabled) this.#elements.menu.open = false;
+        if (button?.dataset.action === "fullscreen" && !button.disabled) {
+          if (document.fullscreenElement === this.#elements.root)
+            document.exitFullscreen?.().catch(() => {});
+          else this.#elements.root.requestFullscreen?.().catch(() => {});
+          return;
+        }
         if (button?.dataset.action === "tab" && !button.disabled) {
           this.#input({ op: "key", key: "Tab" });
           return;
@@ -487,7 +547,7 @@ export class BrowserViewer extends HTMLElement {
   connect({
     endpoint,
     token,
-    viewport = "follow",
+    viewport = this.getAttribute("viewport") === "fit" ? "fit" : "follow",
     autoAcquire = this.hasAttribute("auto-acquire"),
     target,
     hideLifecycleControls = this.hasAttribute("hide-lifecycle-controls"),
@@ -572,6 +632,7 @@ export class BrowserViewer extends HTMLElement {
     this.#queue = [];
     this.#documentId = undefined;
     this.#lastStatus = undefined;
+    this.#lastState = undefined;
     this.#canAcquire = false;
     this.#target = undefined;
     this.#targets = [];
@@ -587,6 +648,7 @@ export class BrowserViewer extends HTMLElement {
   setViewport(viewport: ViewerViewport = "follow") {
     if (
       viewport !== "follow" &&
+      viewport !== "fit" &&
       (!viewport ||
         !Number.isInteger(viewport.width) ||
         !Number.isInteger(viewport.height) ||
@@ -597,16 +659,35 @@ export class BrowserViewer extends HTMLElement {
     )
       throw Error("Invalid viewer viewport");
     this.#viewportPolicy =
-      viewport === "follow"
-        ? "follow"
+      viewport === "follow" || viewport === "fit"
+        ? viewport
         : { width: viewport.width, height: viewport.height };
     if (this.#sentViewport?.rejected) this.#sentViewport = undefined;
     if (!this.#elements) return;
     const rect = this.#elements.viewport.getBoundingClientRect();
     this.#measureViewport(rect.width, rect.height);
+    this.#update();
+    if (this.#connected && this.#lastState)
+      this.#emitState({ ...this.#lastState, viewportMode: this.#viewportMode() });
     this.#syncViewport();
   }
+  #emitState(state: ViewerState) {
+    this.#lastState = state;
+    const status = JSON.stringify(state);
+    if (status === this.#lastStatus) return;
+    this.#lastStatus = status;
+    this.dispatchEvent(
+      new CustomEvent<ViewerState>("browser-viewer-state", {
+        detail: JSON.parse(status),
+        bubbles: true,
+      }),
+    );
+  }
   #measureViewport(width: number, height: number) {
+    if (this.#viewportPolicy === "fit") {
+      this.#desiredViewport = undefined;
+      return;
+    }
     this.#desiredViewport =
       this.#viewportPolicy === "follow"
         ? {
@@ -614,6 +695,10 @@ export class BrowserViewer extends HTMLElement {
             height: Math.max(1, Math.min(2160, Math.floor(height))),
           }
         : this.#viewportPolicy;
+  }
+  #viewportMode(): "fit" | "follow" | "fixed" {
+    if (this.#viewportPolicy === "fit" || !this.#canResize) return "fit";
+    return this.#viewportPolicy === "follow" ? "follow" : "fixed";
   }
   #syncViewport() {
     if (
@@ -725,13 +810,37 @@ export class BrowserViewer extends HTMLElement {
         !this.#human;
     for (const button of this.querySelectorAll<HTMLButtonElement>(
       "button[data-action]",
-    ))
+    )) {
+      if (button.dataset.action === "fullscreen") {
+        button.hidden = !document.fullscreenEnabled;
+        button.disabled = !document.fullscreenEnabled;
+        button.textContent =
+          document.fullscreenElement === this.#elements.root
+            ? "Exit fullscreen"
+            : "Fullscreen";
+        continue;
+      }
       button.disabled =
         !ready ||
         (button.dataset.action === "acquire"
           ? !this.#canAcquire || this.#human
           : !this.#human ||
             (button.dataset.action === "release" && !this.#frame?.frameRevision));
+    }
+    const mode = this.#viewportMode();
+    this.#elements.root.dataset.viewportMode = mode;
+    const fitButton = this.querySelector<HTMLButtonElement>(
+      'button[data-viewport="fit"]',
+    );
+    const followButton = this.querySelector<HTMLButtonElement>(
+      'button[data-viewport="follow"]',
+    );
+    if (fitButton && followButton) {
+      fitButton.disabled = !this.#connected;
+      followButton.disabled = !this.#connected || !this.#canResize;
+      fitButton.setAttribute("aria-pressed", String(mode === "fit"));
+      followButton.setAttribute("aria-pressed", String(mode === "follow"));
+    }
     this.#elements.keyboard.disabled =
       !this.#connected || !this.#human || this.#inputBlocked;
     this.#elements.url.readOnly = this.#readonlyAddressBar || !ready || !this.#human;
@@ -815,28 +924,15 @@ export class BrowserViewer extends HTMLElement {
   #point(event: MouseEvent) {
     if (!this.#human || !this.#frame || this.#pending) return;
     const image = this.#elements.image;
-    const rect = image.getBoundingClientRect();
-    if (!rect.width || !rect.height || !image.naturalWidth || !image.naturalHeight)
-      return;
-    const scale = Math.min(
-      rect.width / image.naturalWidth,
-      rect.height / image.naturalHeight,
-    );
-    const width = image.naturalWidth * scale,
-      height = image.naturalHeight * scale;
-    const x = event.clientX - rect.left - (rect.width - width) / 2;
-    const y = event.clientY - rect.top - (rect.height - height) / 2;
-    if (x < 0 || y < 0 || x >= width || y >= height) return;
-    return {
-      x: Math.min(
-        this.#frame.viewportWidth - 1,
-        (x / width) * this.#frame.viewportWidth,
-      ),
-      y: Math.min(
-        this.#frame.viewportHeight - 1,
-        (y / height) * this.#frame.viewportHeight,
-      ),
-    };
+    return mapViewerPointer({
+      clientX: event.clientX,
+      clientY: event.clientY,
+      rect: image.getBoundingClientRect(),
+      naturalWidth: image.naturalWidth,
+      naturalHeight: image.naturalHeight,
+      viewportWidth: this.#frame.viewportWidth,
+      viewportHeight: this.#frame.viewportHeight,
+    });
   }
 
   #receive(raw: string) {
@@ -863,7 +959,7 @@ export class BrowserViewer extends HTMLElement {
         ["automation", "uncertain"].includes(message.control) &&
         ["live", "retained"].includes(message.browser.state);
       if (this.#human) this.#autoAcquire = false;
-      const status = JSON.stringify({
+      this.#emitState({
         connected: true,
         control: message.control,
         canAcquire: this.#canAcquire,
@@ -871,16 +967,8 @@ export class BrowserViewer extends HTMLElement {
         leaseExpiresAt: message.leaseExpiresAt,
         browser: message.browser.state,
         generation: message.generation,
-      } satisfies ViewerState);
-      if (status !== this.#lastStatus) {
-        this.#lastStatus = status;
-        this.dispatchEvent(
-          new CustomEvent<ViewerState>("browser-viewer-state", {
-            detail: JSON.parse(status),
-            bubbles: true,
-          }),
-        );
-      }
+        viewportMode: this.#viewportMode(),
+      });
       this.#elements.status.textContent = this.#human
         ? "You have control"
         : message.control === "automation"
@@ -1059,7 +1147,8 @@ export class BrowserViewer extends HTMLElement {
     this.#syncViewport();
   }
 }
-customElements.define("browser-viewer", BrowserViewer);
+if (typeof customElements !== "undefined")
+  customElements.define("browser-viewer", BrowserViewer);
 
 declare global {
   interface HTMLElementTagNameMap {

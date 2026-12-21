@@ -21,6 +21,11 @@ export type {
   StorageAdapter,
 } from "./host-client.js";
 export { attachStorage, hostRequest } from "./host-client.js";
+export type { BrowserLaunchMode } from "./launch-mode.js";
+export {
+  DEFAULT_VIRTUAL_DISPLAY_SIZE,
+  resolveBrowserLaunchMode,
+} from "./launch-mode.js";
 export {
   BrowserCleanupUnconfirmed,
   VerifiedBrowserCheckpointFailure,

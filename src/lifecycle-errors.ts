@@ -29,6 +29,13 @@ export const EXTENSION_STARTUP_ERRORS = new Set([
   "browser_extensions_launch_request_too_large",
 ]);
 
+export const DISPLAY_STARTUP_ERRORS = new Set([
+  "browser_display_unavailable",
+  "browser_display_start_failed",
+  "browser_display_start_timeout",
+  "browser_display_crashed",
+]);
+
 /** Keep original causes internally; only bounded lifecycle codes cross transport boundaries. */
 export class WorkerCleanupFailure extends AggregateError {
   constructor(operation: unknown, ...cleanup: unknown[]) {

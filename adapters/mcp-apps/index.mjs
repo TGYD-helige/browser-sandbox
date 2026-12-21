@@ -1,0 +1,307 @@
+import { randomUUID } from "node:crypto";
+
+export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui";
+export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app";
+
+const MAX_INSTANCES = 1024;
+const MAX_COMPLETED_ACTIONS = 1024;
+
+const SECRET_PATTERNS = [
+  /\b(?:ws|wss):\/\/[^\s"'<>]+\/execution\/[a-f0-9]{16,}/i,
+  /\/devtools\/browser\/[a-f0-9-]+/i,
+  /\/view\/socket\b/i,
+  /#(?:[a-f0-9-]{36}\.)?[a-f0-9]{64}\b/i,
+  /\/control\.sock\b/i,
+];
+
+export function supportsMcpApps(clientCapabilities) {
+  const mimeTypes =
+    clientCapabilities?.extensions?.[MCP_APPS_EXTENSION_ID]?.mimeTypes;
+  return Array.isArray(mimeTypes) && mimeTypes.includes(MCP_APPS_MIME_TYPE);
+}
+
+export function parseAppResourceUri(toolMeta) {
+  const uri = toolMeta?.ui?.resourceUri;
+  if (typeof uri !== "string" || !uri.startsWith("ui://")) return undefined;
+  if (/[\s"'<>]/.test(uri) || uri.length > 512) return undefined;
+  try {
+    const parsed = new URL(uri);
+    if (parsed.protocol !== "ui:" || !parsed.hostname || parsed.username || parsed.password)
+      return undefined;
+    return uri;
+  } catch {
+    return undefined;
+  }
+}
+
+export function selectInteractionSurface({
+  clientCapabilities,
+  toolMeta,
+  requiresRealPage = false,
+  appBlocked = false,
+}) {
+  if (requiresRealPage)
+    return { surface: "live-view", reason: "real_page_required" };
+  const resourceUri = parseAppResourceUri(toolMeta);
+  if (!resourceUri)
+    return { surface: "text-fallback", reason: "no_app_resource" };
+  if (appBlocked) return { surface: "text-fallback", reason: "app_blocked" };
+  if (!supportsMcpApps(clientCapabilities))
+    return { surface: "text-fallback", reason: "client_unsupported" };
+  return { surface: "mcp-app", resourceUri };
+}
+
+function validateHttpsOrigins(origins) {
+  if (!origins) return [];
+  if (!Array.isArray(origins)) throw Error("mcp_app_csp_origin_invalid");
+  return origins.map((origin) => {
+    if (typeof origin !== "string" || origin.includes("*"))
+      throw Error("mcp_app_csp_origin_invalid");
+    let parsed;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      throw Error("mcp_app_csp_origin_invalid");
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.origin !== origin ||
+      parsed.username ||
+      parsed.password
+    )
+      throw Error("mcp_app_csp_origin_invalid");
+    return parsed.origin;
+  });
+}
+
+export function buildMcpAppCsp(cspMeta = {}) {
+  const connect = validateHttpsOrigins(cspMeta.connectDomains);
+  const resources = validateHttpsOrigins(cspMeta.resourceDomains);
+  const imgSources = ["data:", ...resources].join(" ");
+  const connectSources = connect.length ? connect.join(" ") : "'none'";
+  const styleSources = ["'unsafe-inline'", ...resources].join(" ");
+  const scriptSources = ["'unsafe-inline'", ...resources].join(" ");
+  return [
+    "default-src 'none'",
+    `script-src ${scriptSources}`,
+    `style-src ${styleSources}`,
+    `img-src ${imgSources}`,
+    `connect-src ${connectSources}`,
+    "frame-src 'none'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ");
+}
+
+export function assertSafeAppPayload(value) {
+  const serialized = typeof value === "string" ? value : JSON.stringify(value ?? "");
+  for (const pattern of SECRET_PATTERNS)
+    if (pattern.test(serialized)) throw Error("mcp_app_secret_leak_blocked");
+}
+
+/**
+ * Optional host-side mediator for MCP Apps.
+ * Keeps MCP resource handling and UI policy outside the CDP runtime and never
+ * allocates a browser unless the trusted host explicitly opens Live View.
+ */
+export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) {
+  const instances = new Map();
+
+  function activeInstance(instanceId, userId) {
+    const instance = instances.get(instanceId);
+    if (!instance || instance.revoked) throw Error("mcp_app_instance_stale");
+    if (instance.userId !== userId) throw Error("mcp_app_unauthorized");
+    return instance;
+  }
+
+  return {
+    async openInstance({
+      userId,
+      taskId,
+      toolName,
+      toolMeta,
+      clientCapabilities,
+      allowedTools = [],
+      initialResult,
+      executionId,
+      profileId,
+      requiresRealPage = false,
+      appBlocked = false,
+    }) {
+      assertSafeAppPayload(initialResult);
+      const selection = selectInteractionSurface({
+        clientCapabilities,
+        toolMeta,
+        requiresRealPage,
+        appBlocked,
+      });
+      if (selection.surface !== "mcp-app") {
+        return {
+          surface: selection.surface,
+          reason: selection.reason,
+          taskId,
+          executionId,
+          fallbackResult: initialResult,
+        };
+      }
+      const resource = await resolveResource(selection.resourceUri);
+      if (
+        !resource ||
+        resource.mimeType !== MCP_APPS_MIME_TYPE ||
+        typeof resource.html !== "string"
+      ) {
+        return {
+          surface: "text-fallback",
+          reason: "app_resource_invalid",
+          taskId,
+          executionId,
+          fallbackResult: initialResult,
+        };
+      }
+      assertSafeAppPayload(resource.html);
+      const csp = buildMcpAppCsp(resource.csp);
+      if (instances.size >= MAX_INSTANCES)
+        throw Error("mcp_app_capacity_exceeded");
+      const instanceId = randomUUID();
+      instances.set(instanceId, {
+        instanceId,
+        userId,
+        taskId,
+        toolName,
+        resourceUri: selection.resourceUri,
+        allowedTools: new Set(allowedTools),
+        executionId,
+        profileId,
+        revoked: false,
+        pendingActions: new Set(),
+        completedActions: new Set(),
+        handoffPending: false,
+        activeHandoff: undefined,
+      });
+      return {
+        surface: "mcp-app",
+        instanceId,
+        resourceUri: selection.resourceUri,
+        html: resource.html,
+        csp,
+        sandbox: "allow-scripts",
+        taskId,
+        executionId,
+        initialResult,
+      };
+    },
+
+    async handleToolCall({ instanceId, userId, actionId, toolName, args }) {
+      const instance = activeInstance(instanceId, userId);
+      if (!instance.allowedTools.has(toolName))
+        throw Error("mcp_app_tool_unauthorized");
+      if (typeof actionId !== "string" || !actionId)
+        throw Error("mcp_app_action_id_required");
+      if (
+        instance.pendingActions.has(actionId) ||
+        instance.completedActions.has(actionId)
+      )
+        throw Error("mcp_app_duplicate_action");
+      instance.pendingActions.add(actionId);
+      try {
+        const result = await invokeTool({
+          instanceId,
+          userId: instance.userId,
+          taskId: instance.taskId,
+          executionId: instance.executionId,
+          profileId: instance.profileId,
+          toolName,
+          args,
+        });
+        if (instance.revoked) throw Error("mcp_app_instance_stale");
+        assertSafeAppPayload(result);
+        if (instance.completedActions.size >= MAX_COMPLETED_ACTIONS) {
+          const oldest = instance.completedActions.values().next().value;
+          instance.completedActions.delete(oldest);
+        }
+        instance.completedActions.add(actionId);
+        return result;
+      } finally {
+        instance.pendingActions.delete(actionId);
+      }
+    },
+
+    async requestLiveView({ instanceId, userId, reason, target }) {
+      const instance = activeInstance(instanceId, userId);
+      if (typeof openLiveView !== "function")
+        throw Error("mcp_app_live_view_unavailable");
+      if (instance.handoffPending || instance.activeHandoff)
+        throw Error("mcp_app_handoff_in_progress");
+      instance.handoffPending = true;
+      try {
+        const handoff = await openLiveView({
+          taskId: instance.taskId,
+          userId: instance.userId,
+          executionId: instance.executionId,
+          profileId: instance.profileId,
+          reason,
+          target,
+        });
+        if (instance.revoked) throw Error("mcp_app_instance_stale");
+        if (!handoff?.automationPaused)
+          throw Error("mcp_app_automation_pause_required");
+        assertSafeAppPayload(handoff);
+        const handoffId = randomUUID();
+        instance.executionId = handoff.executionId ?? instance.executionId;
+        instance.profileId = handoff.profileId ?? instance.profileId;
+        instance.activeHandoff = {
+          handoffId,
+          executionId: instance.executionId,
+          profileId: instance.profileId,
+        };
+        return {
+          handoffId,
+          status: "live_view_opened",
+          automationPaused: true,
+          taskId: instance.taskId,
+          executionId: instance.executionId,
+          profileId: instance.profileId,
+        };
+      } finally {
+        instance.handoffPending = false;
+      }
+    },
+
+    completeLiveViewHandoff({ instanceId, userId, handoffId, verifiedState }) {
+      const instance = activeInstance(instanceId, userId);
+      if (
+        !instance.activeHandoff ||
+        instance.activeHandoff.handoffId !== handoffId
+      )
+        throw Error("mcp_app_handoff_invalid");
+      assertSafeAppPayload(verifiedState);
+      instance.activeHandoff = undefined;
+      return {
+        surface: "mcp-app",
+        instanceId: instance.instanceId,
+        taskId: instance.taskId,
+        executionId: instance.executionId,
+        profileId: instance.profileId,
+        verifiedState,
+      };
+    },
+
+    revokeInstance(instanceId) {
+      const instance = instances.get(instanceId);
+      if (instance) {
+        instance.revoked = true;
+        instances.delete(instanceId);
+      }
+    },
+
+    cancelTask(taskId) {
+      for (const [id, instance] of instances.entries()) {
+        if (instance.taskId === taskId) {
+          instance.revoked = true;
+          instances.delete(id);
+        }
+      }
+    },
+  };
+}
