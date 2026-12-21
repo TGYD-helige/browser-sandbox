@@ -962,9 +962,8 @@ export async function createController(options: ControllerOptions) {
     );
     const binding = bindings.get(worker.executionId);
     if (binding && binding.worker === worker) {
-      if (status?.launchMode !== undefined) binding.launchMode = status.launchMode;
-      if (status?.displayReady !== undefined)
-        binding.displayReady = status.displayReady;
+      binding.launchMode = status?.launchMode;
+      binding.displayReady = status?.displayReady;
     }
     return status;
   };
@@ -1319,18 +1318,27 @@ export async function createController(options: ControllerOptions) {
         throw Error("browser_request_invalid");
       const binding = bindings.get(id);
       let freshStatus: WorkerStatus | undefined;
+      let refreshAttempted = false;
       let refreshFailed = false;
       if (binding?.phase === "active" && binding.worker && !binding.revoked) {
+        refreshAttempted = true;
         const worker = binding.worker;
         try {
           const status = await readWorkerStatus(worker, signal);
           if (bindings.get(id) === binding && binding.worker === worker) {
+            const now = Date.now();
             freshStatus = status;
+            binding.checkedAt = now;
+            binding.idleProtection = workerIdleProtection(status, now, !ownership);
             binding.statusError = undefined;
+            binding.launchMode = status?.launchMode;
+            binding.displayReady = status?.displayReady;
           }
         } catch (error) {
           if (bindings.get(id) === binding && binding.worker === worker) {
             refreshFailed = true;
+            binding.checkedAt = Date.now();
+            binding.idleProtection = "unknown";
             binding.launchMode = undefined;
             binding.displayReady = undefined;
             binding.statusError = errorCode(error);
@@ -1346,10 +1354,14 @@ export async function createController(options: ControllerOptions) {
           : undefined;
       const executionLaunchMode = refreshFailed
         ? undefined
-        : (freshStatus?.launchMode ?? binding?.launchMode);
+        : refreshAttempted
+          ? freshStatus?.launchMode
+          : binding?.launchMode;
       const executionDisplayReady = refreshFailed
         ? undefined
-        : (freshStatus?.displayReady ?? binding?.displayReady);
+        : refreshAttempted
+          ? freshStatus?.displayReady
+          : binding?.displayReady;
       return {
         ...admission.status(),
         ...(options.launchMode ? { launchMode: options.launchMode } : {}),

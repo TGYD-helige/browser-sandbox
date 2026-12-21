@@ -715,20 +715,33 @@ test("controller_status refreshes launchMode and displayReady, reports refresh e
   assert.equal(first.launchMode, "headed");
   assert.equal(first.execution.launchMode, "headed");
   assert.equal(first.execution.displayReady, true);
+  assert.equal(first.execution.idleProtection, "clients");
   assert.equal(first.execution.statusError, undefined);
+  assert.equal(typeof first.execution.checkedAt, "number");
 
-  // Refresh failure clears stale launchMode/displayReady and reports statusError.
-  statusMode = "fail";
-  const failed = await controller.command({ op: "controller_status", executionId });
-  assert.equal(failed.execution.launchMode, undefined);
-  assert.equal(failed.execution.displayReady, undefined);
-  assert.equal(failed.execution.statusError, "browser_control_unavailable");
-
-  // Older worker omitting launchMode must not inherit the controller default.
+  // Direct ready -> legacy transition must not reuse cached display fields.
   statusMode = "legacy";
   const legacy = await controller.command({ op: "controller_status", executionId });
   assert.equal(legacy.launchMode, "headed");
   assert.equal(legacy.execution.launchMode, undefined);
   assert.equal(legacy.execution.displayReady, undefined);
+  assert.equal(legacy.execution.idleProtection, "clients");
   assert.equal(legacy.execution.statusError, undefined);
+
+  // Refresh failure atomically updates idleProtection to unknown, sets statusError, and clears display fields.
+  statusMode = "fail";
+  const failed = await controller.command({ op: "controller_status", executionId });
+  assert.equal(failed.execution.launchMode, undefined);
+  assert.equal(failed.execution.displayReady, undefined);
+  assert.equal(failed.execution.idleProtection, "unknown");
+  assert.equal(failed.execution.statusError, "browser_control_unavailable");
+  assert.equal(typeof failed.execution.checkedAt, "number");
+
+  // Subsequent recovery restores consistent status fields and clears statusError.
+  statusMode = "ready";
+  const recovered = await controller.command({ op: "controller_status", executionId });
+  assert.equal(recovered.execution.launchMode, "headed");
+  assert.equal(recovered.execution.displayReady, true);
+  assert.equal(recovered.execution.idleProtection, "clients");
+  assert.equal(recovered.execution.statusError, undefined);
 });

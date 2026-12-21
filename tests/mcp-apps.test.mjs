@@ -546,6 +546,72 @@ test("MCP App host returns text-fallback on invalid CSP and revokes orphaned Liv
   assert.equal(revoked.length, 2);
   assert.equal(revoked[1].viewerHandle, "vh-cancelled");
   assert.equal(revoked[1].reason, "instance_revoked");
+
+  // Cancellation AFTER requestLiveView resolves must abort its signal and revoke exactly once.
+  const openSignals = [];
+  const activeRevoked = [];
+  const activeHost = createMcpAppHost({
+    async resolveResource() {
+      return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+    },
+    async invokeTool() {
+      return { ok: true };
+    },
+    async openLiveView({ reason, signal }) {
+      openSignals.push(signal);
+      return {
+        automationPaused: true,
+        executionId: "00000000-0000-4000-8000-000000000010",
+        profileId: "prof-1",
+        viewerHandle: `vh-${reason}`,
+      };
+    },
+    revokeLiveView(details) {
+      activeRevoked.push(details);
+    },
+  });
+
+  const appCancel = await activeHost.openInstance({
+    userId: "alice",
+    taskId: "task-post-open-cancel",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    initialResult: {},
+  });
+  await activeHost.requestLiveView({
+    instanceId: appCancel.instanceId,
+    userId: "alice",
+    reason: "after-open-cancel",
+  });
+  assert.equal(openSignals[0].aborted, false);
+  activeHost.cancelTask("task-post-open-cancel");
+  activeHost.cancelTask("task-post-open-cancel");
+  assert.equal(openSignals[0].aborted, true);
+  assert.equal(activeRevoked.length, 1);
+  assert.equal(activeRevoked[0].viewerHandle, "vh-after-open-cancel");
+  assert.equal(activeRevoked[0].reason, "task_cancelled");
+
+  const appRevoke = await activeHost.openInstance({
+    userId: "alice",
+    taskId: "task-post-open-revoke",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    initialResult: {},
+  });
+  await activeHost.requestLiveView({
+    instanceId: appRevoke.instanceId,
+    userId: "alice",
+    reason: "after-open-revoke",
+  });
+  assert.equal(openSignals[1].aborted, false);
+  activeHost.revokeInstance(appRevoke.instanceId);
+  activeHost.revokeInstance(appRevoke.instanceId);
+  assert.equal(openSignals[1].aborted, true);
+  assert.equal(activeRevoked.length, 2);
+  assert.equal(activeRevoked[1].viewerHandle, "vh-after-open-revoke");
+  assert.equal(activeRevoked[1].reason, "instance_revoked");
 });
 
 const localChrome =

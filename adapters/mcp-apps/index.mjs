@@ -128,6 +128,26 @@ export function createMcpAppHost({
     return instance;
   }
 
+  function revokeActiveHandoff(instance, reason) {
+    const active = instance.activeHandoff;
+    if (!active || active.revoked) return;
+    active.revoked = true;
+    instance.activeHandoff = undefined;
+    active.abort?.abort();
+    if (typeof revokeLiveView === "function") {
+      Promise.resolve(
+        revokeLiveView({
+          taskId: instance.taskId,
+          userId: instance.userId,
+          executionId: active.executionId,
+          profileId: active.profileId,
+          viewerHandle: active.viewerHandle,
+          reason,
+        }),
+      ).catch(() => {});
+    }
+  }
+
   return {
     async openInstance({
       userId,
@@ -278,8 +298,12 @@ export function createMcpAppHost({
       const handoffAbort = new AbortController();
       instance.handoffAbort = handoffAbort;
       let handoff;
+      let orphanedRevoked = false;
       const cleanupOrphanedHandoff = async (failureReason) => {
-        if (!handoff || typeof revokeLiveView !== "function") return;
+        if (!handoff || orphanedRevoked) return;
+        orphanedRevoked = true;
+        handoffAbort.abort();
+        if (typeof revokeLiveView !== "function") return;
         await Promise.resolve(
           revokeLiveView({
             taskId: instance.taskId,
@@ -291,6 +315,7 @@ export function createMcpAppHost({
           }),
         ).catch(() => {});
       };
+      let activated = false;
       try {
         handoff = await openLiveView({
           taskId: instance.taskId,
@@ -333,7 +358,11 @@ export function createMcpAppHost({
           handoffId,
           executionId: instance.executionId,
           profileId: instance.profileId,
+          viewerHandle: handoff.viewerHandle,
+          abort: handoffAbort,
+          revoked: false,
         };
+        activated = true;
         return {
           handoffId,
           status: "live_view_opened",
@@ -344,7 +373,7 @@ export function createMcpAppHost({
         };
       } finally {
         instance.handoffPending = false;
-        if (instance.handoffAbort === handoffAbort)
+        if (!activated && instance.handoffAbort === handoffAbort)
           instance.handoffAbort = undefined;
       }
     },
@@ -357,6 +386,8 @@ export function createMcpAppHost({
       )
         throw Error("mcp_app_handoff_invalid");
       assertSafeAppPayload(verifiedState);
+      if (instance.handoffAbort === instance.activeHandoff.abort)
+        instance.handoffAbort = undefined;
       instance.activeHandoff = undefined;
       return {
         surface: "mcp-app",
@@ -373,6 +404,7 @@ export function createMcpAppHost({
       if (instance) {
         instance.revoked = true;
         instance.handoffAbort?.abort();
+        revokeActiveHandoff(instance, "instance_revoked");
         instances.delete(instanceId);
       }
     },
@@ -385,6 +417,7 @@ export function createMcpAppHost({
         if (instance.taskId === taskId) {
           instance.revoked = true;
           instance.handoffAbort?.abort();
+          revokeActiveHandoff(instance, "task_cancelled");
           instances.delete(id);
         }
       }
