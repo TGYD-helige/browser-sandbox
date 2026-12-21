@@ -9,6 +9,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { createDockerBackend } from "../dist/docker-backend.js";
 import { createGateway } from "../dist/gateway.js";
 import {
+  buildControllerWorkerEnvironment,
   DEFAULT_VIRTUAL_DISPLAY_SIZE,
   displayNumberForDebugPort,
   resolveBrowserLaunchMode,
@@ -16,14 +17,15 @@ import {
 import { createBrowserLauncher } from "../dist/launcher.js";
 import { buildXauthorityBuffer, startVirtualDisplay } from "../dist/virtual-display.js";
 
-function fakeChildProcess() {
+function fakeChildProcess({ pid = 12345, ignoreSignals = false } = {}) {
   const child = new EventEmitter();
+  child.pid = pid ?? undefined;
   child.exitCode = null;
   child.signalCode = null;
   child.killedSignals = [];
   child.kill = (sig = "SIGTERM") => {
     child.killedSignals.push(sig);
-    if (child.exitCode === null && child.signalCode === null) {
+    if (!ignoreSignals && child.exitCode === null && child.signalCode === null) {
       child.signalCode = sig;
       queueMicrotask(() => child.emit("exit", null, sig));
     }
@@ -31,6 +33,27 @@ function fakeChildProcess() {
   };
   return child;
 }
+
+test("buildControllerWorkerEnvironment normalizes Profile store origin before worker creation", () => {
+  const withStore = buildControllerWorkerEnvironment({
+    BROWSER_PROFILE_STORE_ROOT: "/var/lib/profiles",
+    BROWSER_CONTROLLER_CONTAINER: "ctrl-1",
+  });
+  assert.equal(withStore.launchMode, "headed");
+  assert.equal(withStore.workerEnvironment.BROWSER_LAUNCH_MODE, "headed");
+  assert.equal(
+    withStore.workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN,
+    "http://ctrl-1:8083",
+  );
+
+  const withoutStore = buildControllerWorkerEnvironment({
+    BROWSER_LAUNCH_MODE: "headless",
+    BROWSER_PROFILE_STORE_ORIGIN: "http://stale:8083",
+  });
+  assert.equal(withoutStore.launchMode, "headless");
+  assert.equal(withoutStore.workerEnvironment.BROWSER_LAUNCH_MODE, "headless");
+  assert.equal(withoutStore.workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN, undefined);
+});
 
 test("resolveBrowserLaunchMode enforces valid values and role defaults", () => {
   assert.equal(resolveBrowserLaunchMode(undefined, "headed"), "headed");
@@ -112,7 +135,7 @@ test("startVirtualDisplay fails cleanly when Xvfb is unavailable or cancelled", 
         signal: new AbortController().signal,
         socketDir,
         spawnProcess: () => {
-          const child = fakeChildProcess();
+          const child = fakeChildProcess({ pid: null });
           queueMicrotask(() =>
             child.emit("error", Object.assign(Error("ENOENT"), { code: "ENOENT" })),
           );
@@ -380,4 +403,60 @@ test("CDP proxy forwards browser_display_unavailable as a sanitized 1011 close r
     ws.once("error", reject);
   });
   assert.deepEqual(closed, { code: 1011, reason: "browser_display_unavailable" });
+});
+
+test("startVirtualDisplay keeps slot occupied on unconfirmed exit and honours abort during readiness check", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "bs-xvfb-unconfirmed-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const socketDir = join(root, ".X11-unix");
+  const lockPath = join(root, ".X108-lock");
+
+  // 1. Child that ignores SIGTERM and SIGKILL: slot files must remain and close() must reject.
+  const stubborn = fakeChildProcess({ ignoreSignals: true });
+  const handle = await startVirtualDisplay({
+    executionRoot: root,
+    uid: process.getuid(),
+    displayNumber: 108,
+    signal: new AbortController().signal,
+    socketDir,
+    stopTimeoutMs: 25,
+    spawnProcess: () => {
+      queueMicrotask(() => {
+        writeFile(join(socketDir, "X108"), "").catch(() => {});
+        writeFile(lockPath, "999\n").catch(() => {});
+      });
+      return stubborn;
+    },
+  });
+  // Emitting an error on an already-spawned child must not count as proof of exit.
+  stubborn.emit("error", Error("ESRCH"));
+  await assert.rejects(() => handle.close(), /browser_display_exit_unconfirmed/);
+  assert.deepEqual(stubborn.killedSignals, ["SIGTERM", "SIGKILL"]);
+  assert.ok(await lstat(join(socketDir, "X108")));
+  assert.ok(await lstat(lockPath));
+
+  // 2. Abort during the final readiness lstat barrier must cancel and clean up.
+  const controller = new AbortController();
+  const child = fakeChildProcess();
+  const checkEntered = Promise.withResolvers();
+  const releaseCheck = Promise.withResolvers();
+  const pending = startVirtualDisplay({
+    executionRoot: root,
+    uid: process.getuid(),
+    displayNumber: 109,
+    signal: controller.signal,
+    socketDir,
+    spawnProcess: () => child,
+    checkReady: async () => {
+      checkEntered.resolve();
+      await releaseCheck.promise;
+      return true;
+    },
+  });
+  await checkEntered.promise;
+  controller.abort();
+  releaseCheck.resolve();
+  await assert.rejects(() => pending, /browser_launch_cancelled/);
+  assert.ok(child.killedSignals.includes("SIGTERM"));
+  await assert.rejects(() => lstat(join(root, "display.json")));
 });

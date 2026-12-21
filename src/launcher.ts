@@ -371,6 +371,15 @@ export function createBrowserLauncher({
             if (!confirmed) throw Error("browser_process_exit_unconfirmed");
           }
           launches.delete(trackingId);
+          entry.displayReady = false;
+          let displayCloseError: unknown;
+          if (entry.display) {
+            try {
+              await entry.display.close();
+            } catch (error) {
+              displayCloseError = error;
+            }
+          }
           try {
             await entry.stopping;
             if (
@@ -386,6 +395,7 @@ export function createBrowserLauncher({
                 ),
               );
           } catch (error) {
+            if (displayCloseError) throw displayCloseError;
             // A failed save and a proven stop are separate outcomes. Preserve the
             // failure for lifecycle callers while permitting safe profile reuse.
             if (
@@ -397,6 +407,7 @@ export function createBrowserLauncher({
             }
             throw error;
           }
+          if (displayCloseError) throw displayCloseError;
         })()
           .catch((error) => {
             if (entry.managed)
@@ -418,8 +429,6 @@ export function createBrowserLauncher({
               return;
             await entry.downloadSession?.detach().catch(() => {});
             entry.downloadSession = null;
-            entry.displayReady = false;
-            await entry.display?.close().catch(() => {});
           }));
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();

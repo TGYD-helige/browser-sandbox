@@ -951,15 +951,23 @@ export async function createController(options: ControllerOptions) {
     const live = new Set([...bindings.values()].map((binding) => binding.worker?.id));
     for (const worker of workers) if (!live.has(worker.id)) closeWorkerChannel(worker);
   }
-  const readWorkerStatus = (
+  const readWorkerStatus = async (
     worker: ManagedWorker,
     signal?: AbortSignal,
     releaseViewerToken?: string,
-  ) =>
-    worker.runtime.request<WorkerStatus>(
+  ) => {
+    const status = await worker.runtime.request<WorkerStatus>(
       { op: "worker_status", executionId: worker.executionId, releaseViewerToken },
       { signal, timeoutMs: 10000 },
     );
+    const binding = bindings.get(worker.executionId);
+    if (binding && binding.worker === worker) {
+      if (status?.launchMode !== undefined) binding.launchMode = status.launchMode;
+      if (status?.displayReady !== undefined)
+        binding.displayReady = status.displayReady;
+    }
+    return status;
+  };
   async function checkGeneration(binding: ExecutionBinding, signal?: AbortSignal) {
     const status = await readWorkerStatus(binding.worker, signal);
     if (!supportedProtocol(status?.protocol))
@@ -1331,7 +1339,10 @@ export async function createController(options: ControllerOptions) {
                 phase: binding?.phase ?? (finished.has(id) ? "finished" : "absent"),
                 checkedAt: binding?.checkedAt,
                 idleProtection: binding?.idleProtection,
-                ...(binding?.launchMode ? { launchMode: binding.launchMode } : {}),
+                ...((binding?.launchMode ??
+                (binding?.worker ? options.launchMode : undefined))
+                  ? { launchMode: binding?.launchMode ?? options.launchMode }
+                  : {}),
                 ...(binding?.displayReady !== undefined
                   ? { displayReady: binding.displayReady }
                   : {}),

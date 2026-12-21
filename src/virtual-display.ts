@@ -21,9 +21,11 @@ export interface VirtualDisplayOptions {
   signal: AbortSignal;
   size?: string;
   readyTimeoutMs?: number;
+  stopTimeoutMs?: number;
   binary?: string;
   socketDir?: string;
   spawnProcess?: typeof spawn;
+  checkReady?: (socketPath: string) => Promise<boolean>;
 }
 
 const DISPLAY_MIN = 1;
@@ -85,9 +87,15 @@ export async function startVirtualDisplay({
   signal,
   size = DEFAULT_VIRTUAL_DISPLAY_SIZE,
   readyTimeoutMs = 10_000,
+  stopTimeoutMs = 2_000,
   binary = "Xvfb",
   socketDir = "/tmp/.X11-unix",
   spawnProcess = spawn,
+  checkReady = (path: string) =>
+    lstat(path).then(
+      () => true,
+      () => false,
+    ),
 }: VirtualDisplayOptions): Promise<VirtualDisplayHandle> {
   signal.throwIfAborted();
   if (
@@ -104,26 +112,41 @@ export async function startVirtualDisplay({
   const socketPath = join(socketDir, `X${displayNumber}`);
   const lockPath = join(dirname(socketDir), `.X${displayNumber}-lock`);
 
+  async function cleanupFiles() {
+    await rm(configPath, { force: true }).catch(() => {});
+    await rm(x11Dir, { recursive: true, force: true }).catch(() => {});
+    await unlink(socketPath).catch(() => {});
+    await unlink(lockPath).catch(() => {});
+  }
+
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-  // Ensure the X11 socket directory is world-writable with sticky bit owned by root
-  // so distinct execution UIDs cannot block one another on a fresh container.
-  await mkdir(socketDir, { recursive: true, mode: 0o1777 });
-  if (isRoot) {
-    await chown(socketDir, 0, 0).catch(() => {});
-    await chmod(socketDir, 0o1777).catch(() => {});
-  }
+  try {
+    // Ensure the X11 socket directory is world-writable with sticky bit owned by root
+    // so distinct execution UIDs cannot block one another on a fresh container.
+    await mkdir(socketDir, { recursive: true, mode: 0o1777 });
+    if (isRoot) {
+      await chown(socketDir, 0, 0).catch(() => {});
+      await chmod(socketDir, 0o1777).catch(() => {});
+    }
 
-  await mkdir(x11Dir, { recursive: true, mode: 0o700 });
-  await writeFile(xauthority, buildXauthorityBuffer(displayNumber), { mode: 0o600 });
-  if (isRoot) {
-    await chown(x11Dir, uid, uid);
-    await chown(xauthority, uid, uid);
-  }
-  await writeFile(configPath, JSON.stringify({ display, xauthority }), { mode: 0o600 });
+    await mkdir(x11Dir, { recursive: true, mode: 0o700 });
+    await writeFile(xauthority, buildXauthorityBuffer(displayNumber), { mode: 0o600 });
+    if (isRoot) {
+      await chown(x11Dir, uid, uid);
+      await chown(xauthority, uid, uid);
+    }
+    await writeFile(configPath, JSON.stringify({ display, xauthority }), {
+      mode: 0o600,
+    });
 
-  // Remove any stale Unix socket and lock file from a previously crashed display slot.
-  await unlink(socketPath).catch(() => {});
-  await unlink(lockPath).catch(() => {});
+    // Remove any stale Unix socket and lock file from a previously crashed display slot.
+    await unlink(socketPath).catch(() => {});
+    await unlink(lockPath).catch(() => {});
+    if (signal.aborted) throw Error("browser_launch_cancelled");
+  } catch (error) {
+    await cleanupFiles();
+    throw error;
+  }
 
   const args = [
     display,
@@ -152,6 +175,7 @@ export async function startVirtualDisplay({
   }
 
   let spawnError: Error | undefined;
+  let spawnFailed = false;
   let exitedInfo:
     | { exitCode: number | null; signal: NodeJS.Signals | null }
     | undefined;
@@ -160,11 +184,14 @@ export async function startVirtualDisplay({
     signal: NodeJS.Signals | null;
   }>();
 
-  child.once("error", (error) => {
-    spawnError = error;
-    if (!exitedInfo) {
-      exitedInfo = { exitCode: null, signal: null };
-      closed.resolve(exitedInfo);
+  child.on("error", (error) => {
+    if (child.pid === undefined) {
+      spawnError = error;
+      spawnFailed = true;
+      if (!exitedInfo) {
+        exitedInfo = { exitCode: null, signal: null };
+        closed.resolve(exitedInfo);
+      }
     }
   });
   child.once("exit", (exitCode, exitSignal) => {
@@ -172,31 +199,27 @@ export async function startVirtualDisplay({
     closed.resolve(exitedInfo);
   });
 
-  async function cleanupFiles() {
-    await rm(configPath, { force: true }).catch(() => {});
-    await rm(x11Dir, { recursive: true, force: true }).catch(() => {});
-    await unlink(socketPath).catch(() => {});
-    await unlink(lockPath).catch(() => {});
-  }
+  const isRunning = () =>
+    !spawnFailed && !exitedInfo && child.exitCode === null && child.signalCode === null;
 
   let closing: Promise<void> | undefined;
   const close = () =>
     (closing ??= (async () => {
-      if (!exitedInfo && child.exitCode === null && child.signalCode === null) {
+      if (isRunning()) {
         try {
           child.kill("SIGTERM");
         } catch {}
-        const stopped = await waitForExit(closed.promise, 2000);
-        if (
-          !stopped &&
-          !exitedInfo &&
-          child.exitCode === null &&
-          child.signalCode === null
-        ) {
+        const stopped = await waitForExit(closed.promise, stopTimeoutMs);
+        if (!stopped && isRunning()) {
           try {
             child.kill("SIGKILL");
           } catch {}
-          await waitForExit(closed.promise, 2000);
+          const confirmed = await waitForExit(closed.promise, stopTimeoutMs);
+          if (!confirmed && isRunning()) {
+            // Keep socket and lock files in place so the display slot stays occupied
+            // while an unconfirmed Xvfb process may still be running.
+            throw Error("browser_display_exit_unconfirmed");
+          }
         }
       }
       await cleanupFiles();
@@ -208,10 +231,8 @@ export async function startVirtualDisplay({
       if (signal.aborted) throw Error("browser_launch_cancelled");
       if (spawnError) throw Error("browser_display_unavailable", { cause: spawnError });
       if (exitedInfo) throw Error("browser_display_start_failed");
-      const ready = await lstat(socketPath).then(
-        () => true,
-        () => false,
-      );
+      const ready = await checkReady(socketPath);
+      if (signal.aborted) throw Error("browser_launch_cancelled");
       if (ready && !exitedInfo && !spawnError) break;
       if (Date.now() >= deadline) throw Error("browser_display_start_timeout");
       await timers.setTimeout(25, undefined, { signal }).catch(() => {});

@@ -11,11 +11,42 @@ const records = [
   { id: "rec-2", title: "Partner Portal Export", requiresSignIn: true },
 ];
 
-const pickerHtml = `<!doctype html>
+// Working sandboxed picker UI: renders records sent from the host, posts a
+// confirm_record tool call over the host bridge, and renders the confirmation.
+export const pickerHtml = `<!doctype html>
 <html lang="en">
 <body>
   <h1>Select a record</h1>
   <ul id="records"></ul>
+  <p id="status" role="status"></p>
+  <script>
+    const list = document.getElementById("records");
+    const status = document.getElementById("status");
+    window.addEventListener("message", (event) => {
+      const msg = event.data || {};
+      if (msg.type === "mcp-app:init" && Array.isArray(msg.records)) {
+        list.replaceChildren(...msg.records.map((rec) => {
+          const li = document.createElement("li");
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = rec.title;
+          btn.onclick = () => {
+            btn.disabled = true;
+            window.parent.postMessage({
+              type: "mcp-app:tool-call",
+              actionId: "confirm-" + rec.id,
+              toolName: "confirm_record",
+              args: { recordId: rec.id },
+            }, "*");
+          };
+          li.append(btn);
+          return li;
+        }));
+      } else if (msg.type === "mcp-app:tool-result" && msg.result?.confirmed) {
+        status.textContent = "Confirmed: " + msg.result.record.title;
+      }
+    });
+  </script>
 </body>
 </html>`;
 
@@ -84,7 +115,7 @@ const fallback = await host.openInstance({
 assert.equal(fallback.surface, "text-fallback");
 assert.deepEqual(fallback.fallbackResult, { records });
 
-// 3. Continuity: app -> Live View -> app on the same task.
+// 3. Continuity: app -> Live View -> app on the same task (simulated host callback).
 const handoff = await host.requestLiveView({
   instanceId: opened.instanceId,
   userId: "user-1",

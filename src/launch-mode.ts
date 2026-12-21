@@ -21,3 +21,24 @@ export function resolveBrowserLaunchMode(
   if (value === "headed" || value === "headless") return value;
   throw Error("browser_launch_mode_invalid");
 }
+
+/**
+ * Normalizes controller-derived worker environment variables in one place so
+ * Profile store origin derivation/removal always precedes worker creation.
+ */
+export function buildControllerWorkerEnvironment(
+  env: Record<string, string | undefined>,
+): { launchMode: BrowserLaunchMode; workerEnvironment: Record<string, string> } {
+  const launchMode = resolveBrowserLaunchMode(env.BROWSER_LAUNCH_MODE, "headed");
+  const workerEnvironment: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined) workerEnvironment[key] = value;
+  }
+  workerEnvironment.BROWSER_LAUNCH_MODE = launchMode;
+  if (env.BROWSER_PROFILE_STORE_ROOT) {
+    workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN ??= `http://${env.BROWSER_CONTROLLER_CONTAINER ?? env.HOSTNAME}:8083`;
+  } else {
+    delete workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN;
+  }
+  return { launchMode, workerEnvironment };
+}

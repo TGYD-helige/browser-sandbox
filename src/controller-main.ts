@@ -1,10 +1,7 @@
 import { createServer } from "node:http";
 import { createController, validateControllerRecord } from "./controller.js";
-import { resolveBrowserLaunchMode } from "./launch-mode.js";
+import { buildControllerWorkerEnvironment } from "./launch-mode.js";
 import { createProfileStore } from "./profile-store.js";
-
-const launchMode = resolveBrowserLaunchMode(process.env.BROWSER_LAUNCH_MODE, "headed");
-const workerEnvironment = { ...process.env, BROWSER_LAUNCH_MODE: launchMode };
 
 const root = process.env.BROWSER_PROFILE_STORE_ROOT;
 const replicas = Number(process.env.BROWSER_CONTROLLER_REPLICAS ?? 1);
@@ -12,8 +9,10 @@ if (!Number.isSafeInteger(replicas) || replicas < 1 || replicas > 100)
   throw Error("browser_controller_configuration_invalid");
 if (replicas > 1 && root) throw Error("browser_profile_store_replicas_unsupported");
 let ownership: import("./kubernetes-ownership.js").KubernetesOwnership;
-if (root)
-  process.env.BROWSER_PROFILE_STORE_ORIGIN ??= `http://${process.env.BROWSER_CONTROLLER_CONTAINER ?? process.env.HOSTNAME}:8083`;
+const { launchMode, workerEnvironment } = buildControllerWorkerEnvironment(process.env);
+if (workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN)
+  process.env.BROWSER_PROFILE_STORE_ORIGIN =
+    workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN;
 else delete process.env.BROWSER_PROFILE_STORE_ORIGIN;
 const maxExecutionMs = Number(process.env.BROWSER_MAX_EXECUTION_MS ?? 3600000);
 const backendName = process.env.BROWSER_BACKEND ?? "docker";

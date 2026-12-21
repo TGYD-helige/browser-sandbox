@@ -4,10 +4,11 @@ export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui";
 export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app";
 
 const MAX_INSTANCES = 1024;
-const MAX_COMPLETED_ACTIONS = 1024;
+const MAX_PENDING_ACTIONS = 8;
+const MAX_CONSUMED_ACTIONS = 1024;
 
 const SECRET_PATTERNS = [
-  /\b(?:ws|wss):\/\/[^\s"'<>]+\/execution\/[a-f0-9]{16,}/i,
+  /\/execution\/(?:[a-f0-9-]{36}\/)?[a-f0-9]{16,}/i,
   /\/devtools\/browser\/[a-f0-9-]+/i,
   /\/view\/socket\b/i,
   /#(?:[a-f0-9-]{36}\.)?[a-f0-9]{64}\b/i,
@@ -26,7 +27,12 @@ export function parseAppResourceUri(toolMeta) {
   if (/[\s"'<>]/.test(uri) || uri.length > 512) return undefined;
   try {
     const parsed = new URL(uri);
-    if (parsed.protocol !== "ui:" || !parsed.hostname || parsed.username || parsed.password)
+    if (
+      parsed.protocol !== "ui:" ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    )
       return undefined;
     return uri;
   } catch {
@@ -95,7 +101,8 @@ export function buildMcpAppCsp(cspMeta = {}) {
 }
 
 export function assertSafeAppPayload(value) {
-  const serialized = typeof value === "string" ? value : JSON.stringify(value ?? "");
+  const serialized =
+    typeof value === "string" ? value : JSON.stringify(value ?? "");
   for (const pattern of SECRET_PATTERNS)
     if (pattern.test(serialized)) throw Error("mcp_app_secret_leak_blocked");
 }
@@ -107,6 +114,7 @@ export function assertSafeAppPayload(value) {
  */
 export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) {
   const instances = new Map();
+  const pendingOpens = new Set();
 
   function activeInstance(instanceId, userId) {
     const instance = instances.get(instanceId);
@@ -145,7 +153,24 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
           fallbackResult: initialResult,
         };
       }
-      const resource = await resolveResource(selection.resourceUri);
+      const pendingOpen = { taskId, cancelled: false };
+      pendingOpens.add(pendingOpen);
+      let resource;
+      try {
+        resource = await resolveResource(selection.resourceUri);
+      } catch {
+        if (pendingOpen.cancelled) throw Error("mcp_app_instance_stale");
+        return {
+          surface: "text-fallback",
+          reason: "app_resource_load_failed",
+          taskId,
+          executionId,
+          fallbackResult: initialResult,
+        };
+      } finally {
+        pendingOpens.delete(pendingOpen);
+      }
+      if (pendingOpen.cancelled) throw Error("mcp_app_instance_stale");
       if (
         !resource ||
         resource.mimeType !== MCP_APPS_MIME_TYPE ||
@@ -175,7 +200,7 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
         profileId,
         revoked: false,
         pendingActions: new Set(),
-        completedActions: new Set(),
+        consumedActions: new Set(),
         handoffPending: false,
         activeHandoff: undefined,
       });
@@ -198,11 +223,15 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
         throw Error("mcp_app_tool_unauthorized");
       if (typeof actionId !== "string" || !actionId)
         throw Error("mcp_app_action_id_required");
-      if (
-        instance.pendingActions.has(actionId) ||
-        instance.completedActions.has(actionId)
-      )
+      if (instance.consumedActions.has(actionId))
         throw Error("mcp_app_duplicate_action");
+      if (instance.pendingActions.size >= MAX_PENDING_ACTIONS)
+        throw Error("mcp_app_pending_limit_exceeded");
+      if (instance.consumedActions.size >= MAX_CONSUMED_ACTIONS)
+        throw Error("mcp_app_action_limit_exceeded");
+      // Reserve actionId permanently for this instance before dispatch so lost
+      // replies or post-write validation errors never allow a duplicate side effect.
+      instance.consumedActions.add(actionId);
       instance.pendingActions.add(actionId);
       try {
         const result = await invokeTool({
@@ -216,11 +245,6 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
         });
         if (instance.revoked) throw Error("mcp_app_instance_stale");
         assertSafeAppPayload(result);
-        if (instance.completedActions.size >= MAX_COMPLETED_ACTIONS) {
-          const oldest = instance.completedActions.values().next().value;
-          instance.completedActions.delete(oldest);
-        }
-        instance.completedActions.add(actionId);
         return result;
       } finally {
         instance.pendingActions.delete(actionId);
@@ -247,9 +271,18 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
         if (!handoff?.automationPaused)
           throw Error("mcp_app_automation_pause_required");
         assertSafeAppPayload(handoff);
+        if (
+          (instance.executionId !== undefined &&
+            handoff.executionId !== undefined &&
+            handoff.executionId !== instance.executionId) ||
+          (instance.profileId !== undefined &&
+            handoff.profileId !== undefined &&
+            handoff.profileId !== instance.profileId)
+        )
+          throw Error("mcp_app_handoff_identity_mismatch");
         const handoffId = randomUUID();
-        instance.executionId = handoff.executionId ?? instance.executionId;
-        instance.profileId = handoff.profileId ?? instance.profileId;
+        instance.executionId ??= handoff.executionId;
+        instance.profileId ??= handoff.profileId;
         instance.activeHandoff = {
           handoffId,
           executionId: instance.executionId,
@@ -296,6 +329,9 @@ export function createMcpAppHost({ resolveResource, invokeTool, openLiveView }) 
     },
 
     cancelTask(taskId) {
+      for (const pending of pendingOpens) {
+        if (pending.taskId === taskId) pending.cancelled = true;
+      }
       for (const [id, instance] of instances.entries()) {
         if (instance.taskId === taskId) {
           instance.revoked = true;

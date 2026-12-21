@@ -243,3 +243,192 @@ test("MCP App host enforces zero browser launches, authorization, deduplication,
     /mcp_app_instance_stale/,
   );
 });
+
+test("MCP App host blocks scoped controller CDP URLs, fences pending opens, preserves uncertain actions, bounds concurrency, and validates handoff identity", async () => {
+  const scopedUrl =
+    "wss://browser.example.com/execution/00000000-0000-4000-8000-000000000010/abcdef0123456789abcdef0123456789";
+  let resolveDeferred;
+  let toolCalls = 0;
+  const pendingReleases = [];
+
+  const host = createMcpAppHost({
+    async resolveResource(uri) {
+      if (uri === "ui://records/deferred") {
+        await new Promise((resolve) => {
+          resolveDeferred = resolve;
+        });
+        return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Deferred</h1>" };
+      }
+      if (uri === "ui://records/failing") throw Error("network_down");
+      if (uri === "ui://records/picker")
+        return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+    },
+    async invokeTool({ toolName, args }) {
+      toolCalls += 1;
+      if (toolName === "flaky_write") throw Error("upstream_timeout");
+      if (toolName === "leaking_write") return { cdpUrl: scopedUrl };
+      if (toolName === "slow_tool") {
+        await new Promise((resolve) => pendingReleases.push(resolve));
+        return { ok: true, args };
+      }
+      return { ok: true };
+    },
+    async openLiveView({ reason }) {
+      if (reason === "wrong_identity") {
+        return {
+          automationPaused: true,
+          executionId: "00000000-0000-4000-8000-000000000099",
+          profileId: "other-profile",
+        };
+      }
+      return {
+        automationPaused: true,
+        executionId: "00000000-0000-4000-8000-000000000010",
+        profileId: "prof-1",
+      };
+    },
+  });
+
+  // 1. Active-active scoped CDP URL is blocked even on fallback paths.
+  await assert.rejects(
+    () =>
+      host.openInstance({
+        userId: "alice",
+        taskId: "task-secret",
+        toolName: "list_records",
+        toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+        clientCapabilities: {},
+        initialResult: { endpoint: scopedUrl },
+      }),
+    /mcp_app_secret_leak_blocked/,
+  );
+
+  // 2. Cancelling a task while resolveResource is pending fences the open.
+  const opening = host.openInstance({
+    userId: "alice",
+    taskId: "task-cancel-race",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/deferred" } },
+    clientCapabilities: supportedClient,
+    allowedTools: ["confirm_record"],
+    initialResult: { items: [] },
+  });
+  host.cancelTask("task-cancel-race");
+  resolveDeferred();
+  await assert.rejects(() => opening, /mcp_app_instance_stale/);
+
+  // 3. Rejected resource load preserves structured fallback.
+  const loadFallback = await host.openInstance({
+    userId: "alice",
+    taskId: "task-fallback",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/failing" } },
+    clientCapabilities: supportedClient,
+    initialResult: { items: ["keep-me"] },
+  });
+  assert.equal(loadFallback.surface, "text-fallback");
+  assert.equal(loadFallback.reason, "app_resource_load_failed");
+  assert.deepEqual(loadFallback.fallbackResult, { items: ["keep-me"] });
+
+  // 4. Uncertain / failed tool call & post-write payload rejection never re-run on retry.
+  const app = await host.openInstance({
+    userId: "alice",
+    taskId: "task-2",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    allowedTools: ["flaky_write", "leaking_write", "slow_tool"],
+    executionId: "00000000-0000-4000-8000-000000000010",
+    profileId: "prof-1",
+    initialResult: { items: [] },
+  });
+  await assert.rejects(
+    () =>
+      host.handleToolCall({
+        instanceId: app.instanceId,
+        userId: "alice",
+        actionId: "lost-1",
+        toolName: "flaky_write",
+        args: {},
+      }),
+    /upstream_timeout/,
+  );
+  await assert.rejects(
+    () =>
+      host.handleToolCall({
+        instanceId: app.instanceId,
+        userId: "alice",
+        actionId: "lost-1",
+        toolName: "flaky_write",
+        args: {},
+      }),
+    /mcp_app_duplicate_action/,
+  );
+  assert.equal(toolCalls, 1);
+
+  await assert.rejects(
+    () =>
+      host.handleToolCall({
+        instanceId: app.instanceId,
+        userId: "alice",
+        actionId: "leak-1",
+        toolName: "leaking_write",
+        args: {},
+      }),
+    /mcp_app_secret_leak_blocked/,
+  );
+  await assert.rejects(
+    () =>
+      host.handleToolCall({
+        instanceId: app.instanceId,
+        userId: "alice",
+        actionId: "leak-1",
+        toolName: "leaking_write",
+        args: {},
+      }),
+    /mcp_app_duplicate_action/,
+  );
+  assert.equal(toolCalls, 2);
+
+  // 5. Concurrent pending tool calls are bounded per instance.
+  const slowCalls = Array.from({ length: 8 }, (_, idx) =>
+    host.handleToolCall({
+      instanceId: app.instanceId,
+      userId: "alice",
+      actionId: `slow-${idx}`,
+      toolName: "slow_tool",
+      args: { idx },
+    }),
+  );
+  await assert.rejects(
+    () =>
+      host.handleToolCall({
+        instanceId: app.instanceId,
+        userId: "alice",
+        actionId: "slow-overflow",
+        toolName: "slow_tool",
+        args: {},
+      }),
+    /mcp_app_pending_limit_exceeded/,
+  );
+  for (const release of pendingReleases) release();
+  await Promise.all(slowCalls);
+
+  // 6. Handoff that alters bound executionId/profileId is rejected without mutating instance.
+  await assert.rejects(
+    () =>
+      host.requestLiveView({
+        instanceId: app.instanceId,
+        userId: "alice",
+        reason: "wrong_identity",
+      }),
+    /mcp_app_handoff_identity_mismatch/,
+  );
+  const validHandoff = await host.requestLiveView({
+    instanceId: app.instanceId,
+    userId: "alice",
+    reason: "sign_in",
+  });
+  assert.equal(validHandoff.executionId, "00000000-0000-4000-8000-000000000010");
+  assert.equal(validHandoff.profileId, "prof-1");
+});
