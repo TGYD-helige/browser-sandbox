@@ -25,6 +25,7 @@ export interface VirtualDisplayOptions {
   binary?: string;
   socketDir?: string;
   spawnProcess?: typeof spawn;
+  beforeSpawn?: () => Promise<void>;
   checkReady?: (socketPath: string) => Promise<boolean>;
 }
 
@@ -91,6 +92,7 @@ export async function startVirtualDisplay({
   binary = "Xvfb",
   socketDir = "/tmp/.X11-unix",
   spawnProcess = spawn,
+  beforeSpawn = undefined,
   checkReady = (path: string) =>
     lstat(path).then(
       () => true,
@@ -142,6 +144,7 @@ export async function startVirtualDisplay({
     // Remove any stale Unix socket and lock file from a previously crashed display slot.
     await unlink(socketPath).catch(() => {});
     await unlink(lockPath).catch(() => {});
+    if (beforeSpawn) await beforeSpawn();
     if (signal.aborted) throw Error("browser_launch_cancelled");
   } catch (error) {
     await cleanupFiles();

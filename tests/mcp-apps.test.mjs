@@ -7,6 +7,7 @@ import {
   MCP_APPS_MIME_TYPE,
   selectInteractionSurface,
 } from "../adapters/mcp-apps/index.mjs";
+import { runDemo } from "../examples/mcp-apps/demo.mjs";
 
 const supportedClient = {
   extensions: {
@@ -431,4 +432,12 @@ test("MCP App host blocks scoped controller CDP URLs, fences pending opens, pres
   });
   assert.equal(validHandoff.executionId, "00000000-0000-4000-8000-000000000010");
   assert.equal(validHandoff.profileId, "prof-1");
+});
+
+test("sandboxed picker UI example renders records, posts selection through host bridge, and updates DOM with zero browser launches", async () => {
+  const result = await runDemo();
+  assert.equal(result.appOnlyBrowserLaunches, 0);
+  assert.equal(result.renderedStatus, "Confirmed: Quarterly Report");
+  assert.equal(result.fallbackSurface, "text-fallback");
+  assert.equal(result.continuity.verifiedState.signedIn, true);
 });

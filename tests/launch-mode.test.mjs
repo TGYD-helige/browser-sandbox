@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
+import { createController } from "../dist/controller.js";
 import { createDockerBackend } from "../dist/docker-backend.js";
 import { createGateway } from "../dist/gateway.js";
 import {
@@ -15,7 +16,9 @@ import {
   resolveBrowserLaunchMode,
 } from "../dist/launch-mode.js";
 import { createBrowserLauncher } from "../dist/launcher.js";
+import { BrowserCleanupUnconfirmed } from "../dist/lifecycle-errors.js";
 import { buildXauthorityBuffer, startVirtualDisplay } from "../dist/virtual-display.js";
+import { WORKER_PROTOCOL } from "../dist/worker-protocol.js";
 
 function fakeChildProcess({ pid = 12345, ignoreSignals = false } = {}) {
   const child = new EventEmitter();
@@ -345,9 +348,28 @@ test("docker backend validates BROWSER_LAUNCH_MODE and propagates default headed
   await new Promise((resolve) => server.listen(socketPath, resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
-  for (const [env, expected] of [
-    [undefined, "BROWSER_LAUNCH_MODE=headed"],
-    [{ BROWSER_LAUNCH_MODE: "headless" }, "BROWSER_LAUNCH_MODE=headless"],
+  for (const [env, expected, unexpected] of [
+    [undefined, ["BROWSER_LAUNCH_MODE=headed"], ["BROWSER_PROFILE_STORE_ORIGIN="]],
+    [
+      { BROWSER_LAUNCH_MODE: "headless" },
+      ["BROWSER_LAUNCH_MODE=headless"],
+      ["BROWSER_PROFILE_STORE_ORIGIN="],
+    ],
+    [
+      buildControllerWorkerEnvironment({
+        BROWSER_PROFILE_STORE_ROOT: "/var/lib/profiles",
+        BROWSER_CONTROLLER_CONTAINER: "ctrl-1",
+      }).workerEnvironment,
+      ["BROWSER_LAUNCH_MODE=headed", "BROWSER_PROFILE_STORE_ORIGIN=http://ctrl-1:8083"],
+      [],
+    ],
+    [
+      buildControllerWorkerEnvironment({
+        BROWSER_PROFILE_STORE_ORIGIN: "http://stale:8083",
+      }).workerEnvironment,
+      ["BROWSER_LAUNCH_MODE=headed"],
+      ["BROWSER_PROFILE_STORE_ORIGIN="],
+    ],
   ]) {
     const backend = createDockerBackend({
       installation: "test",
@@ -367,7 +389,9 @@ test("docker backend validates BROWSER_LAUNCH_MODE and propagates default headed
       ),
     );
     const captured = createdEnvs.at(-1);
-    assert.ok(captured.includes(expected));
+    for (const item of expected) assert.ok(captured.includes(item));
+    for (const prefix of unexpected)
+      assert.ok(!captured.some((entry) => entry.startsWith(prefix)));
     assert.equal(
       captured.filter((entry) => entry.startsWith("BROWSER_LAUNCH_MODE=")).length,
       1,
@@ -459,4 +483,169 @@ test("startVirtualDisplay keeps slot occupied on unconfirmed exit and honours ab
   await assert.rejects(() => pending, /browser_launch_cancelled/);
   assert.ok(child.killedSignals.includes("SIGTERM"));
   await assert.rejects(() => lstat(join(root, "display.json")));
+
+  // 3. Abort during pre-spawn setup barrier must never spawn Xvfb and must clean partial files.
+  const preController = new AbortController();
+  const preEntered = Promise.withResolvers();
+  const preRelease = Promise.withResolvers();
+  let preSpawnCalled = false;
+  const prePending = startVirtualDisplay({
+    executionRoot: root,
+    uid: process.getuid(),
+    displayNumber: 110,
+    signal: preController.signal,
+    socketDir,
+    beforeSpawn: async () => {
+      preEntered.resolve();
+      await preRelease.promise;
+    },
+    spawnProcess: () => {
+      preSpawnCalled = true;
+      return fakeChildProcess();
+    },
+  });
+  await preEntered.promise;
+  preController.abort();
+  preRelease.resolve();
+  await assert.rejects(() => prePending, /browser_launch_cancelled/);
+  assert.equal(preSpawnCalled, false);
+  await assert.rejects(() => lstat(join(root, "display.json")));
+  await assert.rejects(() => lstat(join(root, "x11")));
+});
+
+test("launcher propagates unconfirmed display exit as BrowserCleanupUnconfirmed", async (t) => {
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    wss.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const { port } = server.address();
+  let browserChild;
+  class FakeHooks {
+    after() {}
+  }
+  class FakeBrowserManager {
+    async getBrowserForRequest(req) {
+      const browser = new EventEmitter();
+      browserChild = fakeChildProcess();
+      browser.process = () => browserChild;
+      browser.wsEndpoint = () => "ws://127.0.0.1:42000/devtools/browser/test";
+      browser.browser = { close: async () => browserChild.kill("SIGTERM") };
+      browser.close = async () => browserChild.kill("SIGTERM");
+      await launcher.hooks.browser({ browser, req });
+      return browser;
+    }
+  }
+  const launcher = createBrowserLauncher({
+    BrowserManager: FakeBrowserManager,
+    Hooks: FakeHooks,
+    config: {},
+    fileSystem: {},
+    WebSocket,
+    base: `http://127.0.0.1:${port}`,
+    token: "secret",
+    privacyArgs: [],
+    launchMode: "headed",
+    cookieStore: () => ({ restore: async () => {}, save: async () => {} }),
+    startDisplay: async () => ({
+      display: ":111",
+      xauthority: "/tmp/xauth",
+      configPath: "/tmp/display.json",
+      closed: new Promise(() => {}),
+      close: async () => {
+        throw Error("browser_display_exit_unconfirmed");
+      },
+    }),
+  });
+  wss.on("connection", async (ws, req) => {
+    const parsed = new URL(req.url, `http://127.0.0.1:${port}`);
+    try {
+      await launcher.browserManager.getBrowserForRequest({ parsed });
+    } catch {
+      ws.close();
+    }
+  });
+  const handle = await launcher.launch({
+    executionId: "00000000-0000-4000-8000-000000000030",
+    root: "/tmp/exec-unconfirmed",
+    uid: 100001,
+    debugPort: 42011,
+    profileDir: "/tmp/exec-unconfirmed/profile",
+    journalDir: undefined,
+    fingerprint: "12345",
+    signal: new AbortController().signal,
+    sessionBoundary: false,
+  });
+  browserChild.kill("SIGTERM");
+  await assert.rejects(
+    () => handle.close(),
+    (error) => error instanceof BrowserCleanupUnconfirmed,
+  );
+});
+
+test("controller_status refreshes launchMode and displayReady for active workers", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bs-ctrl-status-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let displayReady = true;
+  const executionId = "00000000-0000-4000-8000-000000000040";
+  const controller = await createController({
+    installationId: "test",
+    stateDirectory: dir,
+    port: 0,
+    controlPort: 0,
+    launchMode: "headed",
+    reconciliationMs: 60_000,
+    backend: {
+      async create(placement) {
+        return {
+          id: "w-1",
+          executionId: placement.executionId,
+          incarnation: placement.incarnation,
+          origin: "http://127.0.0.1:8081",
+          runtime: {
+            async request(req) {
+              if (req.op === "register")
+                return {
+                  wsEndpoint: "ws://127.0.0.1:9222/execution/abc",
+                  cdpReference: "/execution/abc",
+                  viewerToken: "a".repeat(64),
+                  viewerReplacementSupported: true,
+                };
+              if (req.op === "worker_status")
+                return {
+                  protocol: WORKER_PROTOCOL,
+                  session: { state: "live", connectedClients: 1, generation: "g1" },
+                  takeover: "automation",
+                  pendingAuth: 0,
+                  controlPending: false,
+                  launchMode: "headed",
+                  displayReady,
+                };
+              return { stopped: true };
+            },
+          },
+        };
+      },
+      async list() {
+        return [];
+      },
+      async remove() {},
+    },
+  });
+  t.after(() => controller.stop());
+
+  const endpoint = await controller.command({ op: "register", executionId });
+  await fetch(endpoint.wsEndpoint.replace(/^ws/, "http") + "/files/probe").catch(
+    () => {},
+  );
+  const first = await controller.command({ op: "controller_status", executionId });
+  assert.equal(first.launchMode, "headed");
+  assert.equal(first.execution.launchMode, "headed");
+  assert.equal(first.execution.displayReady, true);
+
+  displayReady = false;
+  const second = await controller.command({ op: "controller_status", executionId });
+  assert.equal(second.execution.displayReady, false);
 });

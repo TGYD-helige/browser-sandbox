@@ -1318,6 +1318,9 @@ export async function createController(options: ControllerOptions) {
       if (id !== undefined && !/^[a-f0-9-]{36}$/.test(id))
         throw Error("browser_request_invalid");
       const binding = bindings.get(id);
+      if (binding?.phase === "active" && binding.worker && !binding.revoked) {
+        await readWorkerStatus(binding.worker, signal).catch(() => {});
+      }
       const record =
         !binding && journal && finished.has(id)
           ? await journal.read(id).catch((error) => {
