@@ -130,34 +130,46 @@ export function createMcpAppHost({
     return instance;
   }
 
-  function waitForInflightCleanup(instance, timeoutMs) {
-    const inflight = instance.inflightHandoff;
-    if (!inflight) return undefined;
+  function withCleanupDeadline(pending, { instanceId, viewerHandle }, timeoutMs) {
+    if (!pending) return undefined;
     const timer = new AbortController();
     return Promise.race([
-      inflight.promise.then((failure) => {
+      pending.then((failure) => {
         timer.abort();
         return failure;
       }),
       timers
         .setTimeout(timeoutMs, undefined, { signal: timer.signal })
         .then(() => ({
-          instanceId: instance.instanceId,
+          instanceId,
+          ...(viewerHandle !== undefined ? { viewerHandle } : {}),
           unconfirmed: true,
           error: Error("mcp_app_cleanup_unconfirmed"),
-          settled: inflight.promise,
+          settled: pending,
         })),
     ]).finally(() => timer.abort());
   }
 
-  function revokeActiveHandoff(instance, reason) {
+  function waitForInflightCleanup(instance, timeoutMs) {
+    const inflight = instance.inflightHandoff;
+    if (!inflight) return undefined;
+    return withCleanupDeadline(
+      inflight.promise,
+      { instanceId: instance.instanceId },
+      timeoutMs,
+    );
+  }
+
+  function revokeActiveHandoff(instance, reason, timeoutMs) {
     const active = instance.activeHandoff;
     if (!active || active.revoked) return;
     active.revoked = true;
     instance.activeHandoff = undefined;
-    active.abort?.abort();
+    try {
+      active.abort?.abort();
+    } catch {}
     if (typeof revokeLiveView !== "function") return;
-    return Promise.resolve()
+    const pending = Promise.resolve()
       .then(() =>
         revokeLiveView({
           taskId: instance.taskId,
@@ -176,6 +188,11 @@ export function createMcpAppHost({
           error,
         }),
       );
+    return withCleanupDeadline(
+      pending,
+      { instanceId: instance.instanceId, viewerHandle: active.viewerHandle },
+      timeoutMs,
+    );
   }
 
   return {
@@ -462,7 +479,7 @@ export function createMcpAppHost({
         instance.handoffAbort?.abort();
       } catch {}
       const pending = [
-        revokeActiveHandoff(instance, "instance_revoked"),
+        revokeActiveHandoff(instance, "instance_revoked", cleanupTimeoutMs),
         waitForInflightCleanup(instance, cleanupTimeoutMs),
       ].filter(Boolean);
       return Promise.all(pending).then((results) => ({
@@ -492,7 +509,11 @@ export function createMcpAppHost({
         try {
           instance.handoffAbort?.abort();
         } catch {}
-        const active = revokeActiveHandoff(instance, "task_cancelled");
+        const active = revokeActiveHandoff(
+          instance,
+          "task_cancelled",
+          cleanupTimeoutMs,
+        );
         if (active) revocations.push(active);
         const inflight = waitForInflightCleanup(instance, cleanupTimeoutMs);
         if (inflight) revocations.push(inflight);

@@ -809,6 +809,65 @@ test("MCP App host returns text-fallback on invalid CSP and revokes orphaned Liv
   const lateFailure = await cancelOutcome.cleanupFailures[0].settled;
   assert.equal(lateFailure.viewerHandle, "vh-late-orphan");
   assert.match(lateFailure.error.message, /late_revoke_failed/);
+
+  // Active viewer revocation must also obey cleanupTimeoutMs for both cancelTask and revokeInstance,
+  // retaining the known viewerHandle and exposing late callback rejections via settled.
+  for (const entryPoint of ["cancelTask", "revokeInstance"]) {
+    let rejectRevoke;
+    const stalledHost = createMcpAppHost({
+      async resolveResource() {
+        return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+      },
+      async invokeTool() {
+        return { ok: true };
+      },
+      async openLiveView() {
+        return {
+          automationPaused: true,
+          executionId: "00000000-0000-4000-8000-000000000010",
+          profileId: "prof-1",
+          viewerHandle: `vh-stalled-${entryPoint}`,
+        };
+      },
+      revokeLiveView() {
+        return new Promise((_resolve, reject) => {
+          rejectRevoke = reject;
+        });
+      },
+    });
+    const taskId = `task-stalled-${entryPoint}`;
+    const inst = await stalledHost.openInstance({
+      userId: "alice",
+      taskId,
+      toolName: "list_records",
+      toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+      clientCapabilities: supportedClient,
+      initialResult: {},
+    });
+    await stalledHost.requestLiveView({
+      instanceId: inst.instanceId,
+      userId: "alice",
+      reason: "sign_in",
+    });
+
+    const outcome =
+      entryPoint === "cancelTask"
+        ? await stalledHost.cancelTask(taskId, { cleanupTimeoutMs: 25 })
+        : await stalledHost.revokeInstance(inst.instanceId, {
+            cleanupTimeoutMs: 25,
+          });
+    assert.equal(outcome.cleanupFailures.length, 1);
+    assert.equal(outcome.cleanupFailures[0].unconfirmed, true);
+    assert.equal(outcome.cleanupFailures[0].viewerHandle, `vh-stalled-${entryPoint}`);
+    assert.match(
+      outcome.cleanupFailures[0].error.message,
+      /mcp_app_cleanup_unconfirmed/,
+    );
+    rejectRevoke(Error(`stalled_${entryPoint}_rejected`));
+    const settled = await outcome.cleanupFailures[0].settled;
+    assert.equal(settled.viewerHandle, `vh-stalled-${entryPoint}`);
+    assert.match(settled.error.message, new RegExp(`stalled_${entryPoint}_rejected`));
+  }
 });
 
 const localChrome =
