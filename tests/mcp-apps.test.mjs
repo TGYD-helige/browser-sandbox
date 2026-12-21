@@ -585,8 +585,8 @@ test("MCP App host returns text-fallback on invalid CSP and revokes orphaned Liv
     reason: "after-open-cancel",
   });
   assert.equal(openSignals[0].aborted, false);
-  activeHost.cancelTask("task-post-open-cancel");
-  activeHost.cancelTask("task-post-open-cancel");
+  await activeHost.cancelTask("task-post-open-cancel");
+  await activeHost.cancelTask("task-post-open-cancel");
   assert.equal(openSignals[0].aborted, true);
   assert.equal(activeRevoked.length, 1);
   assert.equal(activeRevoked[0].viewerHandle, "vh-after-open-cancel");
@@ -606,12 +606,95 @@ test("MCP App host returns text-fallback on invalid CSP and revokes orphaned Liv
     reason: "after-open-revoke",
   });
   assert.equal(openSignals[1].aborted, false);
-  activeHost.revokeInstance(appRevoke.instanceId);
-  activeHost.revokeInstance(appRevoke.instanceId);
+  await activeHost.revokeInstance(appRevoke.instanceId);
+  await activeHost.revokeInstance(appRevoke.instanceId);
   assert.equal(openSignals[1].aborted, true);
   assert.equal(activeRevoked.length, 2);
   assert.equal(activeRevoked[1].viewerHandle, "vh-after-open-revoke");
   assert.equal(activeRevoked[1].reason, "instance_revoked");
+
+  // Two-instance task cancellation isolates sync throws and async rejections,
+  // invalidates both instances locally first, and exposes unconfirmed cleanup failures.
+  for (const mode of ["sync", "async"]) {
+    const called = [];
+    const flakyHost = createMcpAppHost({
+      async resolveResource() {
+        return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+      },
+      async invokeTool() {
+        return { ok: true };
+      },
+      async openLiveView({ reason }) {
+        return {
+          automationPaused: true,
+          executionId: "00000000-0000-4000-8000-000000000010",
+          profileId: "prof-1",
+          viewerHandle: `vh-${mode}-${reason}`,
+        };
+      },
+      revokeLiveView(details) {
+        called.push(details.viewerHandle);
+        if (details.viewerHandle.endsWith("-first")) {
+          if (mode === "sync") throw Error("sync_revoke_failed");
+          return Promise.reject(Error("async_revoke_failed"));
+        }
+      },
+    });
+    const taskId = `task-multi-${mode}`;
+    const first = await flakyHost.openInstance({
+      userId: "alice",
+      taskId,
+      toolName: "list_records",
+      toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+      clientCapabilities: supportedClient,
+      allowedTools: ["confirm_record"],
+      initialResult: {},
+    });
+    const second = await flakyHost.openInstance({
+      userId: "alice",
+      taskId,
+      toolName: "list_records",
+      toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+      clientCapabilities: supportedClient,
+      allowedTools: ["confirm_record"],
+      initialResult: {},
+    });
+    await flakyHost.requestLiveView({
+      instanceId: first.instanceId,
+      userId: "alice",
+      reason: "first",
+    });
+    await flakyHost.requestLiveView({
+      instanceId: second.instanceId,
+      userId: "alice",
+      reason: "second",
+    });
+
+    const outcome = await flakyHost.cancelTask(taskId);
+    assert.equal(outcome.cancelled, 2);
+    assert.equal(outcome.cleanupFailures.length, 1);
+    assert.equal(outcome.cleanupFailures[0].instanceId, first.instanceId);
+    assert.equal(outcome.cleanupFailures[0].viewerHandle, `vh-${mode}-first`);
+    assert.match(
+      outcome.cleanupFailures[0].error.message,
+      new RegExp(`${mode}_revoke_failed`),
+    );
+    assert.deepEqual(called, [`vh-${mode}-first`, `vh-${mode}-second`]);
+
+    for (const inst of [first, second]) {
+      await assert.rejects(
+        () =>
+          flakyHost.handleToolCall({
+            instanceId: inst.instanceId,
+            userId: "alice",
+            actionId: `after-cancel-${inst.instanceId}`,
+            toolName: "confirm_record",
+            args: {},
+          }),
+        /mcp_app_instance_stale/,
+      );
+    }
+  }
 });
 
 const localChrome =

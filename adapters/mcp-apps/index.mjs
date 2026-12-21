@@ -134,8 +134,9 @@ export function createMcpAppHost({
     active.revoked = true;
     instance.activeHandoff = undefined;
     active.abort?.abort();
-    if (typeof revokeLiveView === "function") {
-      Promise.resolve(
+    if (typeof revokeLiveView !== "function") return;
+    return Promise.resolve()
+      .then(() =>
         revokeLiveView({
           taskId: instance.taskId,
           userId: instance.userId,
@@ -144,8 +145,15 @@ export function createMcpAppHost({
           viewerHandle: active.viewerHandle,
           reason,
         }),
-      ).catch(() => {});
-    }
+      )
+      .then(
+        () => undefined,
+        (error) => ({
+          instanceId: instance.instanceId,
+          viewerHandle: active.viewerHandle,
+          error,
+        }),
+      );
   }
 
   return {
@@ -401,26 +409,41 @@ export function createMcpAppHost({
 
     revokeInstance(instanceId) {
       const instance = instances.get(instanceId);
-      if (instance) {
-        instance.revoked = true;
-        instance.handoffAbort?.abort();
-        revokeActiveHandoff(instance, "instance_revoked");
-        instances.delete(instanceId);
-      }
+      if (!instance)
+        return Promise.resolve({ revoked: false, cleanupFailures: [] });
+      // Invalidate local authority before invoking any host revocation callback.
+      instance.revoked = true;
+      instance.handoffAbort?.abort();
+      instances.delete(instanceId);
+      const pending = revokeActiveHandoff(instance, "instance_revoked");
+      return Promise.resolve(pending).then((failure) => ({
+        revoked: true,
+        cleanupFailures: failure ? [failure] : [],
+      }));
     },
 
     cancelTask(taskId) {
       for (const pending of pendingOpens) {
         if (pending.taskId === taskId) pending.cancelled = true;
       }
+      // Invalidate every matching instance locally before running any host callback
+      // so one failing revocation cannot leave sibling instances active.
+      const matched = [];
       for (const [id, instance] of instances.entries()) {
         if (instance.taskId === taskId) {
           instance.revoked = true;
           instance.handoffAbort?.abort();
-          revokeActiveHandoff(instance, "task_cancelled");
           instances.delete(id);
+          matched.push(instance);
         }
       }
+      const revocations = matched
+        .map((instance) => revokeActiveHandoff(instance, "task_cancelled"))
+        .filter(Boolean);
+      return Promise.all(revocations).then((results) => ({
+        cancelled: matched.length,
+        cleanupFailures: results.filter(Boolean),
+      }));
     },
   };
 }

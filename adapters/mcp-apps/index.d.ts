@@ -127,6 +127,20 @@ export function createMcpAppHost(options: {
     profileId?: string;
     verifiedState: unknown;
   };
-  revokeInstance(instanceId: string): void;
-  cancelTask(taskId: string): void;
+  revokeInstance(instanceId: string): Promise<{
+    revoked: boolean;
+    cleanupFailures: {
+      instanceId: string;
+      viewerHandle?: string;
+      error: unknown;
+    }[];
+  }>;
+  cancelTask(taskId: string): Promise<{
+    cancelled: number;
+    cleanupFailures: {
+      instanceId: string;
+      viewerHandle?: string;
+      error: unknown;
+    }[];
+  }>;
 };
