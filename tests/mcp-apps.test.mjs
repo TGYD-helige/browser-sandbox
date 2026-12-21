@@ -695,6 +695,120 @@ test("MCP App host returns text-fallback on invalid CSP and revokes orphaned Liv
       );
     }
   }
+
+  // Abort listener on the first instance must not be able to dispatch a tool on a sibling instance.
+  let siblingToolCalls = 0;
+  let siblingAttempt;
+  let secondInstanceId;
+  const abortOrderHost = createMcpAppHost({
+    async resolveResource() {
+      return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+    },
+    async invokeTool() {
+      siblingToolCalls += 1;
+      return { ok: true };
+    },
+    async openLiveView({ reason, signal }) {
+      if (reason === "first") {
+        signal.addEventListener("abort", () => {
+          siblingAttempt = abortOrderHost.handleToolCall({
+            instanceId: secondInstanceId,
+            userId: "alice",
+            actionId: "from-abort-listener",
+            toolName: "confirm_record",
+            args: {},
+          });
+        });
+      }
+      return {
+        automationPaused: true,
+        executionId: "00000000-0000-4000-8000-000000000010",
+        profileId: "prof-1",
+        viewerHandle: `vh-${reason}`,
+      };
+    },
+  });
+  const abortFirst = await abortOrderHost.openInstance({
+    userId: "alice",
+    taskId: "task-abort-order",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    allowedTools: ["confirm_record"],
+    initialResult: {},
+  });
+  const abortSecond = await abortOrderHost.openInstance({
+    userId: "alice",
+    taskId: "task-abort-order",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    allowedTools: ["confirm_record"],
+    initialResult: {},
+  });
+  secondInstanceId = abortSecond.instanceId;
+  await abortOrderHost.requestLiveView({
+    instanceId: abortFirst.instanceId,
+    userId: "alice",
+    reason: "first",
+  });
+  await abortOrderHost.cancelTask("task-abort-order");
+  await assert.rejects(() => siblingAttempt, /mcp_app_instance_stale/);
+  assert.equal(siblingToolCalls, 0);
+
+  // Deferred openLiveView cancelled before resolving: bounded timeout reports unconfirmed
+  // cleanup and exposes a settled promise that carries the late revokeLiveView failure.
+  let releaseDeferredOpen;
+  const lateHost = createMcpAppHost({
+    async resolveResource() {
+      return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+    },
+    async invokeTool() {
+      return { ok: true };
+    },
+    async openLiveView() {
+      await new Promise((resolve) => {
+        releaseDeferredOpen = resolve;
+      });
+      return {
+        automationPaused: true,
+        executionId: "00000000-0000-4000-8000-000000000010",
+        profileId: "prof-1",
+        viewerHandle: "vh-late-orphan",
+      };
+    },
+    async revokeLiveView() {
+      throw Error("late_revoke_failed");
+    },
+  });
+  const lateApp = await lateHost.openInstance({
+    userId: "alice",
+    taskId: "task-late-cleanup",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    initialResult: {},
+  });
+  const lateRequest = lateHost.requestLiveView({
+    instanceId: lateApp.instanceId,
+    userId: "alice",
+    reason: "deferred",
+  });
+  const cancelOutcome = await lateHost.cancelTask("task-late-cleanup", {
+    cleanupTimeoutMs: 25,
+  });
+  assert.equal(cancelOutcome.cancelled, 1);
+  assert.equal(cancelOutcome.cleanupFailures.length, 1);
+  assert.equal(cancelOutcome.cleanupFailures[0].unconfirmed, true);
+  assert.match(
+    cancelOutcome.cleanupFailures[0].error.message,
+    /mcp_app_cleanup_unconfirmed/,
+  );
+  releaseDeferredOpen();
+  await assert.rejects(() => lateRequest, /mcp_app_instance_stale/);
+  const lateFailure = await cancelOutcome.cleanupFailures[0].settled;
+  assert.equal(lateFailure.viewerHandle, "vh-late-orphan");
+  assert.match(lateFailure.error.message, /late_revoke_failed/);
 });
 
 const localChrome =

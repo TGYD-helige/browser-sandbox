@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import timers from "node:timers/promises";
 
 export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui";
 export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app";
@@ -6,6 +7,7 @@ export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app";
 const MAX_INSTANCES = 1024;
 const MAX_PENDING_ACTIONS = 8;
 const MAX_CONSUMED_ACTIONS = 1024;
+const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
 
 const SECRET_PATTERNS = [
   /\/execution\/(?:[a-f0-9-]{36}\/)?[a-f0-9]{16,}/i,
@@ -128,6 +130,26 @@ export function createMcpAppHost({
     return instance;
   }
 
+  function waitForInflightCleanup(instance, timeoutMs) {
+    const inflight = instance.inflightHandoff;
+    if (!inflight) return undefined;
+    const timer = new AbortController();
+    return Promise.race([
+      inflight.promise.then((failure) => {
+        timer.abort();
+        return failure;
+      }),
+      timers
+        .setTimeout(timeoutMs, undefined, { signal: timer.signal })
+        .then(() => ({
+          instanceId: instance.instanceId,
+          unconfirmed: true,
+          error: Error("mcp_app_cleanup_unconfirmed"),
+          settled: inflight.promise,
+        })),
+    ]).finally(() => timer.abort());
+  }
+
   function revokeActiveHandoff(instance, reason) {
     const active = instance.activeHandoff;
     if (!active || active.revoked) return;
@@ -247,6 +269,7 @@ export function createMcpAppHost({
         consumedActions: new Set(),
         handoffPending: false,
         handoffAbort: undefined,
+        inflightHandoff: undefined,
         activeHandoff: undefined,
       });
       return {
@@ -305,23 +328,37 @@ export function createMcpAppHost({
       instance.handoffPending = true;
       const handoffAbort = new AbortController();
       instance.handoffAbort = handoffAbort;
+      const inflightHandoff = Promise.withResolvers();
+      instance.inflightHandoff = inflightHandoff;
       let handoff;
       let orphanedRevoked = false;
+      let inflightFailure;
       const cleanupOrphanedHandoff = async (failureReason) => {
-        if (!handoff || orphanedRevoked) return;
+        if (!handoff || orphanedRevoked) return undefined;
         orphanedRevoked = true;
-        handoffAbort.abort();
-        if (typeof revokeLiveView !== "function") return;
-        await Promise.resolve(
-          revokeLiveView({
-            taskId: instance.taskId,
-            userId: instance.userId,
-            executionId: handoff.executionId ?? instance.executionId,
-            profileId: handoff.profileId ?? instance.profileId,
-            viewerHandle: handoff.viewerHandle,
-            reason: failureReason,
-          }),
-        ).catch(() => {});
+        try {
+          handoffAbort.abort();
+        } catch {}
+        if (typeof revokeLiveView !== "function") return undefined;
+        return Promise.resolve()
+          .then(() =>
+            revokeLiveView({
+              taskId: instance.taskId,
+              userId: instance.userId,
+              executionId: handoff.executionId ?? instance.executionId,
+              profileId: handoff.profileId ?? instance.profileId,
+              viewerHandle: handoff.viewerHandle,
+              reason: failureReason,
+            }),
+          )
+          .then(
+            () => undefined,
+            (error) => ({
+              instanceId: instance.instanceId,
+              viewerHandle: handoff.viewerHandle,
+              error,
+            }),
+          );
       };
       let activated = false;
       try {
@@ -335,17 +372,19 @@ export function createMcpAppHost({
           signal: handoffAbort.signal,
         });
         if (instance.revoked) {
-          await cleanupOrphanedHandoff("instance_revoked");
+          inflightFailure = await cleanupOrphanedHandoff("instance_revoked");
           throw Error("mcp_app_instance_stale");
         }
         if (!handoff?.automationPaused) {
-          await cleanupOrphanedHandoff("automation_pause_required");
+          inflightFailure = await cleanupOrphanedHandoff(
+            "automation_pause_required",
+          );
           throw Error("mcp_app_automation_pause_required");
         }
         try {
           assertSafeAppPayload(handoff);
         } catch (error) {
-          await cleanupOrphanedHandoff("secret_leak_blocked");
+          inflightFailure = await cleanupOrphanedHandoff("secret_leak_blocked");
           throw error;
         }
         if (
@@ -356,7 +395,9 @@ export function createMcpAppHost({
             handoff.profileId !== undefined &&
             handoff.profileId !== instance.profileId)
         ) {
-          await cleanupOrphanedHandoff("handoff_identity_mismatch");
+          inflightFailure = await cleanupOrphanedHandoff(
+            "handoff_identity_mismatch",
+          );
           throw Error("mcp_app_handoff_identity_mismatch");
         }
         const handoffId = randomUUID();
@@ -381,6 +422,9 @@ export function createMcpAppHost({
         };
       } finally {
         instance.handoffPending = false;
+        if (instance.inflightHandoff === inflightHandoff)
+          instance.inflightHandoff = undefined;
+        inflightHandoff.resolve(inflightFailure);
         if (!activated && instance.handoffAbort === handoffAbort)
           instance.handoffAbort = undefined;
       }
@@ -407,39 +451,52 @@ export function createMcpAppHost({
       };
     },
 
-    revokeInstance(instanceId) {
+    revokeInstance(instanceId, { cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS } = {}) {
       const instance = instances.get(instanceId);
       if (!instance)
         return Promise.resolve({ revoked: false, cleanupFailures: [] });
-      // Invalidate local authority before invoking any host revocation callback.
+      // Invalidate local authority before invoking any abort listeners or host callbacks.
       instance.revoked = true;
-      instance.handoffAbort?.abort();
       instances.delete(instanceId);
-      const pending = revokeActiveHandoff(instance, "instance_revoked");
-      return Promise.resolve(pending).then((failure) => ({
+      try {
+        instance.handoffAbort?.abort();
+      } catch {}
+      const pending = [
+        revokeActiveHandoff(instance, "instance_revoked"),
+        waitForInflightCleanup(instance, cleanupTimeoutMs),
+      ].filter(Boolean);
+      return Promise.all(pending).then((results) => ({
         revoked: true,
-        cleanupFailures: failure ? [failure] : [],
+        cleanupFailures: results.filter(Boolean),
       }));
     },
 
-    cancelTask(taskId) {
+    cancelTask(taskId, { cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS } = {}) {
       for (const pending of pendingOpens) {
         if (pending.taskId === taskId) pending.cancelled = true;
       }
-      // Invalidate every matching instance locally before running any host callback
-      // so one failing revocation cannot leave sibling instances active.
+      // Pass 1: mark and remove every matching instance before firing any abort
+      // listener or host callback so synchronous abort listeners cannot dispatch
+      // tools against a sibling instance.
       const matched = [];
       for (const [id, instance] of instances.entries()) {
         if (instance.taskId === taskId) {
           instance.revoked = true;
-          instance.handoffAbort?.abort();
           instances.delete(id);
           matched.push(instance);
         }
       }
-      const revocations = matched
-        .map((instance) => revokeActiveHandoff(instance, "task_cancelled"))
-        .filter(Boolean);
+      // Pass 2: abort signals and collect both active and in-flight revocations.
+      const revocations = [];
+      for (const instance of matched) {
+        try {
+          instance.handoffAbort?.abort();
+        } catch {}
+        const active = revokeActiveHandoff(instance, "task_cancelled");
+        if (active) revocations.push(active);
+        const inflight = waitForInflightCleanup(instance, cleanupTimeoutMs);
+        if (inflight) revocations.push(inflight);
+      }
       return Promise.all(revocations).then((results) => ({
         cancelled: matched.length,
         cleanupFailures: results.filter(Boolean),

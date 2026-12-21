@@ -127,20 +127,34 @@ export function createMcpAppHost(options: {
     profileId?: string;
     verifiedState: unknown;
   };
-  revokeInstance(instanceId: string): Promise<{
+  revokeInstance(
+    instanceId: string,
+    options?: { cleanupTimeoutMs?: number },
+  ): Promise<{
     revoked: boolean;
     cleanupFailures: {
       instanceId: string;
       viewerHandle?: string;
+      unconfirmed?: true;
       error: unknown;
+      settled?: Promise<
+        { instanceId: string; viewerHandle?: string; error: unknown } | undefined
+      >;
     }[];
   }>;
-  cancelTask(taskId: string): Promise<{
+  cancelTask(
+    taskId: string,
+    options?: { cleanupTimeoutMs?: number },
+  ): Promise<{
     cancelled: number;
     cleanupFailures: {
       instanceId: string;
       viewerHandle?: string;
+      unconfirmed?: true;
       error: unknown;
+      settled?: Promise<
+        { instanceId: string; viewerHandle?: string; error: unknown } | undefined
+      >;
     }[];
   }>;
 };
