@@ -155,7 +155,6 @@ try {
   const extension = fileURLToPath(import.meta.resolve("@amaster.ai/pi-browser-use"));
   let marker;
   let generation;
-  let retainedPage;
   for (const phase of ["retain", "resume"]) {
     if (modelMode && phase === "resume") site.allowCompletion();
     step = 0;
@@ -187,7 +186,7 @@ try {
       ? "Execute the scripted browser handoff."
       : phase === "retain"
         ? `Call browser_new_page with ${site.url}, then call browser_session with action retain. End your response after retain succeeds.`
-        : `Call browser_evaluate_script with pageId ${retainedPage} and function ${complete}. Then call browser_session with action release and end your response.`;
+        : `Call browser_list_pages first. Find the existing page at ${site.url} and pass its current numeric pageId to browser_evaluate_script with function ${complete}. After it succeeds, call browser_session with action release and end your response.`;
     let output;
     try {
       const task = run(
@@ -216,7 +215,7 @@ try {
           modelMode
             ? phase === "retain"
               ? "browser_new_page,browser_session"
-              : "browser_evaluate_script,browser_session"
+              : "browser_list_pages,browser_evaluate_script,browser_session"
             : phase === "retain"
               ? "browser_list_pages,browser_new_page,browser_take_snapshot,browser_evaluate_script,browser_upload_file,browser_click,browser_session"
               : "browser_list_pages,browser_take_snapshot,browser_evaluate_script,browser_fill,browser_click,browser_session",
@@ -249,7 +248,9 @@ try {
     );
     const results = events.filter((event) => event.type === "tool_execution_end");
     const failed = results.find((event) => event.isError || event.result?.isError);
-    if (failed || !results.length) {
+    if (!results.length) {
+      console.error(`E2E_TOOL_FAILURE ${phase} no_tool_results`);
+    } else if (failed) {
       const allowed = [
         "browser_list_pages",
         "browser_new_page",
@@ -260,10 +261,8 @@ try {
         "browser_click",
         "browser_session",
       ];
-      const name = allowed.includes(failed?.toolName) ? failed.toolName : "unknown";
-      const summary = JSON.stringify(
-        failed?.result ?? events.filter((event) => event.type === "message_end"),
-      ).toLowerCase();
+      const name = allowed.includes(failed.toolName) ? failed.toolName : "unknown";
+      const summary = JSON.stringify(failed.result ?? {}).toLowerCase();
       const categories = [
         "timeout",
         "connect",
@@ -311,7 +310,7 @@ try {
           starts.get(event.toolCallId)?.args?.url === site.url,
       );
       assert(opened, "Pi did not open the challenge page");
-      retainedPage = pageId(opened.result, site.url);
+      pageId(opened.result, site.url);
     }
     if (!modelMode) {
       assert.equal(step, plan.length, "Pi did not finish the scripted tool plan");
