@@ -868,6 +868,155 @@ test("MCP App host returns text-fallback on invalid CSP and revokes orphaned Liv
     assert.equal(settled.viewerHandle, `vh-stalled-${entryPoint}`);
     assert.match(settled.error.message, new RegExp(`stalled_${entryPoint}_rejected`));
   }
+
+  // Completed handoffs must still be aborted and revoked on later task cancellation.
+  let completedSignal;
+  const completedRevocations = [];
+  const retainedHost = createMcpAppHost({
+    async resolveResource() {
+      return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+    },
+    async invokeTool() {
+      return { ok: true };
+    },
+    async openLiveView({ signal }) {
+      completedSignal = signal;
+      return {
+        automationPaused: true,
+        executionId: "00000000-0000-4000-8000-000000000011",
+        profileId: "prof-1",
+        viewerHandle: "vh-completed-retained",
+      };
+    },
+    async revokeLiveView(request) {
+      completedRevocations.push(request);
+    },
+  });
+  const retainedInst = await retainedHost.openInstance({
+    userId: "alice",
+    taskId: "task-retained-viewer",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    initialResult: {},
+  });
+  const openedHandoff = await retainedHost.requestLiveView({
+    instanceId: retainedInst.instanceId,
+    userId: "alice",
+    reason: "sign_in",
+  });
+  retainedHost.completeLiveViewHandoff({
+    instanceId: retainedInst.instanceId,
+    userId: "alice",
+    handoffId: openedHandoff.handoffId,
+    verifiedState: { signedIn: true },
+  });
+  assert.equal(completedSignal.aborted, false);
+  const retainedCancel = await retainedHost.cancelTask("task-retained-viewer");
+  assert.equal(retainedCancel.cancelled, 1);
+  assert.deepEqual(retainedCancel.cleanupFailures, []);
+  assert.equal(completedSignal.aborted, true);
+  assert.equal(completedRevocations.length, 1);
+  assert.equal(completedRevocations[0].viewerHandle, "vh-completed-retained");
+  assert.equal(completedRevocations[0].reason, "task_cancelled");
+
+  // Failed handoffs must bound orphaned viewer cleanup and surface failures both to the caller and on later cancellation.
+  let rejectOrphanRevoke;
+  const failedCleanupHost = createMcpAppHost({
+    async resolveResource() {
+      return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+    },
+    async invokeTool() {
+      return { ok: true };
+    },
+    async openLiveView() {
+      return {
+        automationPaused: true,
+        executionId: "00000000-0000-4000-8000-000000000099",
+        profileId: "prof-wrong",
+        viewerHandle: "vh-mismatch-stalled",
+      };
+    },
+    revokeLiveView() {
+      return new Promise((_resolve, reject) => {
+        rejectOrphanRevoke = reject;
+      });
+    },
+  });
+  const mismatchInst = await failedCleanupHost.openInstance({
+    userId: "alice",
+    taskId: "task-failed-handoff-cleanup",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    executionId: "00000000-0000-4000-8000-000000000012",
+    profileId: "prof-1",
+    initialResult: {},
+  });
+  let mismatchError;
+  try {
+    await failedCleanupHost.requestLiveView({
+      instanceId: mismatchInst.instanceId,
+      userId: "alice",
+      reason: "sign_in",
+      cleanupTimeoutMs: 25,
+    });
+  } catch (error) {
+    mismatchError = error;
+  }
+  assert.match(mismatchError?.message ?? "", /mcp_app_handoff_identity_mismatch/);
+  assert.equal(mismatchError?.cleanupFailure?.unconfirmed, true);
+  assert.equal(mismatchError?.cleanupFailure?.viewerHandle, "vh-mismatch-stalled");
+  const failedCancel = await failedCleanupHost.cancelTask(
+    "task-failed-handoff-cleanup",
+  );
+  assert.equal(failedCancel.cancelled, 1);
+  assert.equal(failedCancel.cleanupFailures.length, 1);
+  assert.equal(failedCancel.cleanupFailures[0].viewerHandle, "vh-mismatch-stalled");
+  assert.equal(failedCancel.cleanupFailures[0].unconfirmed, true);
+  rejectOrphanRevoke(Error("orphan_revoke_late_failure"));
+  const orphanSettled = await mismatchError.cleanupFailure.settled;
+  assert.equal(orphanSettled.viewerHandle, "vh-mismatch-stalled");
+  assert.match(orphanSettled.error.message, /orphan_revoke_late_failure/);
+});
+
+test("createMcpAppsJsonRpcBridge replies with JSON-RPC error on tool call failure", async () => {
+  const host = createMcpAppHost({
+    async resolveResource() {
+      return { mimeType: MCP_APPS_MIME_TYPE, html: pickerHtml };
+    },
+    async invokeTool() {
+      throw Error("record_locked");
+    },
+  });
+  const opened = await host.openInstance({
+    userId: "alice",
+    taskId: "task-rpc-error",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    allowedTools: ["confirm_record"],
+    initialResult: { records },
+  });
+  const replies = [];
+  const bridge = createMcpAppsJsonRpcBridge({
+    host,
+    instanceId: opened.instanceId,
+    userId: "alice",
+    initialRecords: records,
+    sendToApp: (msg) => replies.push(msg),
+  });
+  await bridge({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} });
+  await bridge({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+  await bridge({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "confirm_record", arguments: { recordId: "rec-1" } },
+  });
+  const errorReply = replies.find((msg) => msg.id === 2);
+  assert.equal(errorReply?.error?.code, -32000);
+  assert.match(errorReply?.error?.message ?? "", /record_locked/);
 });
 
 const localChrome =

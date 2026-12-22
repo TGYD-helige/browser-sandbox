@@ -71,6 +71,10 @@ export const pickerHtml = `<!doctype html>
       }
       if (pendingCalls.has(msg.id)) {
         pendingCalls.delete(msg.id);
+        if (msg.error) {
+          status.textContent = "Failed: " + (msg.error.message || "tool_call_failed");
+          return;
+        }
         const data = msg.result?.structuredContent ?? msg.result;
         if (data?.confirmed && data.record) {
           status.textContent = "Confirmed: " + data.record.title;
@@ -131,21 +135,32 @@ export function createMcpAppsJsonRpcBridge({
     }
     if (msg.method === "tools/call") {
       assert.ok(initialized, "App must complete ui/initialize before tools/call");
-      const result = await host.handleToolCall({
-        instanceId,
-        userId,
-        actionId: `rpc-${msg.id}`,
-        toolName: msg.params?.name,
-        args: msg.params?.arguments,
-      });
-      sendToApp({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          structuredContent: result,
-          content: [{ type: "text", text: JSON.stringify(result) }],
-        },
-      });
+      try {
+        const result = await host.handleToolCall({
+          instanceId,
+          userId,
+          actionId: `rpc-${msg.id}`,
+          toolName: msg.params?.name,
+          args: msg.params?.arguments,
+        });
+        sendToApp({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            structuredContent: result,
+            content: [{ type: "text", text: JSON.stringify(result) }],
+          },
+        });
+      } catch (error) {
+        sendToApp({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: {
+            code: -32000,
+            message: error instanceof Error ? error.message : "tool_call_failed",
+          },
+        });
+      }
     }
   };
 }
