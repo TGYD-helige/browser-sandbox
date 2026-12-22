@@ -9,7 +9,6 @@ COPY skills ./skills
 COPY scripts/copy-assets.mjs ./scripts/copy-assets.mjs
 COPY tests ./tests
 COPY adapters/cloudflare-worker/index.js ./adapters/cloudflare-worker/index.js
-COPY adapters/mcp-apps ./adapters/mcp-apps
 COPY examples/mcp-apps ./examples/mcp-apps
 COPY config ./config
 COPY .github/scripts/benchmark-*.mjs .github/scripts/compare-performance.mjs .github/scripts/check-image-tag.sh .github/scripts/check-release-tag.sh .github/scripts/publish-release.sh ./.github/scripts/

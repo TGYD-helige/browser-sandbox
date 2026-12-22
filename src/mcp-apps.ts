@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import timers from "node:timers/promises";
 
-export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui";
-export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app";
+export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui" as const;
+export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app" as const;
 
 const MAX_INSTANCES = 1024;
 const MAX_PENDING_ACTIONS = 8;
@@ -17,13 +17,113 @@ const SECRET_PATTERNS = [
   /\/control\.sock\b/i,
 ];
 
-export function supportsMcpApps(clientCapabilities) {
-  const mimeTypes =
-    clientCapabilities?.extensions?.[MCP_APPS_EXTENSION_ID]?.mimeTypes;
+export interface McpClientCapabilities {
+  extensions?: Record<string, { mimeTypes?: string[] }>;
+}
+
+export interface McpToolMeta {
+  ui?: {
+    resourceUri?: string;
+  };
+}
+
+export interface McpAppCspMeta {
+  connectDomains?: string[];
+  resourceDomains?: string[];
+}
+
+export interface McpAppResource {
+  mimeType: string;
+  html: string;
+  csp?: McpAppCspMeta;
+}
+
+export type InteractionSurfaceResult =
+  | { surface: "mcp-app"; resourceUri: string }
+  | { surface: "live-view"; reason: "real_page_required" }
+  | {
+      surface: "text-fallback";
+      reason: "no_app_resource" | "app_blocked" | "client_unsupported";
+    };
+
+export interface McpAppCleanupFailure {
+  instanceId: string;
+  viewerHandle?: string;
+  unconfirmed?: true;
+  error: unknown;
+  settled?: Promise<
+    { instanceId: string; viewerHandle?: string; error: unknown } | undefined
+  >;
+}
+
+export interface McpAppHostOptions {
+  resolveResource: (uri: string) => Promise<McpAppResource | undefined>;
+  invokeTool: (request: {
+    instanceId: string;
+    userId: string;
+    taskId: string;
+    executionId?: string;
+    profileId?: string;
+    toolName: string;
+    args: unknown;
+  }) => Promise<unknown>;
+  openLiveView?: (request: {
+    taskId: string;
+    userId: string;
+    executionId?: string;
+    profileId?: string;
+    reason?: string;
+    target?: { targetId: string; origin: string };
+    signal: AbortSignal;
+  }) => Promise<{
+    automationPaused: boolean;
+    executionId?: string;
+    profileId?: string;
+    viewerHandle?: string;
+  }>;
+  revokeLiveView?: (request: {
+    taskId: string;
+    userId: string;
+    executionId?: string;
+    profileId?: string;
+    viewerHandle?: string;
+    reason: string;
+  }) => Promise<void> | void;
+}
+
+interface ActiveHandoff {
+  handoffId: string;
+  executionId?: string;
+  profileId?: string;
+  viewerHandle?: string;
+  abort: AbortController;
+  revoked: boolean;
+}
+
+interface AppInstance {
+  instanceId: string;
+  userId: string;
+  taskId: string;
+  toolName: string;
+  resourceUri: string;
+  allowedTools: Set<string>;
+  executionId?: string;
+  profileId?: string;
+  revoked: boolean;
+  pendingActions: Set<string>;
+  consumedActions: Set<string>;
+  handoffPending: boolean;
+  handoffAbort?: AbortController;
+  inflightHandoff?: PromiseWithResolvers<McpAppCleanupFailure | undefined>;
+  activeHandoff?: ActiveHandoff;
+}
+
+export function supportsMcpApps(clientCapabilities?: McpClientCapabilities): boolean {
+  const mimeTypes = clientCapabilities?.extensions?.[MCP_APPS_EXTENSION_ID]?.mimeTypes;
   return Array.isArray(mimeTypes) && mimeTypes.includes(MCP_APPS_MIME_TYPE);
 }
 
-export function parseAppResourceUri(toolMeta) {
+export function parseAppResourceUri(toolMeta?: McpToolMeta): string | undefined {
   const uri = toolMeta?.ui?.resourceUri;
   if (typeof uri !== "string" || !uri.startsWith("ui://")) return undefined;
   if (/[\s"'<>]/.test(uri) || uri.length > 512) return undefined;
@@ -47,25 +147,28 @@ export function selectInteractionSurface({
   toolMeta,
   requiresRealPage = false,
   appBlocked = false,
-}) {
-  if (requiresRealPage)
-    return { surface: "live-view", reason: "real_page_required" };
+}: {
+  clientCapabilities?: McpClientCapabilities;
+  toolMeta?: McpToolMeta;
+  requiresRealPage?: boolean;
+  appBlocked?: boolean;
+}): InteractionSurfaceResult {
+  if (requiresRealPage) return { surface: "live-view", reason: "real_page_required" };
   const resourceUri = parseAppResourceUri(toolMeta);
-  if (!resourceUri)
-    return { surface: "text-fallback", reason: "no_app_resource" };
+  if (!resourceUri) return { surface: "text-fallback", reason: "no_app_resource" };
   if (appBlocked) return { surface: "text-fallback", reason: "app_blocked" };
   if (!supportsMcpApps(clientCapabilities))
     return { surface: "text-fallback", reason: "client_unsupported" };
   return { surface: "mcp-app", resourceUri };
 }
 
-function validateHttpsOrigins(origins) {
+function validateHttpsOrigins(origins?: string[]): string[] {
   if (!origins) return [];
   if (!Array.isArray(origins)) throw Error("mcp_app_csp_origin_invalid");
   return origins.map((origin) => {
     if (typeof origin !== "string" || origin.includes("*"))
       throw Error("mcp_app_csp_origin_invalid");
-    let parsed;
+    let parsed: URL;
     try {
       parsed = new URL(origin);
     } catch {
@@ -82,7 +185,7 @@ function validateHttpsOrigins(origins) {
   });
 }
 
-export function buildMcpAppCsp(cspMeta = {}) {
+export function buildMcpAppCsp(cspMeta: McpAppCspMeta = {}): string {
   const connect = validateHttpsOrigins(cspMeta.connectDomains);
   const resources = validateHttpsOrigins(cspMeta.resourceDomains);
   const imgSources = ["data:", ...resources].join(" ");
@@ -102,9 +205,8 @@ export function buildMcpAppCsp(cspMeta = {}) {
   ].join("; ");
 }
 
-export function assertSafeAppPayload(value) {
-  const serialized =
-    typeof value === "string" ? value : JSON.stringify(value ?? "");
+export function assertSafeAppPayload(value: unknown): void {
+  const serialized = typeof value === "string" ? value : JSON.stringify(value ?? "");
   for (const pattern of SECRET_PATTERNS)
     if (pattern.test(serialized)) throw Error("mcp_app_secret_leak_blocked");
 }
@@ -119,18 +221,22 @@ export function createMcpAppHost({
   invokeTool,
   openLiveView,
   revokeLiveView,
-}) {
-  const instances = new Map();
-  const pendingOpens = new Set();
+}: McpAppHostOptions) {
+  const instances = new Map<string, AppInstance>();
+  const pendingOpens = new Set<{ taskId: string; cancelled: boolean }>();
 
-  function activeInstance(instanceId, userId) {
+  function activeInstance(instanceId: string, userId: string): AppInstance {
     const instance = instances.get(instanceId);
     if (!instance || instance.revoked) throw Error("mcp_app_instance_stale");
     if (instance.userId !== userId) throw Error("mcp_app_unauthorized");
     return instance;
   }
 
-  function withCleanupDeadline(pending, { instanceId, viewerHandle }, timeoutMs) {
+  function withCleanupDeadline(
+    pending: Promise<McpAppCleanupFailure | undefined> | undefined,
+    { instanceId, viewerHandle }: { instanceId: string; viewerHandle?: string },
+    timeoutMs: number,
+  ): Promise<McpAppCleanupFailure | undefined> | undefined {
     if (!pending) return undefined;
     const timer = new AbortController();
     return Promise.race([
@@ -138,19 +244,19 @@ export function createMcpAppHost({
         timer.abort();
         return failure;
       }),
-      timers
-        .setTimeout(timeoutMs, undefined, { signal: timer.signal })
-        .then(() => ({
+      timers.setTimeout(timeoutMs, undefined, { signal: timer.signal }).then(
+        (): McpAppCleanupFailure => ({
           instanceId,
           ...(viewerHandle !== undefined ? { viewerHandle } : {}),
           unconfirmed: true,
           error: Error("mcp_app_cleanup_unconfirmed"),
           settled: pending,
-        })),
+        }),
+      ),
     ]).finally(() => timer.abort());
   }
 
-  function waitForInflightCleanup(instance, timeoutMs) {
+  function waitForInflightCleanup(instance: AppInstance, timeoutMs: number) {
     const inflight = instance.inflightHandoff;
     if (!inflight) return undefined;
     return withCleanupDeadline(
@@ -160,7 +266,11 @@ export function createMcpAppHost({
     );
   }
 
-  function revokeActiveHandoff(instance, reason, timeoutMs) {
+  function revokeActiveHandoff(
+    instance: AppInstance,
+    reason: string,
+    timeoutMs: number,
+  ) {
     const active = instance.activeHandoff;
     if (!active || active.revoked) return;
     active.revoked = true;
@@ -169,7 +279,7 @@ export function createMcpAppHost({
       active.abort?.abort();
     } catch {}
     if (typeof revokeLiveView !== "function") return;
-    const pending = Promise.resolve()
+    const pending: Promise<McpAppCleanupFailure | undefined> = Promise.resolve()
       .then(() =>
         revokeLiveView({
           taskId: instance.taskId,
@@ -208,6 +318,18 @@ export function createMcpAppHost({
       profileId,
       requiresRealPage = false,
       appBlocked = false,
+    }: {
+      userId: string;
+      taskId: string;
+      toolName: string;
+      toolMeta?: McpToolMeta;
+      clientCapabilities?: McpClientCapabilities;
+      allowedTools?: string[];
+      initialResult: unknown;
+      executionId?: string;
+      profileId?: string;
+      requiresRealPage?: boolean;
+      appBlocked?: boolean;
     }) {
       assertSafeAppPayload(initialResult);
       const selection = selectInteractionSurface({
@@ -227,14 +349,14 @@ export function createMcpAppHost({
       }
       const pendingOpen = { taskId, cancelled: false };
       pendingOpens.add(pendingOpen);
-      let resource;
+      let resource: McpAppResource | undefined;
       try {
         resource = await resolveResource(selection.resourceUri);
       } catch {
         if (pendingOpen.cancelled) throw Error("mcp_app_instance_stale");
         return {
-          surface: "text-fallback",
-          reason: "app_resource_load_failed",
+          surface: "text-fallback" as const,
+          reason: "app_resource_load_failed" as const,
           taskId,
           executionId,
           fallbackResult: initialResult,
@@ -249,28 +371,27 @@ export function createMcpAppHost({
         typeof resource.html !== "string"
       ) {
         return {
-          surface: "text-fallback",
-          reason: "app_resource_invalid",
+          surface: "text-fallback" as const,
+          reason: "app_resource_invalid" as const,
           taskId,
           executionId,
           fallbackResult: initialResult,
         };
       }
       assertSafeAppPayload(resource.html);
-      let csp;
+      let csp: string;
       try {
         csp = buildMcpAppCsp(resource.csp);
       } catch {
         return {
-          surface: "text-fallback",
-          reason: "app_csp_invalid",
+          surface: "text-fallback" as const,
+          reason: "app_csp_invalid" as const,
           taskId,
           executionId,
           fallbackResult: initialResult,
         };
       }
-      if (instances.size >= MAX_INSTANCES)
-        throw Error("mcp_app_capacity_exceeded");
+      if (instances.size >= MAX_INSTANCES) throw Error("mcp_app_capacity_exceeded");
       const instanceId = randomUUID();
       instances.set(instanceId, {
         instanceId,
@@ -290,19 +411,31 @@ export function createMcpAppHost({
         activeHandoff: undefined,
       });
       return {
-        surface: "mcp-app",
+        surface: "mcp-app" as const,
         instanceId,
         resourceUri: selection.resourceUri,
         html: resource.html,
         csp,
-        sandbox: "allow-scripts",
+        sandbox: "allow-scripts" as const,
         taskId,
         executionId,
         initialResult,
       };
     },
 
-    async handleToolCall({ instanceId, userId, actionId, toolName, args }) {
+    async handleToolCall({
+      instanceId,
+      userId,
+      actionId,
+      toolName,
+      args,
+    }: {
+      instanceId: string;
+      userId: string;
+      actionId: string;
+      toolName: string;
+      args: unknown;
+    }) {
       const instance = activeInstance(instanceId, userId);
       if (!instance.allowedTools.has(toolName))
         throw Error("mcp_app_tool_unauthorized");
@@ -336,7 +469,17 @@ export function createMcpAppHost({
       }
     },
 
-    async requestLiveView({ instanceId, userId, reason, target }) {
+    async requestLiveView({
+      instanceId,
+      userId,
+      reason,
+      target,
+    }: {
+      instanceId: string;
+      userId: string;
+      reason?: string;
+      target?: { targetId: string; origin: string };
+    }) {
       const instance = activeInstance(instanceId, userId);
       if (typeof openLiveView !== "function")
         throw Error("mcp_app_live_view_unavailable");
@@ -345,12 +488,21 @@ export function createMcpAppHost({
       instance.handoffPending = true;
       const handoffAbort = new AbortController();
       instance.handoffAbort = handoffAbort;
-      const inflightHandoff = Promise.withResolvers();
+      const inflightHandoff = Promise.withResolvers<McpAppCleanupFailure | undefined>();
       instance.inflightHandoff = inflightHandoff;
-      let handoff;
+      let handoff:
+        | {
+            automationPaused: boolean;
+            executionId?: string;
+            profileId?: string;
+            viewerHandle?: string;
+          }
+        | undefined;
       let orphanedRevoked = false;
-      let inflightFailure;
-      const cleanupOrphanedHandoff = async (failureReason) => {
+      let inflightFailure: McpAppCleanupFailure | undefined;
+      const cleanupOrphanedHandoff = async (
+        failureReason: string,
+      ): Promise<McpAppCleanupFailure | undefined> => {
         if (!handoff || orphanedRevoked) return undefined;
         orphanedRevoked = true;
         try {
@@ -393,9 +545,7 @@ export function createMcpAppHost({
           throw Error("mcp_app_instance_stale");
         }
         if (!handoff?.automationPaused) {
-          inflightFailure = await cleanupOrphanedHandoff(
-            "automation_pause_required",
-          );
+          inflightFailure = await cleanupOrphanedHandoff("automation_pause_required");
           throw Error("mcp_app_automation_pause_required");
         }
         try {
@@ -412,9 +562,7 @@ export function createMcpAppHost({
             handoff.profileId !== undefined &&
             handoff.profileId !== instance.profileId)
         ) {
-          inflightFailure = await cleanupOrphanedHandoff(
-            "handoff_identity_mismatch",
-          );
+          inflightFailure = await cleanupOrphanedHandoff("handoff_identity_mismatch");
           throw Error("mcp_app_handoff_identity_mismatch");
         }
         const handoffId = randomUUID();
@@ -431,8 +579,8 @@ export function createMcpAppHost({
         activated = true;
         return {
           handoffId,
-          status: "live_view_opened",
-          automationPaused: true,
+          status: "live_view_opened" as const,
+          automationPaused: true as const,
           taskId: instance.taskId,
           executionId: instance.executionId,
           profileId: instance.profileId,
@@ -447,19 +595,26 @@ export function createMcpAppHost({
       }
     },
 
-    completeLiveViewHandoff({ instanceId, userId, handoffId, verifiedState }) {
+    completeLiveViewHandoff({
+      instanceId,
+      userId,
+      handoffId,
+      verifiedState,
+    }: {
+      instanceId: string;
+      userId: string;
+      handoffId: string;
+      verifiedState: unknown;
+    }) {
       const instance = activeInstance(instanceId, userId);
-      if (
-        !instance.activeHandoff ||
-        instance.activeHandoff.handoffId !== handoffId
-      )
+      if (!instance.activeHandoff || instance.activeHandoff.handoffId !== handoffId)
         throw Error("mcp_app_handoff_invalid");
       assertSafeAppPayload(verifiedState);
       if (instance.handoffAbort === instance.activeHandoff.abort)
         instance.handoffAbort = undefined;
       instance.activeHandoff = undefined;
       return {
-        surface: "mcp-app",
+        surface: "mcp-app" as const,
         instanceId: instance.instanceId,
         taskId: instance.taskId,
         executionId: instance.executionId,
@@ -468,10 +623,18 @@ export function createMcpAppHost({
       };
     },
 
-    revokeInstance(instanceId, { cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS } = {}) {
+    revokeInstance(
+      instanceId: string,
+      {
+        cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS,
+      }: { cleanupTimeoutMs?: number } = {},
+    ) {
       const instance = instances.get(instanceId);
       if (!instance)
-        return Promise.resolve({ revoked: false, cleanupFailures: [] });
+        return Promise.resolve({
+          revoked: false,
+          cleanupFailures: [] as McpAppCleanupFailure[],
+        });
       // Invalidate local authority before invoking any abort listeners or host callbacks.
       instance.revoked = true;
       instances.delete(instanceId);
@@ -481,21 +644,26 @@ export function createMcpAppHost({
       const pending = [
         revokeActiveHandoff(instance, "instance_revoked", cleanupTimeoutMs),
         waitForInflightCleanup(instance, cleanupTimeoutMs),
-      ].filter(Boolean);
+      ].filter(Boolean) as Promise<McpAppCleanupFailure | undefined>[];
       return Promise.all(pending).then((results) => ({
         revoked: true,
-        cleanupFailures: results.filter(Boolean),
+        cleanupFailures: results.filter(Boolean) as McpAppCleanupFailure[],
       }));
     },
 
-    cancelTask(taskId, { cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS } = {}) {
+    cancelTask(
+      taskId: string,
+      {
+        cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS,
+      }: { cleanupTimeoutMs?: number } = {},
+    ) {
       for (const pending of pendingOpens) {
         if (pending.taskId === taskId) pending.cancelled = true;
       }
       // Pass 1: mark and remove every matching instance before firing any abort
       // listener or host callback so synchronous abort listeners cannot dispatch
       // tools against a sibling instance.
-      const matched = [];
+      const matched: AppInstance[] = [];
       for (const [id, instance] of instances.entries()) {
         if (instance.taskId === taskId) {
           instance.revoked = true;
@@ -504,7 +672,7 @@ export function createMcpAppHost({
         }
       }
       // Pass 2: abort signals and collect both active and in-flight revocations.
-      const revocations = [];
+      const revocations: Promise<McpAppCleanupFailure | undefined>[] = [];
       for (const instance of matched) {
         try {
           instance.handoffAbort?.abort();
@@ -520,7 +688,7 @@ export function createMcpAppHost({
       }
       return Promise.all(revocations).then((results) => ({
         cancelled: matched.length,
-        cleanupFailures: results.filter(Boolean),
+        cleanupFailures: results.filter(Boolean) as McpAppCleanupFailure[],
       }));
     },
   };

@@ -5,7 +5,7 @@ import {
   createMcpAppHost,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
-} from "../../adapters/mcp-apps/index.mjs";
+} from "../../dist/mcp-apps.js";
 
 export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26";
 

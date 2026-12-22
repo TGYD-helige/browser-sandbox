@@ -1,6 +1,6 @@
 # MCP Apps optional adapter
 
-This optional adapter provides the host-side mediation contract for [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) without coupling MCP protocol or UI hosting logic into the core CDP runtime.
+This optional adapter (`@amaster.ai/browser-sandbox/mcp-apps`, source in [src/mcp-apps.ts](../../src/mcp-apps.ts)) provides the host-side mediation contract for [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) without coupling MCP protocol or UI hosting logic into the core CDP runtime.
 
 ## Responsibilities
 

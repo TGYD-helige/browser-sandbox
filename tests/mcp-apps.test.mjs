@@ -8,7 +8,7 @@ import {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   selectInteractionSurface,
-} from "../adapters/mcp-apps/index.mjs";
+} from "../dist/mcp-apps.js";
 import {
   createMcpAppsJsonRpcBridge,
   pickerHtml,

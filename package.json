@@ -14,7 +14,11 @@
       "types": "./dist/viewer/browser-viewer.d.ts",
       "import": "./dist/viewer/browser-viewer.js"
     },
-    "./viewer.css": "./dist/viewer/viewer.css"
+    "./viewer.css": "./dist/viewer/viewer.css",
+    "./mcp-apps": {
+      "types": "./dist/mcp-apps.d.ts",
+      "import": "./dist/mcp-apps.js"
+    }
   },
   "types": "./dist/index.d.ts",
   "files": [
