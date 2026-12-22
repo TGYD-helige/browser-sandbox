@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import {
+  assertSafeAppPayload,
   createMcpAppHost,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
@@ -152,12 +153,18 @@ export function createMcpAppsJsonRpcBridge({
           },
         });
       } catch (error) {
+        let message = error instanceof Error ? error.message : "tool_call_failed";
+        try {
+          assertSafeAppPayload(message);
+        } catch {
+          message = "tool_call_failed";
+        }
         sendToApp({
           jsonrpc: "2.0",
           id: msg.id,
           error: {
             code: -32000,
-            message: error instanceof Error ? error.message : "tool_call_failed",
+            message,
           },
         });
       }

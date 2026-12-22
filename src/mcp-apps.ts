@@ -7,6 +7,8 @@ export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app" as const;
 const MAX_INSTANCES = 1024;
 const MAX_PENDING_ACTIONS = 8;
 const MAX_CONSUMED_ACTIONS = 1024;
+const MAX_RETAINED_HANDOFFS = 32;
+const MAX_FAILED_CLEANUPS = 32;
 const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
 
 const SECRET_PATTERNS = [
@@ -489,6 +491,11 @@ export function createMcpAppHost({
         if (instance.revoked) throw Error("mcp_app_instance_stale");
         assertSafeAppPayload(result);
         return result;
+      } catch (error) {
+        assertSafeAppPayload(
+          error instanceof Error ? error.message : String(error ?? ""),
+        );
+        throw error;
       } finally {
         instance.pendingActions.delete(actionId);
       }
@@ -512,6 +519,11 @@ export function createMcpAppHost({
         throw Error("mcp_app_live_view_unavailable");
       if (instance.handoffPending || instance.activeHandoff)
         throw Error("mcp_app_handoff_in_progress");
+      if (
+        instance.retainedHandoffs.length >= MAX_RETAINED_HANDOFFS ||
+        instance.failedCleanups.length >= MAX_FAILED_CLEANUPS
+      )
+        throw Error("mcp_app_handoff_limit_exceeded");
       instance.handoffPending = true;
       const handoffAbort = new AbortController();
       instance.handoffAbort = handoffAbort;

@@ -980,13 +980,14 @@ test("MCP App host returns text-fallback on invalid CSP and revokes orphaned Liv
   assert.match(orphanSettled.error.message, /orphan_revoke_late_failure/);
 });
 
-test("createMcpAppsJsonRpcBridge replies with JSON-RPC error on tool call failure", async () => {
+test("createMcpAppsJsonRpcBridge replies with sanitized JSON-RPC error on tool call failure", async () => {
+  let failMessage = "record_locked";
   const host = createMcpAppHost({
     async resolveResource() {
       return { mimeType: MCP_APPS_MIME_TYPE, html: pickerHtml };
     },
     async invokeTool() {
-      throw Error("record_locked");
+      throw Error(failMessage);
     },
   });
   const opened = await host.openInstance({
@@ -1017,6 +1018,105 @@ test("createMcpAppsJsonRpcBridge replies with JSON-RPC error on tool call failur
   const errorReply = replies.find((msg) => msg.id === 2);
   assert.equal(errorReply?.error?.code, -32000);
   assert.match(errorReply?.error?.message ?? "", /record_locked/);
+
+  // Tool errors containing CDP or viewer credentials must never leak back to the app.
+  failMessage =
+    "upstream failed at ws://127.0.0.1:9222/devtools/browser/12345678-1234-4123-8123-123456789abc";
+  await bridge({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "confirm_record", arguments: { recordId: "rec-2" } },
+  });
+  const sanitizedReply = replies.find((msg) => msg.id === 3);
+  assert.equal(sanitizedReply?.error?.code, -32000);
+  assert.equal(sanitizedReply?.error?.message, "mcp_app_secret_leak_blocked");
+  assert.doesNotMatch(sanitizedReply?.error?.message ?? "", /devtools\/browser/);
+
+  // Direct bridge sanitization also blocks raw credential errors from custom host implementations.
+  const rawBridgeReplies = [];
+  const rawBridge = createMcpAppsJsonRpcBridge({
+    host: {
+      async handleToolCall() {
+        throw Error(
+          "viewer https://host.example/view#0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+      },
+    },
+    instanceId: "inst-raw",
+    userId: "alice",
+    initialRecords: records,
+    sendToApp: (msg) => rawBridgeReplies.push(msg),
+  });
+  await rawBridge({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} });
+  await rawBridge({
+    jsonrpc: "2.0",
+    method: "ui/notifications/initialized",
+    params: {},
+  });
+  await rawBridge({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "confirm_record", arguments: { recordId: "rec-1" } },
+  });
+  assert.equal(
+    rawBridgeReplies.find((msg) => msg.id === 2)?.error?.message,
+    "tool_call_failed",
+  );
+});
+
+test("MCP App host bounds retained handoffs and failed cleanup records per instance", async () => {
+  let handoffSeq = 0;
+  const host = createMcpAppHost({
+    async resolveResource() {
+      return { mimeType: MCP_APPS_MIME_TYPE, html: "<h1>Picker</h1>" };
+    },
+    async invokeTool() {
+      return { ok: true };
+    },
+    async openLiveView() {
+      handoffSeq += 1;
+      return {
+        automationPaused: true,
+        executionId: "00000000-0000-4000-8000-000000000020",
+        profileId: "prof-1",
+        viewerHandle: `vh-${handoffSeq}`,
+      };
+    },
+    async revokeLiveView() {},
+  });
+  const inst = await host.openInstance({
+    userId: "alice",
+    taskId: "task-handoff-cap",
+    toolName: "list_records",
+    toolMeta: { ui: { resourceUri: "ui://records/picker" } },
+    clientCapabilities: supportedClient,
+    initialResult: {},
+  });
+  for (let i = 0; i < 32; i++) {
+    const h = await host.requestLiveView({
+      instanceId: inst.instanceId,
+      userId: "alice",
+      reason: "sign_in",
+    });
+    host.completeLiveViewHandoff({
+      instanceId: inst.instanceId,
+      userId: "alice",
+      handoffId: h.handoffId,
+      verifiedState: { step: i },
+    });
+  }
+  await assert.rejects(
+    () =>
+      host.requestLiveView({
+        instanceId: inst.instanceId,
+        userId: "alice",
+        reason: "sign_in",
+      }),
+    /mcp_app_handoff_limit_exceeded/,
+  );
+  await host.cancelTask("task-handoff-cap");
 });
 
 const localChrome =
