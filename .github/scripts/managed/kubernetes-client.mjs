@@ -163,12 +163,23 @@ try {
         return true;
       },
     );
-    if (reclaimed)
-      assert.equal(
-        (await runtime.request({ op: "controller_status", executionId })).execution
-          .phase,
-        "finished",
-      );
+    if (reclaimed) {
+      // Revocation precedes durable finalization and worker removal.
+      const deadline = Date.now() + 20000;
+      while (true) {
+        const { execution } = await runtime.request(
+          { op: "controller_status", executionId },
+          { timeoutMs: Math.max(1, deadline - Date.now()) },
+        );
+        if (execution.phase === "finished") break;
+        assert(
+          ["finalizing", "cleanup-pending"].includes(execution.phase),
+          `Unexpected revoked execution phase: ${execution.phase}`,
+        );
+        assert(Date.now() < deadline, "Revoked execution did not finish cleanup");
+        await delay(100);
+      }
+    }
     console.log(JSON.stringify({ workerLossReported: true }));
   } else {
     const { wsEndpoint } = await runtime.request({ op: "register", executionId });
