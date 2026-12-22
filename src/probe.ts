@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { connectCdp } from "./cdp.js";
-import { EXTENSION_STARTUP_ERRORS } from "./lifecycle-errors.js";
+import {
+  DISPLAY_STARTUP_ERRORS,
+  EXTENSION_STARTUP_ERRORS,
+} from "./lifecycle-errors.js";
 
 /** Prove the target can run a sandboxed renderer before admitting executions. */
 export async function verifyTarget(gateway, WebSocket) {
@@ -27,9 +30,12 @@ export async function verifyTarget(gateway, WebSocket) {
       }
     });
     socket.on("close", (code, reason) => {
+      const reasonText = String(reason);
       const message =
-        code === 1011 && EXTENSION_STARTUP_ERRORS.has(String(reason))
-          ? String(reason)
+        code === 1011 &&
+        (EXTENSION_STARTUP_ERRORS.has(reasonText) ||
+          DISPLAY_STARTUP_ERRORS.has(reasonText))
+          ? reasonText
           : "browser_probe_disconnected";
       for (const entry of pending.values()) entry.reject(Error(message));
       pending.clear();

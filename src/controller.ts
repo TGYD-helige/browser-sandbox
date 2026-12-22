@@ -101,6 +101,8 @@ export interface ExecutionBinding {
   infrastructureOnly?: boolean;
   checkedAt?: number;
   idleProtection?: string;
+  launchMode?: string;
+  displayReady?: boolean;
   statusError?: string;
   reclaimReason?: "idle" | "maximum-lifetime" | "orphan" | "host-finish";
 }
@@ -138,6 +140,7 @@ export interface ControllerOptions {
   /** Optional credential for direct CDP sessions at the controller root. */
   directCdpToken?: string;
   viewerOrigins?: string[];
+  launchMode?: import("./launch-mode.js").BrowserLaunchMode;
   creationTimeoutMs?: number;
   maxWorkers?: number;
   maxPending?: number;
@@ -948,15 +951,22 @@ export async function createController(options: ControllerOptions) {
     const live = new Set([...bindings.values()].map((binding) => binding.worker?.id));
     for (const worker of workers) if (!live.has(worker.id)) closeWorkerChannel(worker);
   }
-  const readWorkerStatus = (
+  const readWorkerStatus = async (
     worker: ManagedWorker,
     signal?: AbortSignal,
     releaseViewerToken?: string,
-  ) =>
-    worker.runtime.request<WorkerStatus>(
+  ) => {
+    const status = await worker.runtime.request<WorkerStatus>(
       { op: "worker_status", executionId: worker.executionId, releaseViewerToken },
       { signal, timeoutMs: 10000 },
     );
+    const binding = bindings.get(worker.executionId);
+    if (binding && binding.worker === worker) {
+      binding.launchMode = status?.launchMode;
+      binding.displayReady = status?.displayReady;
+    }
+    return status;
+  };
   async function checkGeneration(binding: ExecutionBinding, signal?: AbortSignal) {
     const status = await readWorkerStatus(binding.worker, signal);
     if (!supportedProtocol(status?.protocol))
@@ -1307,6 +1317,34 @@ export async function createController(options: ControllerOptions) {
       if (id !== undefined && !/^[a-f0-9-]{36}$/.test(id))
         throw Error("browser_request_invalid");
       const binding = bindings.get(id);
+      let freshStatus: WorkerStatus | undefined;
+      let refreshAttempted = false;
+      let refreshFailed = false;
+      if (binding?.phase === "active" && binding.worker && !binding.revoked) {
+        refreshAttempted = true;
+        const worker = binding.worker;
+        try {
+          const status = await readWorkerStatus(worker, signal);
+          if (bindings.get(id) === binding && binding.worker === worker) {
+            const now = Date.now();
+            freshStatus = status;
+            binding.checkedAt = now;
+            binding.idleProtection = workerIdleProtection(status, now, !ownership);
+            binding.statusError = undefined;
+            binding.launchMode = status?.launchMode;
+            binding.displayReady = status?.displayReady;
+          }
+        } catch (error) {
+          if (bindings.get(id) === binding && binding.worker === worker) {
+            refreshFailed = true;
+            binding.checkedAt = Date.now();
+            binding.idleProtection = "unknown";
+            binding.launchMode = undefined;
+            binding.displayReady = undefined;
+            binding.statusError = errorCode(error);
+          }
+        }
+      }
       const record =
         !binding && journal && finished.has(id)
           ? await journal.read(id).catch((error) => {
@@ -1314,8 +1352,19 @@ export async function createController(options: ControllerOptions) {
               return undefined;
             })
           : undefined;
+      const executionLaunchMode = refreshFailed
+        ? undefined
+        : refreshAttempted
+          ? freshStatus?.launchMode
+          : binding?.launchMode;
+      const executionDisplayReady = refreshFailed
+        ? undefined
+        : refreshAttempted
+          ? freshStatus?.displayReady
+          : binding?.displayReady;
       return {
         ...admission.status(),
+        ...(options.launchMode ? { launchMode: options.launchMode } : {}),
         limits: { ...capacityLimits, maxExecutionMs, idleRegistrationMs },
         executions: bindings.size,
         recoveryBlocked: [...bindings.values()].filter(
@@ -1327,6 +1376,12 @@ export async function createController(options: ControllerOptions) {
                 phase: binding?.phase ?? (finished.has(id) ? "finished" : "absent"),
                 checkedAt: binding?.checkedAt,
                 idleProtection: binding?.idleProtection,
+                ...(executionLaunchMode !== undefined
+                  ? { launchMode: executionLaunchMode }
+                  : {}),
+                ...(executionDisplayReady !== undefined
+                  ? { displayReady: executionDisplayReady }
+                  : {}),
                 statusError:
                   binding?.statusError ??
                   (record?.data.recoveryError === "browser_profile_finalization_lost"
@@ -3148,6 +3203,8 @@ export async function createController(options: ControllerOptions) {
               binding.checkedAt = Date.now();
               binding.statusError = undefined;
               binding.idleProtection = workerIdleProtection(status, now, !ownership);
+              binding.launchMode = status.launchMode;
+              binding.displayReady = status.displayReady;
               if (binding.idleProtection) return;
               binding.reclaimReason = "idle";
               await dispatch({

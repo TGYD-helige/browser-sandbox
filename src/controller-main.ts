@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { createController, validateControllerRecord } from "./controller.js";
+import { buildControllerWorkerEnvironment } from "./launch-mode.js";
 import { createProfileStore } from "./profile-store.js";
 
 const root = process.env.BROWSER_PROFILE_STORE_ROOT;
@@ -8,8 +9,10 @@ if (!Number.isSafeInteger(replicas) || replicas < 1 || replicas > 100)
   throw Error("browser_controller_configuration_invalid");
 if (replicas > 1 && root) throw Error("browser_profile_store_replicas_unsupported");
 let ownership: import("./kubernetes-ownership.js").KubernetesOwnership;
-if (root)
-  process.env.BROWSER_PROFILE_STORE_ORIGIN ??= `http://${process.env.BROWSER_CONTROLLER_CONTAINER ?? process.env.HOSTNAME}:8083`;
+const { launchMode, workerEnvironment } = buildControllerWorkerEnvironment(process.env);
+if (workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN)
+  process.env.BROWSER_PROFILE_STORE_ORIGIN =
+    workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN;
 else delete process.env.BROWSER_PROFILE_STORE_ORIGIN;
 const maxExecutionMs = Number(process.env.BROWSER_MAX_EXECUTION_MS ?? 3600000);
 const backendName = process.env.BROWSER_BACKEND ?? "docker";
@@ -52,7 +55,7 @@ if (backendName === "kubernetes") {
         "utf8",
       ),
     ),
-    environment: process.env,
+    environment: workerEnvironment,
     creationTimeoutMs: Number(process.env.BROWSER_WORKER_CREATION_TIMEOUT ?? 90000),
     maxExecutionMs,
   });
@@ -81,7 +84,7 @@ if (backendName === "kubernetes") {
     image,
     socketPath,
     seccomp: await readDockerSeccomp(),
-    environment: process.env,
+    environment: workerEnvironment,
     extensionsSource: process.env.BROWSER_EXTENSIONS_SOURCE,
   });
 } else throw Error("browser_backend_invalid");
@@ -115,6 +118,7 @@ if (storageServer)
   });
 const logControllerEvent = (event: object) => console.log(JSON.stringify(event));
 const controller = await createController({
+  launchMode,
   profileStore: store,
   ownership,
   replicas,

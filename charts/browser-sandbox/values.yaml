@@ -39,6 +39,7 @@ ingress:
   tls: []
 runtime:
   TIMEOUT: "1800000"
+  BROWSER_LAUNCH_MODE: "headed"
 worker:
   resources:
     requests:

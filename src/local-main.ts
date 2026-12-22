@@ -2,8 +2,12 @@ import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { release } from "node:os";
 import { createGateway } from "./gateway.js";
+import { resolveBrowserLaunchMode } from "./launch-mode.js";
 import { createBrowserLauncher } from "./launcher.js";
-import { EXTENSION_STARTUP_ERRORS } from "./lifecycle-errors.js";
+import {
+  DISPLAY_STARTUP_ERRORS,
+  EXTENSION_STARTUP_ERRORS,
+} from "./lifecycle-errors.js";
 import { createBrowserLimiter } from "./limiter.js";
 import { type ControlPeer, createNetworkHostControl } from "./network-control.js";
 import {
@@ -19,6 +23,10 @@ import { createWorkerStorage } from "./worker-storage.js";
 
 const workerExecutionId =
   process.argv[2] === "worker" ? process.env.BROWSER_EXECUTION_ID : undefined;
+const launchMode = resolveBrowserLaunchMode(
+  process.env.BROWSER_LAUNCH_MODE,
+  workerExecutionId ? "headed" : "headless",
+);
 const probeAtStartup = !workerExecutionId;
 if (process.env.PORT !== "3001") throw Error("browser_internal_port_invalid");
 if (process.getuid() !== 0) throw Error("browser_provider_identity_required");
@@ -61,6 +69,7 @@ const { hooks, browserManager, launch } = createBrowserLauncher({
   token: process.env.TOKEN,
   privacyArgs: BROWSER_PRIVACY_ARGS,
   workerExecutionId,
+  launchMode,
   verifyRenderer: probeAtStartup ? undefined : verifyExecutionRenderer,
   extensionsDir: process.env.BROWSER_EXTENSIONS_DIR,
 });
@@ -95,6 +104,7 @@ let controllerAutomation = false;
 const gatewayStarted = performance.now();
 const gateway = await createGateway({
   workerExecutionId,
+  launchMode,
   WebSocket,
   WebSocketServer,
   socketPath: process.env.BROWSER_CONTROL_SOCKET ?? "/run/browser-sandbox/control.sock",
@@ -143,6 +153,7 @@ if (probeAtStartup) {
       const code =
         error instanceof Error &&
         (EXTENSION_STARTUP_ERRORS.has(error.message) ||
+          DISPLAY_STARTUP_ERRORS.has(error.message) ||
           [
             "browser_probe_failed",
             "browser_probe_disconnected",
@@ -196,6 +207,7 @@ const networkControl = workerExecutionId
   : undefined;
 verified = true;
 export const workerStartupTimings = {
+  launchMode,
   storageEgressResolutionMs: policyStarted - resolveStarted,
   networkPolicyInstallMs: policyFinished - policyStarted,
   browserlessImportMs: importFinished - importStarted,

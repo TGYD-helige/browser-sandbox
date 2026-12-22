@@ -161,12 +161,18 @@ Issue access with resize: true for the primary viewer to make the remote page vi
 
 ResizeObserver tracks website panels, dialogs, and window changes with a short debounce. Dimensions are limited to 3840 by 2160 CSS pixels and the stream remains bounded by its capture resolution. Input revisions are invalidated when dimensions change, and pointer mapping accounts for letterboxing in secondary viewers. Viewing without resize permission retains the original browser dimensions. Enable following deliberately when the host owns presentation sizing: it changes media queries and can invalidate an automation client's previously measured coordinates.
 
-Choose the size at connection time or change it without reconnecting. The grant must include resize: true; the frontend cannot grant itself presentation permissions. Dimensions are CSS pixels:
+Choose the size at connection time or change it without reconnecting. The grant must include resize: true for follow or fixed-size updates; the frontend cannot grant itself presentation permissions. Dimensions are CSS pixels:
 
 ```js
 viewer.connect({ endpoint, token, viewport: 'follow' }); // Default: track the panel.
-viewer.setViewport({ width: 1920, height: 1080 });     // Fixed remote layout.
-viewer.setViewport('follow');                        // Resume responsive sizing.
+viewer.connect({ endpoint, token, viewport: 'fit' });    // Fit remote desktop without reflow.
+viewer.setViewport({ width: 1920, height: 1080 });       // Fixed remote layout.
+viewer.setViewport('fit');                               // Keep current remote viewport.
+viewer.setViewport('follow');                            // Resume responsive sizing.
 ```
 
-A fixed layout is fitted into the local panel without distorting its aspect ratio; following uses the panel dimensions and reflows the page. Changing these settings requires no source edits or browser restart.
+Narrow embedded panels can pass `viewport: 'fit'` (or set `<browser-viewer viewport="fit">`) to preserve the remote desktop layout without triggering page reflow. The session menu exposes **Fit desktop** and **Follow panel** controls (with **Follow panel** enabled only when the grant permits `resize: true`) plus an optional **Fullscreen** toggle when supported by the host document. A fixed or fitted layout is letterboxed into the local panel without distorting its aspect ratio, and pointer mapping accounts for scaling and letterboxing. Changing these settings requires no source edits or browser restart.
+
+## Optional MCP Apps adapter
+
+Application-provided interactive UIs that follow the MCP Apps specification live outside the CDP runtime in [adapters/mcp-apps](../adapters/mcp-apps/README.md) with a standalone runnable example in [examples/mcp-apps/demo.mjs](../examples/mcp-apps/demo.mjs). Opening an MCP App does not allocate a browser worker; when an app needs a real third-party website step, it asks the trusted host to pause automation and open Live View for the authorized execution, then returns verified state to the same task.
