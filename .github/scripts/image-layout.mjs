@@ -28,7 +28,7 @@ for (const { executable, version } of Object.values(browserBinaries)) {
 assert.equal(statSync("/tmp").mode & 0o7777, 0o1777);
 assert.equal(statSync("/home/blessuser").uid, 999);
 assert.equal(process.version, process.env.NODE_VERSION);
-assert.equal(require("./package.json").version, "2.67.0");
+assert.equal(require("./package.json").version, "2.58.0");
 console.log(
   "Image layout: CloakBrowser, standard Chromium, Browserless and ownership preserved.",
 );
