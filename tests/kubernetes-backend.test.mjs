@@ -86,7 +86,11 @@ test("Kubernetes creates an owned single-execution Pod and fences deletion by UI
     ownerName: "trial-browser-workers",
     installation: "trial",
     image: releaseImage,
-    environment: { TIMEOUT: "10000", PRIVATE_SECRET: "never-project" },
+    environment: {
+      TIMEOUT: "10000",
+      BROWSER_ENGINE: "chromium",
+      PRIVATE_SECRET: "never-project",
+    },
     maxExecutionMs: 20000,
     template: {
       securityContext: {
@@ -118,6 +122,7 @@ test("Kubernetes creates an owned single-execution Pod and fences deletion by UI
   );
   assert.equal(env.PRIVATE_SECRET, undefined);
   assert.equal(env.TIMEOUT, "10000");
+  assert.equal(env.BROWSER_ENGINE, "chromium");
   assert.equal(env.BROWSER_EXECUTION_ID, executionId);
   assert.equal(env.CONCURRENT, "1");
   assert.equal(pod.spec.containers[0].image, releaseImage);

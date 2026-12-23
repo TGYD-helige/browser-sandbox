@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { release } from "node:os";
 import { createGateway } from "./gateway.js";
-import { resolveBrowserLaunchMode } from "./launch-mode.js";
+import { resolveBrowserEngine, resolveBrowserLaunchMode } from "./launch-mode.js";
 import { createBrowserLauncher } from "./launcher.js";
 import {
   DISPLAY_STARTUP_ERRORS,
@@ -23,6 +23,7 @@ import { createWorkerStorage } from "./worker-storage.js";
 
 const workerExecutionId =
   process.argv[2] === "worker" ? process.env.BROWSER_EXECUTION_ID : undefined;
+const engine = resolveBrowserEngine(process.env.BROWSER_ENGINE);
 const launchMode = resolveBrowserLaunchMode(
   process.env.BROWSER_LAUNCH_MODE,
   workerExecutionId ? "headed" : "headless",
@@ -70,6 +71,7 @@ const { hooks, browserManager, launch } = createBrowserLauncher({
   privacyArgs: BROWSER_PRIVACY_ARGS,
   workerExecutionId,
   launchMode,
+  engine,
   verifyRenderer: probeAtStartup ? undefined : verifyExecutionRenderer,
   extensionsDir: process.env.BROWSER_EXTENSIONS_DIR,
 });

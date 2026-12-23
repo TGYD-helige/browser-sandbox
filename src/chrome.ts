@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 import { chownSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolveBrowserLaunchMode } from "./launch-mode.js";
+import {
+  browserBinaries,
+  resolveBrowserEngine,
+  resolveBrowserLaunchMode,
+} from "./launch-mode.js";
 
 // Browserless owns lifecycle; the wrapper supplies Cloak's flags and drops the execution UID.
 const supplied = process.argv
@@ -12,6 +16,9 @@ const supplied = process.argv
 const executionId = supplied
   .find((arg) => arg.startsWith("--browser-execution-id="))
   ?.split("=")[1];
+const engine = resolveBrowserEngine(
+  supplied.find((arg) => arg.startsWith("--browser-engine="))?.split("=")[1],
+);
 const launchMode = resolveBrowserLaunchMode(
   supplied.find((arg) => arg.startsWith("--browser-launch-mode="))?.split("=")[1],
   "headless",
@@ -64,16 +71,17 @@ for (const name of [
   mkdirSync(path, { recursive: true, mode: 0o700 });
   chownSync(path, uid, uid);
 }
-const baseArgsPath =
-  launchMode === "headed"
-    ? "/opt/google/chrome/args-headed.json"
-    : "/opt/google/chrome/args.json";
-let baseArgs: string[];
-try {
-  baseArgs = JSON.parse(readFileSync(baseArgsPath, "utf8"));
-} catch {
-  baseArgs = JSON.parse(readFileSync("/opt/google/chrome/args.json", "utf8"));
-}
+const baseArgs: string[] =
+  engine === "chromium"
+    ? []
+    : JSON.parse(
+        readFileSync(
+          launchMode === "headed"
+            ? "/opt/google/chrome/args-headed.json"
+            : "/opt/google/chrome/args.json",
+          "utf8",
+        ),
+      );
 const args = [
   ...baseArgs,
   ...supplied.filter(
@@ -81,6 +89,7 @@ const args = [
       ![
         "--browser-execution-id=",
         "--browser-launch-mode=",
+        "--browser-engine=",
         "--remote-debugging-port=",
         "--remote-debugging-address=",
       ].some((prefix) => arg.startsWith(prefix)),
@@ -90,13 +99,11 @@ const args = [
     !["--no-sandbox", "--disable-setuid-sandbox"].includes(arg.split("=")[0]) &&
     (launchMode !== "headed" || arg.split("=")[0] !== "--headless"),
 );
-// Keep this exact root-owned path: Ubuntu's Chrome AppArmor profile permits
-// user namespaces here while rejecting unconfined non-root executables.
 args.push(
   "--remote-debugging-address=127.0.0.1",
   `--remote-debugging-port=${debugPort}`,
 );
-const binary = "/opt/google/chrome/chrome";
+const binary = browserBinaries[engine].executable;
 const env = {
   PATH: process.env.PATH,
   HOME: join(root, "home"),

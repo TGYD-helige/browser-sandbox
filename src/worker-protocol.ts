@@ -67,12 +67,7 @@ export type WorkerViewerReleaseResult =
   | { rejectedBusy: true; viewerToken: string };
 
 export type IdleProtection =
-  | "unknown"
-  | "auth"
-  | "takeover"
-  | "clients"
-  | "retention"
-  | "transition";
+  "unknown" | "auth" | "takeover" | "clients" | "retention" | "transition";
 
 /** One conservative classification drives controller reporting and the worker's atomic recheck. */
 export function workerIdleProtection(

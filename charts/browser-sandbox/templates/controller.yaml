@@ -21,8 +21,11 @@
 {{- end }}
 {{- end }}
 {{- range $name, $value := .Values.runtime }}
-{{- if not (has $name (list "TIMEOUT" "TZ" "BROWSER_STARTUP_TIMEOUT" "BROWSER_LAUNCH_MODE" "LANG")) }}
+{{- if not (has $name (list "TIMEOUT" "TZ" "BROWSER_STARTUP_TIMEOUT" "BROWSER_LAUNCH_MODE" "BROWSER_ENGINE" "LANG")) }}
 {{- fail (printf "runtime.%s is not a shared worker setting; controller environment is managed by the chart" $name) }}
+{{- end }}
+{{- if and (eq $name "BROWSER_ENGINE") (not (has (toString $value) (list "cloakbrowser" "chromium"))) }}
+{{- fail "runtime.BROWSER_ENGINE must be cloakbrowser or chromium" }}
 {{- end }}
 {{- if and (eq $name "BROWSER_LAUNCH_MODE") (not (has (toString $value) (list "headed" "headless"))) }}
 {{- fail "runtime.BROWSER_LAUNCH_MODE must be headed or headless" }}

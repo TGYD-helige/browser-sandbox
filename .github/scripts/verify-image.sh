@@ -43,7 +43,7 @@ if [[ -n "${BENCHMARK_OUTPUT:-}" ]]; then
   command_args=(--import /opt/browser-sandbox/.github/scripts/benchmark-observer.mjs /opt/browser-sandbox/dist/main.js)
 fi
 # Bash 3.2 treats an empty array as unset under nounset.
-container_id="$(docker run -d --init --cap-drop ALL \
+container_id="$(docker run -d -e BROWSER_ENGINE="${BROWSER_ENGINE:-cloakbrowser}" --init --cap-drop ALL \
   --sysctl net.ipv4.ip_local_reserved_ports=3001,42000-42999 \
   --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
   --cap-add DAC_OVERRIDE --cap-add SYS_CHROOT --cap-add NET_ADMIN \

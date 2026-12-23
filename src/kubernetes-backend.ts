@@ -12,7 +12,7 @@ import {
   workerOwnerCheck,
 } from "./kubernetes-api.js";
 import type { KubernetesOwnership } from "./kubernetes-ownership.js";
-import { resolveBrowserLaunchMode } from "./launch-mode.js";
+import { resolveBrowserEngine, resolveBrowserLaunchMode } from "./launch-mode.js";
 import { WorkerCleanupFailure } from "./lifecycle-errors.js";
 import { validProfileId } from "./local-profiles.js";
 import type { ManagedBackend, ManagedWorker } from "./managed-backend.js";
@@ -65,6 +65,7 @@ export async function createKubernetesBackend(
   const creationTimeoutMs = options.creationTimeoutMs ?? 120000;
   const maxExecutionMs = options.maxExecutionMs ?? 3600000;
   const hardTimeoutMs = Number(options.environment?.TIMEOUT ?? 1800000);
+  const engine = resolveBrowserEngine(options.environment?.BROWSER_ENGINE);
   const launchMode = resolveBrowserLaunchMode(
     options.environment?.BROWSER_LAUNCH_MODE,
     "headed",
@@ -234,6 +235,7 @@ export async function createKubernetesBackend(
           ).map((key) => ({ name: key, value: options.environment[key] }));
         environment.push(
           { name: "BROWSER_LAUNCH_MODE", value: launchMode },
+          { name: "BROWSER_ENGINE", value: engine },
           { name: "CONCURRENT", value: "1" },
           { name: "QUEUED", value: "0" },
           { name: "BROWSER_EXECUTION_ID", value: executionId },

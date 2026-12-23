@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createCookieStore } from "./cookies.js";
 import { createExtensionReader } from "./extensions.js";
 import {
+  type BrowserEngine,
   type BrowserLaunchMode,
   DEBUG_PORT_BASE,
   DEFAULT_VIRTUAL_DISPLAY_HEIGHT,
@@ -55,6 +56,7 @@ export function createBrowserLauncher({
   extensionsDir = undefined as string | undefined,
   cookieStore = createCookieStore,
   workerExecutionId = undefined as string | undefined,
+  engine = "cloakbrowser" as BrowserEngine,
   launchMode = "headless" as BrowserLaunchMode,
   startDisplay = startVirtualDisplay as (
     options: VirtualDisplayOptions,
@@ -280,12 +282,13 @@ export function createBrowserLauncher({
             args: [
               `--browser-execution-id=${executionId}`,
               `--browser-launch-mode=${launchMode}`,
+              `--browser-engine=${engine}`,
               ...(launchMode === "headed"
                 ? [
                     `--window-size=${DEFAULT_VIRTUAL_DISPLAY_WIDTH},${DEFAULT_VIRTUAL_DISPLAY_HEIGHT}`,
                   ]
                 : []),
-              `--fingerprint=${fingerprint}`,
+              ...(engine === "cloakbrowser" ? [`--fingerprint=${fingerprint}`] : []),
               ...privacyArgs,
               ...(extensions.length
                 ? [
