@@ -833,6 +833,41 @@ test("cookie restore precedes admission and persistent cookies are saved before 
   assert.deepEqual(events, ["restore", "save", "chrome-close"]);
 });
 
+test("finishing a temporary execution closes Chrome without writing a discarded cookie journal", async () => {
+  const controller = new AbortController();
+  let saves = 0,
+    closes = 0,
+    finishing = false;
+  const f = fixture(() => ({
+    restore: async () => {},
+    save: async () => {
+      saves++;
+    },
+  }));
+  const starting = f.launch({
+    executionId: "temporary",
+    profileDir: "/workspace/browser-data",
+    fingerprint: "1",
+    signal: controller.signal,
+    isDiscarding: () => finishing,
+  });
+  const serverStart = f.browserManager.getBrowserForRequest(f.req(0));
+  const browser = f.browser();
+  browser.close = async () => {
+    closes++;
+    browser.exit();
+  };
+  f.requests[0].resolve(browser);
+  await serverStart;
+  f.sockets[0].emit("open");
+  const session = await starting;
+  finishing = true;
+  controller.abort();
+  await session.close();
+  assert.equal(closes, 1);
+  assert.equal(saves, 0);
+});
+
 test("cookie save failures still close Chrome and fail lifecycle confirmation", async () => {
   const f = fixture(() => ({
     restore: async () => {},
