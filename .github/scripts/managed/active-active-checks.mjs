@@ -200,9 +200,11 @@ export async function connectDiagnosticCdp(
   }
 }
 
-// Rollout can close a Service-selected replica after CDP checks but before status.
+// Ownership can move between CDP verification and the read-only status request.
+// Rollout can also close the selected replica's connection.
 export async function readVerifiedStatus(action, read, signal) {
-  if (action !== "verify-rollout") return read(signal);
+  const rollout = action === "verify-rollout";
+  if (!rollout && action !== "verify-failover") return read(signal);
   while (true) {
     signal.throwIfAborted();
     try {
@@ -213,7 +215,8 @@ export async function readVerifiedStatus(action, read, signal) {
       signal.throwIfAborted();
       if (
         error.message !== "browser_controller_owner_moved" &&
-        !["UND_ERR_SOCKET", "ECONNRESET", "ECONNREFUSED"].includes(error.cause?.code)
+        (!rollout ||
+          !["UND_ERR_SOCKET", "ECONNRESET", "ECONNREFUSED"].includes(error.cause?.code))
       )
         throw error;
     }

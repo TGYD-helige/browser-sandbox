@@ -127,12 +127,15 @@ for (const quiesce of [false, true])
       const late = once(second, "message");
       second.send("late");
       assert.equal(String((await late)[0]), "late");
-      const closing = browsers[1].close();
-      await closing;
+      // Finish the live replacement through the host. The earlier retirement
+      // needed a checkpoint for reconnect, but finish discards this profile.
+      assert.equal(checkpoints, 1);
       assert.deepEqual(await gateway.command({ op: "finish", executionId }), {
         stopped: true,
         credentialsScrubbed: true,
       });
+      assert.equal(browsers[1].process().exitCode, 0);
+      assert.equal(checkpoints, 1);
       await assert.rejects(
         gateway.command({ op: "register", executionId }),
         /browser_execution_revoked/,

@@ -13,6 +13,7 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { browserBinaries, resolveBrowserEngine } from "./launch-mode.js";
 import {
   clearWindowState,
   MAX_TREE_DEPTH,
@@ -32,9 +33,10 @@ const MAX_FILES = 100000;
 const parseVersion = (value: string) =>
   /^(Google Chrome(?: for Testing)?|Chromium) (\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(value);
 const version = async (signal?: AbortSignal) => {
+  const binary = browserBinaries[resolveBrowserEngine(process.env.BROWSER_ENGINE)];
   try {
     const value = (
-      await fs.readFile("/opt/browser-sandbox/chrome-version", {
+      await fs.readFile(binary.version, {
         encoding: "utf8",
         signal,
       })
@@ -45,7 +47,7 @@ const version = async (signal?: AbortSignal) => {
     // Standalone installations may not have the image's build-time version.
     if (error.code !== "ENOENT") throw error;
   }
-  return promisify(execFile)("/opt/google/chrome/chrome", ["--version"], {
+  return promisify(execFile)(binary.executable, ["--version"], {
     timeout: 10_000,
     signal,
     maxBuffer: 4096,

@@ -166,6 +166,37 @@ test("takeover status retries only owner movement and connection loss within one
   assert.equal(reads, 1, "an expired shared deadline cannot start another request");
 });
 
+test("failover retries only an owner change between CDP and the status read", async () => {
+  let reads = 0;
+  const signal = AbortSignal.timeout(5000);
+  const status = await readVerifiedStatus(
+    "verify-failover",
+    async (deadline) => {
+      assert.equal(deadline, signal);
+      if (++reads === 1) throw Error("browser_controller_owner_moved");
+      return { generation: "original" };
+    },
+    signal,
+  );
+  assert.equal(status.generation, "original");
+  assert.equal(reads, 2);
+  for (const error of [
+    Error("browser_access_denied"),
+    new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }),
+  ]) {
+    await assert.rejects(
+      readVerifiedStatus(
+        "verify-failover",
+        async () => {
+          throw error;
+        },
+        signal,
+      ),
+      (value) => value === error,
+    );
+  }
+});
+
 test("steady-state verification never reconnects even for retryable transport or owner errors", async () => {
   for (const error of [
     Error("browser_controller_owner_moved"),

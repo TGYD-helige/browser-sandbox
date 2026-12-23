@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { resolveBrowserLaunchMode } from "./launch-mode.js";
+import { resolveBrowserEngine, resolveBrowserLaunchMode } from "./launch-mode.js";
 import { WorkerCleanupFailure } from "./lifecycle-errors.js";
 import {
   type ManagedBackend,
@@ -32,6 +32,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
     !/^(sha256:[a-f0-9]{64}|[^\s]+@sha256:[a-f0-9]{64})$/.test(options.image)
   )
     throw Error("browser_docker_configuration_invalid");
+  const engine = resolveBrowserEngine(options.environment?.BROWSER_ENGINE);
   const launchMode = resolveBrowserLaunchMode(
     options.environment?.BROWSER_LAUNCH_MODE,
     "headed",
@@ -149,6 +150,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             Env: [
               ...environment,
               `BROWSER_LAUNCH_MODE=${launchMode}`,
+              `BROWSER_ENGINE=${engine}`,
               "CONCURRENT=1",
               "QUEUED=0",
               `BROWSER_WORKER_PROTOCOL=${WORKER_PROTOCOL}`,

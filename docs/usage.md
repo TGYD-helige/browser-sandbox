@@ -2,7 +2,11 @@
 
 ## Run the browser
 
-The runtime image contains CloakBrowser Chromium as its only browser. Browserless still manages browser startup, concurrency, queueing, and total session timeouts. Its pinned application, Node runtime, system dependencies, fonts, and license notices remain included.
+The same image includes both engines. Set `BROWSER_ENGINE=chromium` for the Playwright Chromium build (Google Chrome for Testing in this image) or keep the default `cloakbrowser` for CloakBrowser and its fingerprint settings. Pass `-e BROWSER_ENGINE=chromium` to Docker or set `runtime.BROWSER_ENGINE=chromium` in Helm. Restart the controller after draining active sessions. New workers inherit the selection. There is no automatic fallback.
+
+Use separate profile IDs or stores for each engine. Opening an existing profile with a newer browser can prevent rollback. On hosts with AppArmor user namespace restrictions, allow the standard executable at `/opt/chromium/chrome` to create user namespaces before selecting Chromium. Keep the browser sandbox enabled.
+
+Browserless still manages browser startup, concurrency, queueing, and total session timeouts. Its pinned application, Node runtime, system dependencies, fonts, and license notices remain included.
 
 The current deployment is a private Linux container/Pod network namespace with a trusted root controller. The runtime listens on loopback, not a public port. Clients share that network namespace and use distinct execution UIDs. The trusted host owns the 0600 control socket and supplies authorized execution/Profile identities; an untrusted process must never mount that socket.
 
@@ -133,6 +137,7 @@ Some CDP clients, including Chrome DevTools MCP, treat loopback endpoints as loc
 | CONCURRENT | 2 simultaneous live browsers; Browserless and the runtime both read it |
 | QUEUED | 4 Browserless launches waiting for a slot |
 | BROWSER_STARTUP_TIMEOUT | 45000 ms for Profile preparation, queue wait, and browser launch on first use; 1–600000 |
+| BROWSER_ENGINE | `cloakbrowser` (default) or `chromium` |
 | BROWSER_LAUNCH_MODE | `headed` or `headless`; managed workers default to `headed` (1280x720x24 execution-private Xvfb), standalone defaults to `headless` |
 | TIMEOUT | 1800000 ms total Browserless timeout |
 | BROWSER_EXTENSIONS_DIR | Optional absolute directory containing unpacked extension subdirectories |

@@ -223,6 +223,7 @@ test("launcher runs headed mode with isolated display, rejects missing display, 
     token: "secret",
     privacyArgs: [],
     launchMode: "headed",
+    engine: "chromium",
     cookieStore: () => ({ restore: async () => {}, save: async () => {} }),
     startDisplay: async ({ displayNumber }) => {
       const closed = Promise.withResolvers();
@@ -263,6 +264,8 @@ test("launcher runs headed mode with isolated display, rejects missing display, 
   });
   assert.equal(receivedLaunch.headless, false);
   assert.ok(receivedLaunch.args.includes("--browser-launch-mode=headed"));
+  assert.ok(receivedLaunch.args.includes("--browser-engine=chromium"));
+  assert.ok(!receivedLaunch.args.some((arg) => arg.startsWith("--fingerprint=")));
   assert.ok(receivedLaunch.args.includes("--window-size=1280,720"));
   assert.equal(handle.launchMode, "headed");
   assert.equal(handle.displayReady(), true);
@@ -349,10 +352,14 @@ test("docker backend validates BROWSER_LAUNCH_MODE and propagates default headed
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
   for (const [env, expected, unexpected] of [
-    [undefined, ["BROWSER_LAUNCH_MODE=headed"], ["BROWSER_PROFILE_STORE_ORIGIN="]],
     [
-      { BROWSER_LAUNCH_MODE: "headless" },
-      ["BROWSER_LAUNCH_MODE=headless"],
+      undefined,
+      ["BROWSER_LAUNCH_MODE=headed", "BROWSER_ENGINE=cloakbrowser"],
+      ["BROWSER_PROFILE_STORE_ORIGIN="],
+    ],
+    [
+      { BROWSER_LAUNCH_MODE: "headless", BROWSER_ENGINE: "chromium" },
+      ["BROWSER_LAUNCH_MODE=headless", "BROWSER_ENGINE=chromium"],
       ["BROWSER_PROFILE_STORE_ORIGIN="],
     ],
     [
@@ -744,4 +751,11 @@ test("controller_status refreshes launchMode and displayReady, reports refresh e
   assert.equal(recovered.execution.displayReady, true);
   assert.equal(recovered.execution.idleProtection, "clients");
   assert.equal(recovered.execution.statusError, undefined);
+});
+
+test("controller rejects an unrecognized engine before allocating a worker", () => {
+  assert.throws(
+    () => buildControllerWorkerEnvironment({ BROWSER_ENGINE: "/tmp/chrome" }),
+    /browser_engine_invalid/,
+  );
 });

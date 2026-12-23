@@ -2,13 +2,7 @@ import { randomUUID } from "node:crypto";
 
 export type SessionAction = "status" | "retain" | "renew" | "release" | "stop";
 export type SessionState =
-  | "unused"
-  | "starting"
-  | "live"
-  | "retained"
-  | "expired"
-  | "stopped"
-  | "lost";
+  "unused" | "starting" | "live" | "retained" | "expired" | "stopped" | "lost";
 export interface SessionStatus {
   state: SessionState;
   generation?: string;

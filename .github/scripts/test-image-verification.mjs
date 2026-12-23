@@ -17,7 +17,11 @@ test("only benchmark containers omit periodic healthchecks while keeping explici
     '#!/bin/sh\nprintf "%s\\n" "$*" >> "$TRACE"\ncase "$1" in create) echo extraction ;; run) case "$*" in *benchmark-cpu.mjs*affinity*) echo 2,5 ;; *) echo runtime ;; esac ;; esac\n',
     { mode: 0o700 },
   );
-  for (const benchmark of [false, true]) {
+  for (const [benchmark, layout] of [
+    [false, "1"],
+    [true, "1"],
+    [true, "0"],
+  ]) {
     await writeFile(trace, "");
     await run(
       "bash",
@@ -28,6 +32,7 @@ test("only benchmark containers omit periodic healthchecks while keeping explici
           ...process.env,
           PATH: `${root}:${process.env.PATH}`,
           TRACE: trace,
+          VERIFY_IMAGE_LAYOUT: layout,
           BENCHMARK_OUTPUT: benchmark ? join(root, "performance.json") : "",
           VERIFY_EXTENSIONS: "0",
         },
@@ -47,7 +52,7 @@ test("only benchmark containers omit periodic healthchecks while keeping explici
       calls.some(
         (line) =>
           line ===
-          "exec runtime node /opt/browser-sandbox/.github/scripts/image-smoke.mjs",
+          `exec -e VERIFY_IMAGE_LAYOUT=${layout} runtime node /opt/browser-sandbox/.github/scripts/image-smoke.mjs`,
       ),
     );
     assert(calls.some((line) => line === "rm -f runtime"));

@@ -664,6 +664,7 @@ export async function createExecutions({
             ...entry,
             signal: abort.signal,
             sessionBoundary: !!entry.profileId,
+            isDiscarding: () => !!entry.finishRequested && !entry.profileId,
             fingerprint: String(
               parseInt(
                 createHash("sha256")

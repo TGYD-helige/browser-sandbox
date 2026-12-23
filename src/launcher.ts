@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createCookieStore } from "./cookies.js";
 import { createExtensionReader } from "./extensions.js";
 import {
+  type BrowserEngine,
   type BrowserLaunchMode,
   DEBUG_PORT_BASE,
   DEFAULT_VIRTUAL_DISPLAY_HEIGHT,
@@ -55,6 +56,7 @@ export function createBrowserLauncher({
   extensionsDir = undefined as string | undefined,
   cookieStore = createCookieStore,
   workerExecutionId = undefined as string | undefined,
+  engine = "cloakbrowser" as BrowserEngine,
   launchMode = "headless" as BrowserLaunchMode,
   startDisplay = startVirtualDisplay as (
     options: VirtualDisplayOptions,
@@ -144,7 +146,10 @@ export function createBrowserLauncher({
           entry.stopping = (async () => {
             try {
               const endpoint = browser.wsEndpoint();
-              if (endpoint && !exited()) await entry.cookies.save(endpoint);
+              // Only terminal cleanup deletes the temporary profile. Idle retirement
+              // and quiescing still need the journal for the next launch.
+              if (endpoint && !exited() && !entry.isDiscarding())
+                await entry.cookies.save(endpoint);
             } catch (error) {
               // A dead Chrome cannot checkpoint cookies. Its verified exit still
               // permits retirement; a live-browser checkpoint failure remains an error.
@@ -224,6 +229,7 @@ export function createBrowserLauncher({
       fingerprint,
       signal,
       sessionBoundary,
+      isDiscarding = () => false,
       filesDir = undefined,
       allowedDomains = [],
     }) {
@@ -246,6 +252,7 @@ export function createBrowserLauncher({
         trackingId = randomBytes(16).toString("hex");
         entry = {
           sessionBoundary,
+          isDiscarding,
           managed: Boolean(workerExecutionId) && executionId === workerExecutionId,
           launchMode,
           display,
@@ -280,12 +287,13 @@ export function createBrowserLauncher({
             args: [
               `--browser-execution-id=${executionId}`,
               `--browser-launch-mode=${launchMode}`,
+              `--browser-engine=${engine}`,
               ...(launchMode === "headed"
                 ? [
                     `--window-size=${DEFAULT_VIRTUAL_DISPLAY_WIDTH},${DEFAULT_VIRTUAL_DISPLAY_HEIGHT}`,
                   ]
                 : []),
-              `--fingerprint=${fingerprint}`,
+              ...(engine === "cloakbrowser" ? [`--fingerprint=${fingerprint}`] : []),
               ...privacyArgs,
               ...(extensions.length
                 ? [
@@ -334,7 +342,7 @@ export function createBrowserLauncher({
           entry.unexpectedDisconnect = true;
         entry.cancelled = true;
         // Disconnecting Browserless first can kill Chrome before native databases flush.
-        if (sessionBoundary && entry.ready) {
+        if (entry.ready && (sessionBoundary || isDiscarding())) {
           entry.browser
             .close()
             .catch(() => {})

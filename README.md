@@ -6,7 +6,7 @@
 
 **One browser runtime. Any harness.**
 
-A shared browser runtime for AI agents, built on **Browserless + CloakBrowser Chromium**. Pi, DSH, Codex, and any other CDP client get isolated browsers, reusable login state, and reliable cleanup through standard Chrome DevTools Protocol, without reimplementing browser lifecycle in each harness.
+A shared browser runtime for AI agents, built on **Browserless with configurable CloakBrowser or Playwright Chromium (Chrome for Testing)**. Pi, DSH, Codex, and any other CDP client get isolated browsers, reusable login state, and reliable cleanup through standard Chrome DevTools Protocol, without reimplementing browser lifecycle in each harness.
 
 > **Status: preview.** The latest release is [v0.2.0](https://github.com/TGYD-helige/browser-sandbox/releases/tag/v0.2.0), a multi-architecture (amd64, arm64) image. Managed Docker and Kubernetes modes are internal-only previews. See [issue #1](https://github.com/TGYD-helige/browser-sandbox/issues/1) for the contract and remaining acceptance work.
 
@@ -49,7 +49,7 @@ flowchart LR
 | Layer | Responsibility |
 |---|---|
 | **Browserless** | Browser startup, concurrency, queueing, and total session timeouts |
-| **CloakBrowser** | Chromium binary and browser fingerprint defaults |
+| **Browser engine** | [Select](docs/usage.md#run-the-browser) CloakBrowser (default) or Playwright Chromium (Chrome for Testing) with `BROWSER_ENGINE` |
 | **browser-sandbox** | Execution-scoped access, Profile lifecycle, cancellation, and reliable cleanup |
 | **Host adapter** | Identity authorization, Profile mapping, deployment, and storage |
 | **Harness** | Browser tools, model interaction, and client-side sessions |

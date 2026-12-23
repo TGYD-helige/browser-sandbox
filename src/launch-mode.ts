@@ -1,3 +1,23 @@
+export type BrowserEngine = "cloakbrowser" | "chromium";
+
+export function resolveBrowserEngine(value: string | undefined): BrowserEngine {
+  if (value === undefined || value === "" || value === "cloakbrowser")
+    return "cloakbrowser";
+  if (value === "chromium") return value;
+  throw Error("browser_engine_invalid");
+}
+
+export const browserBinaries = {
+  cloakbrowser: {
+    executable: "/opt/google/chrome/chrome",
+    version: "/opt/browser-sandbox/chrome-version",
+  },
+  chromium: {
+    executable: "/opt/chromium/chrome",
+    version: "/opt/browser-sandbox/chromium-version",
+  },
+} as const;
+
 export type BrowserLaunchMode = "headed" | "headless";
 
 export const DEFAULT_VIRTUAL_DISPLAY_WIDTH = 1280;
@@ -34,6 +54,7 @@ export function buildControllerWorkerEnvironment(
   for (const [key, value] of Object.entries(env)) {
     if (value !== undefined) workerEnvironment[key] = value;
   }
+  workerEnvironment.BROWSER_ENGINE = resolveBrowserEngine(env.BROWSER_ENGINE);
   workerEnvironment.BROWSER_LAUNCH_MODE = launchMode;
   if (env.BROWSER_PROFILE_STORE_ROOT) {
     workerEnvironment.BROWSER_PROFILE_STORE_ORIGIN ??= `http://${env.BROWSER_CONTROLLER_CONTAINER ?? env.HOSTNAME}:8083`;

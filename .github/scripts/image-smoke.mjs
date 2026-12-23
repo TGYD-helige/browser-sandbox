@@ -226,7 +226,19 @@ if (process.argv[2] === "worker") {
   try {
     const a = await create(100011),
       b = await create(100012);
-    await Promise.all([a.ready, b.ready]);
+    const versions = await Promise.all([a.ready, b.ready]);
+    // Historical benchmark images predate engine selection.
+    if (process.env.VERIFY_IMAGE_LAYOUT !== "0") {
+      const { browserBinaries, resolveBrowserEngine } = await import(
+        "../../dist/launch-mode.js"
+      );
+      const engine = resolveBrowserEngine(process.env.BROWSER_ENGINE);
+      const version = await readFile(browserBinaries[engine].version, "utf8");
+      for (const { product } of versions) {
+        assert.equal(product.split("/")[1], version.trim().split(" ").at(-1));
+      }
+      console.log(engine, version.trim());
+    }
     if (process.env.BROWSER_EXTENSION_SMOKE === "1") {
       for (const browser of [a, b]) {
         const { targetId } = await browser.call("Target.createTarget", {
