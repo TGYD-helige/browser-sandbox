@@ -2407,7 +2407,7 @@ test("restoreOrphan keeps fencePending and protocolUnverified when fence or work
   assert.equal(controller.bindings.get(execId)?.fencePending, true);
   assert.equal(controller.bindings.get(execId)?.protocolUnverified, true);
 
-  // Malformed status.protocol must reject without poisoning the durable record.
+  // Malformed status.protocol must reject without poisoning the binding or durable record.
   await assert.rejects(
     controller.command({ op: "finalize", executionId: execId }),
     /browser_worker_protocol_unsupported/,
@@ -2415,6 +2415,7 @@ test("restoreOrphan keeps fencePending and protocolUnverified when fence or work
   assert.equal(fenceCalls, 2);
   assert.equal(statusCalls, 1);
   assert.equal(finalizeCalls, 0);
+  assert.equal(controller.bindings.get(execId)?.workerProtocol, undefined);
   assert.doesNotThrow(() => validateControllerRecord(records.get(execId).data));
 
   // Once worker reports a supported protocol, explicit finalize succeeds cleanly.
@@ -2424,6 +2425,77 @@ test("restoreOrphan keeps fencePending and protocolUnverified when fence or work
   assert.equal(fin.stopped, true);
   assert.equal(statusCalls, 2);
   assert.equal(finalizeCalls, 1);
+
+  // Direct restoreOrphan with succeeding fence and malformed status.protocol must still persist a valid record.
+  const malformedId = randomUUID();
+  const malformedRecords = new Map();
+  const malformedController = await createController({
+    port: 0,
+    stateStore: {
+      async read(id) {
+        return malformedRecords.get(id);
+      },
+      async list() {
+        return [...malformedRecords.values()];
+      },
+      async create(id, data) {
+        const rec = { executionId: id, revision: 1, data: structuredClone(data) };
+        malformedRecords.set(id, rec);
+        return rec;
+      },
+      async update(id, revision, data) {
+        const rec = {
+          executionId: id,
+          revision: revision + 1,
+          data: structuredClone(data),
+        };
+        malformedRecords.set(id, rec);
+        return rec;
+      },
+    },
+    backend: {
+      preserveWorkersOnShutdown: true,
+      create: async () => {
+        throw Error("unused");
+      },
+      list: async () => [
+        {
+          id: "pod/orphan-malformed-proto",
+          executionId: malformedId,
+          incarnation: randomUUID(),
+          origin: "http://127.0.0.1:9999",
+          closeChannel() {},
+          runtime: {
+            async request(req) {
+              if (req.op === "worker_status")
+                return {
+                  protocol: "custom/malformed",
+                  session: { state: "live", generation: "g1" },
+                };
+              return {};
+            },
+            async attachStorage() {
+              return { close() {} };
+            },
+            close() {},
+          },
+        },
+      ],
+      remove: async () => {},
+    },
+  });
+  defer(() => malformedController.stop({ preserveWorkers: true }));
+  assert.equal(
+    malformedRecords.get(malformedId)?.data?.recoveryError,
+    "browser_worker_protocol_unsupported",
+  );
+  assert.notEqual(
+    malformedRecords.get(malformedId)?.data?.workerProtocol,
+    "custom/malformed",
+  );
+  assert.doesNotThrow(() =>
+    validateControllerRecord(malformedRecords.get(malformedId).data),
+  );
 });
 
 test("createKubernetesClient retries once with refreshed tokenFile after cached-token 401", async (t) => {
