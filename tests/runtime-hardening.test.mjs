@@ -354,11 +354,38 @@ test("profile-store deletes superseded archive on commit without prior load() an
   const archives = (await fs.readdir(root)).filter((f) => f.endsWith(".archive"));
   assert.deepEqual(archives, [`${r2.archive.objectKey}.archive`]);
 
-  // Add second profile and expire both in one batch.
+  // New commits must reject an empty browserVersion.
+  const aEmpty = store.open("acct-empty");
+  const rEmpty = await upload(aEmpty, Buffer.from("empty-ver"));
+  rEmpty.archive.browserVersion = "";
+  await assert.rejects(
+    aEmpty.commit(rEmpty, AbortSignal.timeout(5000)),
+    /browser_profile_store_invalid/,
+  );
+  await aEmpty.close();
+
+  // Add second profile and verify legacy empty browserVersion in index.json still loads on restart.
   const b1 = store.open("acct-2");
   const rb = await upload(b1, Buffer.from("other"));
   await b1.commit(rb, AbortSignal.timeout(5000));
   await b1.close();
+  await store.close();
+  const indexPath = path.join(root, "index.json");
+  const persisted = JSON.parse(await fs.readFile(indexPath, "utf8"));
+  const acct2Key = createHash("sha256").update("acct-2").digest("hex");
+  persisted.profiles[acct2Key].archive.browserVersion = "";
+  await fs.writeFile(indexPath, JSON.stringify(persisted), { mode: 0o600 });
+  store = await createProfileStore({
+    root,
+    baseUrl,
+    idleTtlMs: 1000,
+    now: () => now,
+  });
+  const checkLegacy = store.open("acct-2");
+  const loadedLegacy = await checkLegacy.load(AbortSignal.timeout(5000));
+  assert.equal(loadedLegacy.seed?.browserVersion, "");
+  await checkLegacy.close();
+
   now += 5000;
   assert.equal(await store.expire(AbortSignal.timeout(5000)), 2);
   assert.equal(

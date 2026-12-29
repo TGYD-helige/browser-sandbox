@@ -20,7 +20,8 @@
   {{- $ipv4 := printf `^%s$` $v4 }}
   {{- $h := `[0-9a-fA-F]{1,4}` }}
   {{- $ipv6 := printf `^((%s:){7}%s|(%s:){1,7}:|(%s:){1,6}:%s|(%s:){1,5}(:%s){1,2}|(%s:){1,4}(:%s){1,3}|(%s:){1,3}(:%s){1,4}|(%s:){1,2}(:%s){1,5}|%s:(:%s){1,6}|:((:%s){1,7}|:)|(%s:){6}%s|::(%s:){0,5}%s|(%s:){1,5}:%s|(%s:){1,4}:%s:%s|(%s:){1,3}:(%s:){1,2}%s|(%s:){1,2}:(%s:){1,3}%s|%s::(%s:){1,4}%s)$` $h $h $h $h $h $h $h $h $h $h $h $h $h $h $h $h $h $v4 $h $v4 $h $v4 $h $h $v4 $h $h $v4 $h $h $v4 $h $h $v4 }}
-  {{- $validIp := and (kindIs "string" .address) (not (contains "/" .address)) (or (regexMatch $ipv4 .address) (regexMatch $ipv6 .address)) }}
+  {{- $ipv4Mapped := printf `^((0{1,4}:){5}|::(0{1,4}:){0,4}|(0{1,4}:){1,4}:(0{1,4}:){0,3})[fF]{4}:(%s|%s:%s|:)$` $v4 $h $h }}
+  {{- $validIp := and (kindIs "string" .address) (not (contains "/" .address)) (or (regexMatch $ipv4 .address) (and (regexMatch $ipv6 .address) (not (regexMatch $ipv4Mapped .address)))) }}
   {{- if not $validIp }}
     {{- fail "networkPolicy.storageEgress address must be an exact IP address without CIDR prefix" }}
   {{- end }}

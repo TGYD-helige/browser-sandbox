@@ -45,11 +45,11 @@ const profileKey = (profileId: string) =>
   createHash("sha256").update(profileId).digest("hex");
 const schema = "browser-sandbox.profile-store/v1";
 const invalid = () => Error("browser_profile_store_invalid");
-function validArchive(archive) {
+function validArchive(archive, allowEmptyVersion = false) {
   return (
     archive?.schema === "browser-sandbox.profile/v1" &&
     typeof archive.browserVersion === "string" &&
-    archive.browserVersion.length > 0 &&
+    (allowEmptyVersion || archive.browserVersion.length > 0) &&
     archive.browserVersion.length < 256 &&
     hex(archive.iv, 24) &&
     hex(archive.tag, 32) &&
@@ -132,7 +132,7 @@ export async function createProfileStore({
         !record ||
         !validProfileId(record.profileId) ||
         profileKey(record.profileId) !== id ||
-        !validArchive(record.archive) ||
+        !validArchive(record.archive, true) ||
         !hex(record.key, 64) ||
         !Number.isSafeInteger(record.lastUsed) ||
         record.lastUsed < 0
