@@ -2109,7 +2109,8 @@ test("executions finalize, finish, and stop settle pending startup before evalua
   assert.equal(h1.counts().commitCalls, 1);
   assert.equal(h1.counts().releaseCalls, 1);
 
-  // 2. Bare finish during pending launch that succeeds must reject without releasing the Profile.
+  // 2. Bare finish during pending launch that succeeds must reject without releasing the Profile,
+  // and quiesce must remain rejected while finalizing.
   const h2 = await makeHarness();
   defer(() => h2.executions.stop().catch(() => {}));
   const p2 = await h2.startPending("p-settle-finish", 100102);
@@ -2125,6 +2126,13 @@ test("executions finalize, finish, and stop settle pending startup before evalua
     h2.executions.get(p2.executionId),
     "unconfirmed entry must remain retained",
   );
+  await assert.rejects(
+    h2.executions.dispatch(
+      { op: "quiesce", executionId: p2.executionId },
+      AbortSignal.timeout(5000),
+    ),
+    /browser_profile_finalizing/,
+  );
 
   // 3. stop() during pending launch that succeeds must fail save_unconfirmed and abandon instead of releasing.
   const h3 = await makeHarness();
@@ -2137,6 +2145,254 @@ test("executions finalize, finish, and stop settle pending startup before evalua
   await p3.startPromise;
   assert.equal(h3.counts().releaseCalls, 0);
   assert.equal(h3.counts().abandonCalls, 1);
+
+  // 4. Pending launch already moved into entry.closing by retire() must still be settled by finalize,
+  // profile_finalize, finish, and stop() before evaluating profileUsed.
+  const h4 = await makeHarness();
+  defer(() => h4.executions.stop().catch(() => {}));
+  const p4 = await h4.startPending("p-retire-finalize", 100104);
+  h4.executions.retire(p4.entry);
+  assert.equal(p4.entry.starting, null);
+  const retiredFin = h4.executions.dispatch(
+    { op: "finalize", executionId: p4.executionId },
+    AbortSignal.timeout(5000),
+  );
+  h4.releaseLaunch();
+  assert.equal((await retiredFin).stopped, true);
+  await p4.startPromise;
+  assert.equal(h4.counts().saveCalls, 1);
+  assert.equal(h4.counts().commitCalls, 1);
+  assert.equal(h4.counts().releaseCalls, 1);
+
+  const h5 = await makeHarness();
+  defer(() => h5.executions.stop().catch(() => {}));
+  const p5 = await h5.startPending("p-retire-finish", 100105);
+  h5.executions.retire(p5.entry);
+  assert.equal(p5.entry.starting, null);
+  const retiredBareFinish = h5.executions.dispatch(
+    { op: "finish", executionId: p5.executionId },
+    AbortSignal.timeout(5000),
+  );
+  h5.releaseLaunch();
+  await assert.rejects(retiredBareFinish, /browser_profile_save_unconfirmed/);
+  await p5.startPromise;
+  assert.equal(h5.counts().releaseCalls, 0);
+
+  const h6 = await makeHarness();
+  const p6 = await h6.startPending("p-retire-stop", 100106);
+  h6.executions.retire(p6.entry);
+  assert.equal(p6.entry.starting, null);
+  const retiredStop = h6.executions.stop();
+  h6.releaseLaunch();
+  await assert.rejects(retiredStop, (err) =>
+    err.errors?.some((inner) => inner?.message === "browser_profile_save_unconfirmed"),
+  );
+  await p6.startPromise;
+  assert.equal(h6.counts().releaseCalls, 0);
+  assert.equal(h6.counts().abandonCalls, 1);
+
+  // 5. Failed/cancelled retired launch preserves no-save behavior and releases cleanly.
+  const failStarted = Promise.withResolvers();
+  const failGate = Promise.withResolvers();
+  let failSaves = 0;
+  let failReleases = 0;
+  const h7 = await createExecutions({
+    dataRoot: await fs.mkdtemp(path.join(dataRoot, "run-fail-")),
+    maxBrowsers: 2,
+    startupTimeoutMs: 5000,
+    maxSessionMs: 60_000,
+    getPort: () => 42021,
+    profileStore: {
+      async acquire(profileId) {
+        const root = path.join(dataRoot, "profiles", profileId);
+        const profileDir = path.join(root, "profile");
+        await fs.mkdir(profileDir, { recursive: true });
+        return {
+          root,
+          profileDir,
+          async release() {
+            failReleases++;
+          },
+          async destroy() {},
+          async abandon() {},
+        };
+      },
+      async prepare() {},
+      async cleanup() {},
+    },
+    profileArchive: {
+      async restore(entry) {
+        await fs.mkdir(entry.profileDir, { recursive: true });
+        entry.profileRestored = true;
+        entry.profileVersion = "Google Chrome 146.0.7680.177";
+        return { mode: "fresh" };
+      },
+      async save() {
+        failSaves++;
+        return { used: true, archive: { sha256: archiveSha, byteSize: 128 } };
+      },
+    },
+    launch: async () => {
+      failStarted.resolve();
+      await failGate.promise;
+      throw Error("browser_launch_cancelled");
+    },
+  });
+  defer(() => h7.stop().catch(() => {}));
+  const execFail = randomUUID();
+  const regFail = await h7.dispatch(
+    {
+      op: "register",
+      executionId: execFail,
+      profileId: "p-retire-fail",
+      storage: true,
+      executorUid: 100107,
+    },
+    AbortSignal.timeout(5000),
+  );
+  const entryFail = h7.resolve(new URL(regFail.wsEndpoint).pathname.split("/").at(-1));
+  entryFail.archiveChannels = new Set([
+    {
+      async request() {
+        return { seed: null };
+      },
+    },
+  ]);
+  const startFail = h7.ensureStarted(entryFail);
+  await failStarted.promise;
+  startFail.catch(() => {});
+  h7.retire(entryFail);
+  const finFail = h7.dispatch(
+    { op: "finalize", executionId: execFail },
+    AbortSignal.timeout(5000),
+  );
+  failGate.resolve();
+  assert.equal((await finFail).stopped, true);
+  assert.equal(failSaves, 0);
+  assert.equal(failReleases, 1);
+});
+
+test("restoreOrphan keeps fencePending and protocolUnverified when fence or worker_status fails", async (t) => {
+  const defer = lifoCleanup(t);
+  const execId = randomUUID();
+  const incId = randomUUID();
+  const records = new Map();
+  let fenceCalls = 0;
+  let statusCalls = 0;
+  let finalizeCalls = 0;
+  const ownership = {
+    journal: {
+      async read(id) {
+        return records.get(id);
+      },
+      async create(id, data) {
+        const rec = { executionId: id, revision: 1, data: structuredClone(data) };
+        records.set(id, rec);
+        return rec;
+      },
+      async update(id, revision, data) {
+        const rec = {
+          executionId: id,
+          revision: revision + 1,
+          data: structuredClone(data),
+        };
+        records.set(id, rec);
+        return rec;
+      },
+    },
+    active: () => [execId],
+    needsRelist: () => false,
+    epoch: () => 2,
+    owns: (id) => id === execId,
+    onLost() {},
+    findCapability: () => undefined,
+    async indexLegacy() {},
+    async assertOwned() {
+      return { epoch: 2, uid: "u2" };
+    },
+    async discardRegistration() {},
+    lookup: (id) =>
+      id === execId
+        ? { replica: "replica-a", origin: "http://127.0.0.1:8084", epoch: 2, uid: "u2" }
+        : undefined,
+    async resolve(id) {
+      return id === execId
+        ? { replica: "replica-a", origin: "http://127.0.0.1:8084", epoch: 2, uid: "u2" }
+        : undefined;
+    },
+    async acquireProfile() {},
+    async withUnleasedProfile(_profileId, work) {
+      return work();
+    },
+    async complete() {
+      return true;
+    },
+    async release() {},
+    async refresh() {
+      return [execId];
+    },
+    async watch() {},
+    async close() {},
+  };
+
+  const worker = {
+    id: "pod/orphan-fence-retry",
+    executionId: execId,
+    incarnation: incId,
+    origin: "http://127.0.0.1:9999",
+    closeChannel() {},
+    runtime: {
+      async request(req) {
+        if (req.op === "worker_status") {
+          statusCalls++;
+          return {
+            protocol: "browser-sandbox.worker/v2",
+            session: { state: "live", generation: "g1" },
+          };
+        }
+        if (req.op === "finalize") {
+          finalizeCalls++;
+          return { stopped: true, used: false };
+        }
+        return {};
+      },
+      async attachStorage() {
+        return { close() {} };
+      },
+      close() {},
+      setEpoch() {},
+      setAutomation() {},
+    },
+  };
+
+  const controller = await createController({
+    port: 0,
+    ownership,
+    backend: {
+      preserveWorkersOnShutdown: false,
+      create: async () => {
+        throw Error("unused");
+      },
+      list: async () => [worker],
+      fence: async () => {
+        fenceCalls++;
+        if (fenceCalls === 1) throw Error("browser_kubernetes_unavailable");
+      },
+      remove: async () => {},
+    },
+  });
+  defer(() => controller.stop({ finalize: true }));
+  assert.equal(fenceCalls, 1);
+  assert.equal(statusCalls, 0);
+  assert.equal(controller.bindings.get(execId)?.fencePending, true);
+  assert.equal(controller.bindings.get(execId)?.protocolUnverified, true);
+
+  // Explicit finalize must retry fence AND verify protocol before finalizing the orphan.
+  const fin = await controller.command({ op: "finalize", executionId: execId });
+  assert.equal(fin.stopped, true);
+  assert.equal(fenceCalls, 2);
+  assert.equal(statusCalls, 1);
+  assert.equal(finalizeCalls, 1);
 });
 
 test("createKubernetesClient retries once with refreshed tokenFile after cached-token 401", async (t) => {

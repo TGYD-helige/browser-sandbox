@@ -141,7 +141,8 @@ export function createKubernetesClient(options: KubernetesAccess) {
             });
             response.on("error", () => reject(kubernetesUnavailable()));
             response.on("end", () => {
-              if (response.statusCode === 401) cachedToken = undefined;
+              if (response.statusCode === 401 && cachedToken?.value === token)
+                cachedToken = undefined;
               if (response.statusCode < 200 || response.statusCode >= 300) {
                 let quotaExceeded = false;
                 if (response.statusCode === 403) {

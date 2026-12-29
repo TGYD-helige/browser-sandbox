@@ -515,7 +515,7 @@ export async function createExecutions({
       if (
         entry.profileId &&
         entry.storageRequired &&
-        (entry.profileUsed || entry.starting)
+        (entry.profileUsed || entry.starting || entry.closing)
       ) {
         entry.finalizing = true;
         await close(entry, false);
@@ -541,7 +541,10 @@ export async function createExecutions({
         fail("browser_host_authority_required");
       const entry = executions.get(request.executionId);
       if (!entry) return { status: "absent" };
-      if (!entry.storageRequired || (!entry.profileUsed && !entry.starting))
+      if (
+        !entry.storageRequired ||
+        (!entry.profileUsed && !entry.starting && !entry.closing)
+      )
         return { used: false };
       entry.finalizing = true;
       await close(entry, false);
@@ -593,7 +596,7 @@ export async function createExecutions({
     if (
       request.op === "finish" &&
       entry?.storageRequired &&
-      entry.starting &&
+      (entry.starting || entry.closing) &&
       !entry.profileUsed
     ) {
       entry.finalizing = true;
@@ -610,6 +613,8 @@ export async function createExecutions({
       fail("browser_profile_save_unconfirmed");
     if (request.op === "quiesce" && entry?.finishRequested)
       fail("browser_execution_revoked");
+    if (request.op === "quiesce" && entry?.finalizing)
+      fail("browser_profile_finalizing");
     if (request.op === "finish") {
       if (revoked.size < MAX_REVOKED_EXECUTIONS) revoked.add(request.executionId);
       // At capacity, a failed cleanup still needs a permanent fence on its live entry.
@@ -620,6 +625,7 @@ export async function createExecutions({
       if (request.op === "finish") executions.delete(request.executionId);
       else {
         if (entry.finishRequested) fail("browser_execution_revoked");
+        if (entry.finalizing) fail("browser_profile_finalizing");
         entry.starting = null;
         entry.revoked = false;
         entry.lifetime = new AbortController();
@@ -904,7 +910,10 @@ export async function createExecutions({
       const cleanup = await Promise.allSettled(
         [...executions.values()].map(async (entry) => {
           try {
-            if (entry.storageRequired && (entry.profileUsed || entry.starting)) {
+            if (
+              entry.storageRequired &&
+              (entry.profileUsed || entry.starting || entry.closing)
+            ) {
               entry.finalizing = true;
               await close(entry, false);
               if (entry.profileUsed) fail("browser_profile_save_unconfirmed");

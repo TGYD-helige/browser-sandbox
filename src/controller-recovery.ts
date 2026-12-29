@@ -210,6 +210,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
   ) {
     try {
       const status = await readWorkerStatus(worker, signal);
+      if (typeof status.protocol === "string") binding.workerProtocol = status.protocol;
       if (!supportedProtocol(status.protocol)) {
         binding.recoveryError = binding.statusError =
           "browser_worker_protocol_unsupported";
@@ -661,6 +662,10 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
         ? { stopped: true, used: false }
         : undefined,
       reclaimReason: "orphan",
+      fencePending:
+        ownership && !worker.infrastructureOnly && !worker.stopped ? true : undefined,
+      protocolUnverified:
+        !worker.infrastructureOnly && !worker.stopped ? true : undefined,
       revision,
       life: new AbortController(),
       revoked: true,
@@ -677,20 +682,18 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       }
     }
     if (binding.recoveryError) {
-      if (!worker.infrastructureOnly && !worker.stopped) {
-        if (ownership) binding.fencePending = true;
-        binding.protocolUnverified = true;
-      }
       await persist(binding);
       return;
     }
     try {
-      if (ownership && !worker.infrastructureOnly && !worker.stopped)
+      if (ownership && !worker.infrastructureOnly && !worker.stopped) {
         await backend.fence?.(
           worker,
           ownership.epoch(worker.executionId),
           AbortSignal.timeout(15000),
         );
+        binding.fencePending = false;
+      }
       if (worker.infrastructureOnly || worker.stopped) {
         await persist(binding);
         return;
@@ -700,6 +703,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       if (typeof status.protocol === "string") binding.workerProtocol = status.protocol;
       if (!supportedProtocol(status.protocol))
         throw Error("browser_worker_protocol_unsupported");
+      binding.protocolUnverified = false;
       binding.phase = "finalizing";
     } catch (error) {
       binding.recoveryError = errorCode(error);
