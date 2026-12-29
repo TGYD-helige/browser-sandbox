@@ -2001,14 +2001,17 @@ export async function createController(options: ControllerOptions) {
       decodeStrings: false,
       highWaterMark: 1,
     });
-    // Drop late CDP writes once upstream enters CLOSING so ws delivers the worker's close frame instead of erroring.
-    const cdpRequests = !auth
-      ? new Transform({
+    // Write CDP frames directly so late burst writes during upstream CLOSING never trigger ws stream destroy/terminate before upstream's close frame arrives.
+    const cdpUpstream = !auth
+      ? new Writable({
           objectMode: true,
           highWaterMark: 1,
-          transform(message, _encoding, done) {
+          write(message, _encoding, done) {
             if (upstream.readyState !== WebSocket.OPEN) return done();
-            done(null, message);
+            upstream.send(message, (error) => {
+              if (!error || upstream.readyState !== WebSocket.OPEN) return done();
+              done(error);
+            });
           },
         })
       : undefined;
@@ -2152,10 +2155,9 @@ export async function createController(options: ControllerOptions) {
       grant.connections.delete(connection);
       downstream.unpipe();
       incoming.unpipe();
-      cdpRequests?.unpipe();
       viewerRequests?.unpipe();
       incoming.destroy();
-      cdpRequests?.destroy();
+      cdpUpstream?.destroy();
       viewerRequests?.destroy();
       workerReplies?.destroy();
       upstream.terminate();
@@ -2187,7 +2189,7 @@ export async function createController(options: ControllerOptions) {
     const abort = () => close();
     downstream.on("error", abort);
     incoming.on("error", abort);
-    cdpRequests?.on("error", abort);
+    cdpUpstream?.on("error", abort);
     viewerRequests?.on("error", abort);
     workerReplies?.on("error", abort);
     client.once("close", abort);
@@ -2220,7 +2222,7 @@ export async function createController(options: ControllerOptions) {
           });
           upstream.send(JSON.stringify(auth));
         } else {
-          downstream.pipe(cdpRequests, { end: false }).pipe(incoming, { end: false });
+          downstream.pipe(cdpUpstream, { end: false });
           incoming.pipe(downstream, { end: false });
           reportCdp();
         }

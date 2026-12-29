@@ -316,6 +316,89 @@ test("controller forwards 1011 close reason if worker closes before generation c
   await controller.command({ op: "finalize", executionId });
 });
 
+test("controller preserves 1011 close reason during a burst of buffered CDP writes", async (t) => {
+  const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(upstream, "listening");
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        for (const socket of upstream.clients) socket.terminate();
+        upstream.close(resolve);
+      }),
+  );
+  upstream.on("connection", (socket) => {
+    socket.once("message", () => {
+      socket.close(1011, "browser_profile_restore_incompatible");
+    });
+  });
+  const origin = `http://127.0.0.1:${upstream.address().port}`;
+  const executionId = randomUUID();
+  const events = [];
+  const connected = Promise.withResolvers();
+  const controller = await createController({
+    port: 0,
+    onConnectionEvent: (event) => {
+      events.push(event);
+      if (event.type === "cdp-connection" && !event.error) connected.resolve();
+    },
+    backend: {
+      create: async (placement) => ({
+        ...placement,
+        id: "burst-close",
+        origin,
+        runtime: {
+          async request(request) {
+            if (request.op === "register")
+              return {
+                cdpUrl: `${origin.replace("http:", "ws:")}/execution/${"a".repeat(64)}`,
+                viewerToken: "b".repeat(64),
+              };
+            if (request.op === "worker_status")
+              return {
+                protocol: "browser-sandbox.worker/v2",
+                session: { state: "unused", generation: null, connectedClients: 0 },
+                takeover: "automation",
+                pendingAuth: 0,
+                controlPending: false,
+              };
+            return { stopped: true };
+          },
+        },
+      }),
+      remove: async () => {},
+    },
+  });
+  t.after(() => controller.stop());
+  const { wsEndpoint } = await controller.command({ op: "register", executionId });
+  const client = new WebSocket(wsEndpoint);
+  client.on("error", () => {});
+  t.after(() => client.terminate());
+  await Promise.all([once(client, "open"), connected.promise]);
+  const started = performance.now();
+  const payload = "x".repeat(4096);
+  for (let i = 1; i <= 64; i++) {
+    if (client.readyState !== WebSocket.OPEN) break;
+    client.send(
+      JSON.stringify({ id: i, method: "Browser.getVersion", params: { payload } }),
+    );
+  }
+  const [code, reason] = await once(client, "close", {
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(code, 1011);
+  assert.equal(String(reason), "browser_profile_restore_incompatible");
+  assert(performance.now() - started < 500);
+  assert.ok(
+    events.find(
+      (entry) =>
+        entry.type === "cdp-close" &&
+        entry.closeCode === 1011 &&
+        entry.error === "browser_profile_restore_incompatible",
+    ),
+  );
+  await controller.command({ op: "finalize", executionId });
+});
+
 test("executions logs browser_profile_restored and warns when cookies_only_fallback has no cookies.json", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "mw-log-"));
   t.after(() => rm(root, { recursive: true, force: true }));

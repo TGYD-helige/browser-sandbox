@@ -33,6 +33,7 @@ run_phase() {
   local engine="$1"
   local phase="$2"
   local expected_mode="${3:-}"
+  local expected_cookies="${4:-}"
   container_id="$(docker run -d -e BROWSER_ENGINE="$engine" --init --cap-drop ALL \
     --sysctl net.ipv4.ip_local_reserved_ports=3001,42000-42999 \
     --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
@@ -49,7 +50,7 @@ run_phase() {
   docker exec "$container_id" node /cross-engine-step.mjs "$phase" /cross-engine-store
   if [[ -n "$expected_mode" ]]; then
     docker logs "$container_id" 2>&1 | node --input-type=module -e '
-      const expected = process.argv[1];
+      const [expectedMode, expectedCookies] = process.argv.slice(1);
       let input = "";
       for await (const chunk of process.stdin) {
         input += chunk;
@@ -58,22 +59,27 @@ run_phase() {
       const found = input.split("\n").some((line) => {
         try {
           const parsed = JSON.parse(line);
-          return parsed.event === "browser_profile_restored" && parsed.mode === expected;
+          if (parsed.event !== "browser_profile_restored" || parsed.mode !== expectedMode)
+            return false;
+          if (expectedCookies !== "" && String(parsed.cookiesExtracted) !== expectedCookies)
+            return false;
+          return true;
         } catch {
           return false;
         }
       });
       if (!found) {
-        console.error(`Missing browser_profile_restored log with mode=${expected}`);
+        console.error(`Missing browser_profile_restored log with mode=${expectedMode} cookiesExtracted=${expectedCookies || "any"}`);
         process.exit(1);
       }
-    ' "$expected_mode"
+    ' "$expected_mode" "$expected_cookies"
   fi
   docker rm -f "$container_id" >/dev/null
   container_id=""
 }
 
 run_phase cloakbrowser seed
-run_phase chromium upgrade migrated
-run_phase cloakbrowser downgrade cookies_only_fallback
-echo "Cross-engine profile migration (cloakbrowser -> chromium -> cloakbrowser) passed"
+run_phase chromium upgrade-native migrated false
+run_phase chromium upgrade migrated true
+run_phase cloakbrowser downgrade cookies_only_fallback true
+echo "Cross-engine profile migration (cloakbrowser -> chromium native + journal -> cloakbrowser) passed"
