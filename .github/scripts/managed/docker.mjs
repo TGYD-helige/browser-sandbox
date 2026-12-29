@@ -398,11 +398,12 @@ try {
   );
   await profilePhase("interrupt-finish", interrupted.executionId);
   assert.equal(await docker("exec", controller, "node", "-e", digestCode), confirmed);
-  // Simulate loss of this test-owned failed worker; the confirmed archive is the recovery source.
+  // Stop the controller before deleting the failed worker so background reconcile
+  // cannot race network removal before simulating post-crash recovery.
+  await docker("kill", "--signal=KILL", controller);
   await docker("rm", "-f", "-v", interruptedId);
   await docker("network", "disconnect", "-f", interruptedNetwork, controller);
   await docker("network", "rm", interruptedNetwork);
-  await docker("kill", "--signal=KILL", controller);
   await docker("start", controller);
   const recoveryDeadline = Date.now() + 30000;
   while (true) {
