@@ -7,6 +7,7 @@ import {
   isOwnershipChange,
   retryableProfileRecovery,
   validateControllerRecord,
+  validWorkerProtocol,
 } from "./controller-persistence.js";
 import { WorkerCleanupFailure } from "./lifecycle-errors.js";
 import { validProfileId } from "./local-profiles.js";
@@ -210,7 +211,8 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
   ) {
     try {
       const status = await readWorkerStatus(worker, signal);
-      if (typeof status.protocol === "string") binding.workerProtocol = status.protocol;
+      if (validWorkerProtocol(status.protocol))
+        binding.workerProtocol = status.protocol;
       if (!supportedProtocol(status.protocol)) {
         binding.recoveryError = binding.statusError =
           "browser_worker_protocol_unsupported";
@@ -700,7 +702,8 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       }
       await attachWorkerStorage(binding);
       const status = await readWorkerStatus(worker);
-      if (typeof status.protocol === "string") binding.workerProtocol = status.protocol;
+      if (validWorkerProtocol(status.protocol))
+        binding.workerProtocol = status.protocol;
       if (!supportedProtocol(status.protocol))
         throw Error("browser_worker_protocol_unsupported");
       binding.protocolUnverified = false;

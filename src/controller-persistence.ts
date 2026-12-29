@@ -146,16 +146,19 @@ export function validConfirmedCommit(commit: any, incarnation: string) {
   );
 }
 
+export function validWorkerProtocol(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^browser-sandbox\.worker\/v[1-9][0-9]{0,3}$/.test(value)
+  );
+}
+
 export function validateControllerRecord(data: any) {
   const invalid = () => {
     throw Error("browser_execution_journal_corrupt");
   };
   if (!data || typeof data !== "object" || Array.isArray(data)) invalid();
-  if (
-    data.workerProtocol !== undefined &&
-    (typeof data.workerProtocol !== "string" ||
-      !/^browser-sandbox\.worker\/v[1-9][0-9]{0,3}$/.test(data.workerProtocol))
-  )
+  if (data.workerProtocol !== undefined && !validWorkerProtocol(data.workerProtocol))
     invalid();
   if (
     data.recoveryError !== undefined &&

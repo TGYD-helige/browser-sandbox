@@ -170,6 +170,7 @@ export async function createExecutions({
         executions.get(executionId) !== entry
       )
         fail("browser_execution_revoked");
+      if (entry.finalizing) fail("browser_profile_finalizing");
       entry.revoked = false;
       entry.lifetime = new AbortController();
     }

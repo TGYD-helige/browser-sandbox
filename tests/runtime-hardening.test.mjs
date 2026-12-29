@@ -14,7 +14,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { createAuthRequests } from "../dist/auth-requests.js";
 import { createAutomationControl } from "../dist/automation-control.js";
 import { attachCdpProxy } from "../dist/cdp-proxy.js";
-import { createController } from "../dist/controller.js";
+import { createController, validateControllerRecord } from "../dist/controller.js";
 import { createGrantRegistry } from "../dist/controller-grants.js";
 import { createDockerBackend } from "../dist/docker-backend.js";
 import { createExecutions } from "../dist/executions.js";
@@ -2262,11 +2262,30 @@ test("executions finalize, finish, and stop settle pending startup before evalua
   await failStarted.promise;
   startFail.catch(() => {});
   h7.retire(entryFail);
-  const finFail = h7.dispatch(
+  entryFail.revoked = true;
+  const reregisterWhileRetiring = h7.command(
+    {
+      op: "register",
+      executionId: execFail,
+      profileId: "p-retire-fail",
+      storage: true,
+      executorUid: 100107,
+    },
+    true,
+    false,
+    AbortSignal.timeout(5000),
+  );
+  const finFail = h7.command(
     { op: "finalize", executionId: execFail },
+    true,
+    false,
     AbortSignal.timeout(5000),
   );
   failGate.resolve();
+  await assert.rejects(
+    reregisterWhileRetiring,
+    /browser_profile_finalizing|browser_execution_revoked/,
+  );
   assert.equal((await finFail).stopped, true);
   assert.equal(failSaves, 0);
   assert.equal(failReleases, 1);
@@ -2280,6 +2299,7 @@ test("restoreOrphan keeps fencePending and protocolUnverified when fence or work
   let fenceCalls = 0;
   let statusCalls = 0;
   let finalizeCalls = 0;
+  let advertisedProtocol = "custom/malformed";
   const ownership = {
     journal: {
       async read(id) {
@@ -2346,7 +2366,7 @@ test("restoreOrphan keeps fencePending and protocolUnverified when fence or work
         if (req.op === "worker_status") {
           statusCalls++;
           return {
-            protocol: "browser-sandbox.worker/v2",
+            protocol: advertisedProtocol,
             session: { state: "live", generation: "g1" },
           };
         }
@@ -2387,11 +2407,22 @@ test("restoreOrphan keeps fencePending and protocolUnverified when fence or work
   assert.equal(controller.bindings.get(execId)?.fencePending, true);
   assert.equal(controller.bindings.get(execId)?.protocolUnverified, true);
 
-  // Explicit finalize must retry fence AND verify protocol before finalizing the orphan.
-  const fin = await controller.command({ op: "finalize", executionId: execId });
-  assert.equal(fin.stopped, true);
+  // Malformed status.protocol must reject without poisoning the durable record.
+  await assert.rejects(
+    controller.command({ op: "finalize", executionId: execId }),
+    /browser_worker_protocol_unsupported/,
+  );
   assert.equal(fenceCalls, 2);
   assert.equal(statusCalls, 1);
+  assert.equal(finalizeCalls, 0);
+  assert.doesNotThrow(() => validateControllerRecord(records.get(execId).data));
+
+  // Once worker reports a supported protocol, explicit finalize succeeds cleanly.
+  advertisedProtocol = "browser-sandbox.worker/v2";
+  controller.bindings.get(execId).recoveryError = undefined;
+  const fin = await controller.command({ op: "finalize", executionId: execId });
+  assert.equal(fin.stopped, true);
+  assert.equal(statusCalls, 2);
   assert.equal(finalizeCalls, 1);
 });
 
