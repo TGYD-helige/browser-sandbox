@@ -300,14 +300,8 @@ export async function prepareBrowserAuth(
         if (new URL(current.url).origin !== request.origin)
           return "origin_changed" as const;
         if (current.loaderId !== frame.loaderId) return "page_changed" as const;
-        if (request.options) {
-          validateAuthSubmitResponse(request, response);
-          const selected = request.options.find(
-            (option) => option.id === response.selectedOption,
-          );
-          if (!selected) throw Error("browser_auth_response_invalid");
-        } else {
-          validateAuthSubmitResponse(request, response);
+        validateAuthSubmitResponse(request, response);
+        if (!request.options) {
           const values = response.values;
           const filled = await call(
             `function(spec, values, expectedOrigin) {

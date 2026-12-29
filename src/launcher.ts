@@ -376,16 +376,17 @@ export function createBrowserLauncher({
           const child = entry.child;
           if (child && child.exitCode === null && child.signalCode === null) {
             const exited = entry.exited.promise;
-            // Let graceful cookie checkpoint + native Browser.close complete before firing SIGKILL.
+            // Share one bounded graceful-exit deadline so cookies.save + flushNative cannot stack past pod grace.
+            const deadline = Date.now() + (sessionBoundary ? 25000 : 5000);
             if (entry.stopping) {
               await Promise.race([
                 entry.stopping.catch(() => {}),
-                waitForExit(exited, sessionBoundary ? 25000 : 10000),
+                waitForExit(exited, Math.max(1, deadline - Date.now())),
               ]);
             }
             if (child.exitCode === null && child.signalCode === null) {
-              // Browserless owns normal shutdown; retain the existing bounded process-exit fallback.
-              await waitForExit(exited, sessionBoundary ? 15000 : 5000);
+              const remaining = deadline - Date.now();
+              if (remaining > 0) await waitForExit(exited, remaining);
             }
             if (child.exitCode === null && child.signalCode === null) {
               entry.forcedStop = true;
@@ -417,6 +418,7 @@ export function createBrowserLauncher({
                       ? "forced_kill"
                       : (child?.signalCode?.toLowerCase() ?? "nonzero_exit")),
                 ),
+                { nativeFlushUnconfirmed: true },
               );
           } catch (error) {
             if (displayCloseError) throw displayCloseError;

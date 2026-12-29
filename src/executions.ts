@@ -27,6 +27,7 @@ import { Takeover } from "./takeover.js";
 import { BrowserViewport } from "./viewport.js";
 import { logWorkerLifecycle } from "./worker-lifecycle.js";
 import { WORKER_PROTOCOL, type WorkerStatus, workerIdle } from "./worker-protocol.js";
+import { closeWithTeardown } from "./ws-upgrade.js";
 
 interface BrowserHandle {
   endpoint: string;
@@ -39,7 +40,7 @@ interface BrowserHandle {
 export interface ExecutionPeer {
   client: WebSocket;
   upstream: WebSocket | null;
-  inflight: Map<number, number> | Set<number>;
+  inflight: Map<number, number>;
   starting?: Promise<BrowserHandle>;
   cleanup(): void;
 }
@@ -284,9 +285,10 @@ export async function createExecutions({
     // of the proof needed by a new launch or capacity reclamation.
     entry.reusable = entry.closing.catch((error) => {
       if (!(error instanceof VerifiedBrowserCheckpointFailure)) throw error;
-      // An unclean Chrome exit may have consumed cookies.json before SQLite flushed;
-      // force a clean remote restore before any replacement generation can run.
-      if (entry.profileId && entry.storageRequired) entry.profileRestored = false;
+      // An unclean Chrome exit may have left native Profile databases unflushed;
+      // force a clean remote restore only when native shutdown was not confirmed.
+      if (error.nativeFlushUnconfirmed && entry.profileId && entry.storageRequired)
+        entry.profileRestored = false;
     });
     entry.reusable.catch(() => {});
     for (const pair of entry.peers) if (pair.starting === starting) pair.cleanup();
@@ -771,6 +773,13 @@ export async function createExecutions({
               error instanceof BrowserCleanupUnconfirmed ||
               error instanceof VerifiedBrowserCheckpointFailure
             ) {
+              if (
+                error instanceof VerifiedBrowserCheckpointFailure &&
+                error.nativeFlushUnconfirmed &&
+                entry.profileId &&
+                entry.storageRequired
+              )
+                entry.profileRestored = false;
               // The initial handshake can fail before a browser handle/watch is
               // installed. Preserve its checkpoint failure just like retirement.
               entry.closing = Promise.reject(error);
@@ -789,7 +798,7 @@ export async function createExecutions({
         abort.abort();
         for (const peer of entry.peers)
           if (peer.starting === starting)
-            peer.client.close(1011, "browser_profile_startup_timeout");
+            closeWithTeardown(peer.client, 1011, "browser_profile_startup_timeout");
       }, startupTimeoutMs);
       starting.then(
         () => clearTimeout(startupTimer),

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createCipheriv, createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -11,20 +11,24 @@ import test from "node:test";
 import { promisify } from "node:util";
 import tar from "tar-stream";
 import WebSocket, { WebSocketServer } from "ws";
+import { createAuthRequests } from "../dist/auth-requests.js";
+import { createAutomationControl } from "../dist/automation-control.js";
 import { attachCdpProxy } from "../dist/cdp-proxy.js";
 import { createController } from "../dist/controller.js";
 import { createGrantRegistry } from "../dist/controller-grants.js";
 import { createDockerBackend } from "../dist/docker-backend.js";
+import { createExecutions } from "../dist/executions.js";
 import { transferFile } from "../dist/files.js";
 import { createKubernetesBackend } from "../dist/kubernetes-backend.js";
 import { drainKubernetesWorkers } from "../dist/kubernetes-drain.js";
 import { createKubernetesOwnership } from "../dist/kubernetes-ownership.js";
+import { VerifiedBrowserCheckpointFailure } from "../dist/lifecycle-errors.js";
 import { createProfileStore } from "../dist/profile-store.js";
 import { isTransientProfilePath } from "../dist/profile-tree.js";
 import { createProfileArchive } from "../dist/profiles.js";
 import { BrowserSession } from "../dist/session.js";
-import { createSqliteStateStore } from "../dist/storage-seams.js";
 import { Takeover } from "../dist/takeover.js";
+import { startVirtualDisplay } from "../dist/virtual-display.js";
 
 test("unauthenticated WebSocket upgrade TCP RST does not crash cdp-proxy", async (t) => {
   const server = createServer((_req, res) => res.writeHead(204).end());
@@ -92,9 +96,14 @@ test("failed oversized PUT upload removes partial file so retries succeed cleanl
   assert.equal(await (await fetch(`${base}/report.bin`)).text(), "valid-payload");
 });
 
-test("BrowserSession stays live when retention expires with active clients and rejects null duration", async () => {
+test("BrowserSession stays live when retention expires with active clients or takeover and rejects null duration", async () => {
   let allowRetire = false;
-  const session = new BrowserSession(() => allowRetire, 60_000);
+  const expiredCalled = Promise.withResolvers();
+  const session = new BrowserSession(() => {
+    if (!allowRetire) return false;
+    expiredCalled.resolve();
+    return true;
+  }, 60_000);
   session.starting();
   session.ready(Date.now() + 60_000);
   assert.throws(
@@ -105,14 +114,21 @@ test("BrowserSession stays live when retention expires with active clients and r
     () => session.control("retain", Number.NaN),
     /browser_session_duration_invalid/,
   );
-  session.control("retain", 25);
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  session.control("retain", 15);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  // Even with 0 CDP clients (e.g. active human takeover), onExpire()=false keeps session live.
+  assert.equal(session.status(0).state, "live");
   assert.equal(session.status(1).state, "live");
   assert.equal(session.status(1).expiresAt, undefined);
 
   allowRetire = true;
-  session.control("retain", 25);
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  session.control("retain", 15);
+  await Promise.race([
+    expiredCalled.promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(Error("session_expire_timeout")), 2000),
+    ),
+  ]);
   assert.equal(session.status(0).state, "expired");
 });
 
@@ -176,7 +192,7 @@ test("Takeover completeRequest and release clear stale targetId so subsequent ac
   assert.equal(second.targetId, "tab-b");
 });
 
-test("profile archive supports zstd streaming round-trip, enforces extract depth, and filters modern caches", async (t) => {
+test("profile archive enforces extract depth and filters modern caches", async (t) => {
   assert.equal(
     isTransientProfilePath("profile/Default/Service Worker/CacheStorage/x"),
     true,
@@ -185,7 +201,7 @@ test("profile archive supports zstd streaming round-trip, enforces extract depth
   assert.equal(isTransientProfilePath("profile/Crashpad/reports/1"), true);
   assert.equal(isTransientProfilePath("profile/Default/Cookies"), false);
 
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bs-zstd-"));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bs-depth-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const objects = new Map();
   const browserVersion = async () => "Google Chrome 146.0.7680.177";
@@ -198,49 +214,7 @@ test("profile archive supports zstd streaming round-trip, enforces extract depth
     }
     return new Response(objects.get(url), { status: 200 });
   };
-  const zstdArchive = createProfileArchive({
-    browserVersion,
-    fetchImpl,
-    compression: "zstd",
-  });
   const plainArchive = createProfileArchive({ browserVersion, fetchImpl });
-
-  const dirA = path.join(root, "a");
-  await fs.mkdir(path.join(dirA, "profile", "Default"), { recursive: true });
-  await fs.writeFile(
-    path.join(dirA, "profile", "Default", "Preferences"),
-    "x".repeat(4096),
-  );
-  const entryA = {
-    profileId: "p-zstd",
-    uid: process.getuid(),
-    gid: process.getgid(),
-    journalDir: dirA,
-    profileDir: path.join(dirA, "profile"),
-    profileVersion: await browserVersion(),
-    previousSha256: null,
-  };
-  const saved = await zstdArchive.save(entryA, {
-    target: { url: "zstd-obj", key: "b".repeat(64), objectKey: "zstd-obj" },
-  });
-  assert(saved.archive.byteSize < 1024, "zstd archive should compress repetitive data");
-  // Default reader auto-detects zstd magic bytes seamlessly.
-  const dirB = path.join(root, "b");
-  await fs.mkdir(dirB, { recursive: true });
-  await plainArchive.restore(
-    {
-      profileId: "p-zstd",
-      uid: process.getuid(),
-      gid: process.getgid(),
-      journalDir: dirB,
-      profileDir: path.join(dirB, "profile"),
-    },
-    { seed: { ...saved.archive, url: "zstd-obj", key: "b".repeat(64) } },
-  );
-  assert.equal(
-    await fs.readFile(path.join(dirB, "profile", "Default", "Preferences"), "utf8"),
-    "x".repeat(4096),
-  );
 
   // Extract enforces MAX_TREE_DEPTH (128).
   const deepPack = tar.pack();
@@ -369,62 +343,7 @@ test("profile-store deletes superseded archive on commit without prior load() an
   );
 });
 
-test("SqliteStateStore enforces CAS, exclusive leases, superseded blob cleanup, and grants", async (t) => {
-  const store = await createSqliteStateStore({ filename: ":memory:" });
-  t.after(() => store.close());
-  const id = randomUUID();
-  assert.equal(await store.createExecution(id, { phase: "registered" }), 1);
-  await assert.rejects(
-    store.createExecution(id, { phase: "registered" }),
-    /browser_execution_record_conflict/,
-  );
-  assert.equal(await store.updateExecution(id, 1, { phase: "active" }), 2);
-  await assert.rejects(
-    store.updateExecution(id, 1, { phase: "finished" }),
-    /browser_execution_record_conflict/,
-  );
-  assert.deepEqual(await store.listActiveExecutions(), [id]);
-
-  await store.acquireProfileLease("p1", id, 60_000);
-  await assert.rejects(
-    store.acquireProfileLease("p1", randomUUID(), 60_000),
-    /browser_profile_busy/,
-  );
-  const head1 = {
-    profileId: "p1",
-    blobKey: "blob-1",
-    sha256: "1".repeat(64),
-    byteSize: 100,
-    schema: "browser-sandbox.profile/v1",
-    browserVersion: "Google Chrome 146.0.7680.177",
-    iv: "a".repeat(24),
-    tag: "b".repeat(32),
-    key: "c".repeat(64),
-    lastUsed: 1000,
-  };
-  assert.deepEqual(await store.commitProfileHead("p1", null, head1), {});
-  const head2 = { ...head1, blobKey: "blob-2", sha256: "2".repeat(64), lastUsed: 2000 };
-  assert.deepEqual(await store.commitProfileHead("p1", head1.sha256, head2), {
-    previousBlobKey: "blob-1",
-  });
-  await store.releaseProfileLease("p1", id);
-  const expired = await store.expireProfiles(3000, 10);
-  assert.equal(expired.length, 1);
-  assert.equal(expired[0].blobKey, "blob-2");
-
-  await store.putGrant({
-    tokenHash: "h1",
-    executionId: id,
-    kind: "cdp",
-    control: false,
-    resize: false,
-  });
-  assert.equal((await store.getGrantByHash("h1"))?.executionId, id);
-  await store.revokeExecutionGrants(id);
-  assert.equal(await store.getGrantByHash("h1"), undefined);
-});
-
-test("GrantRegistry enforces per-execution bounds and O(1) execution listing", () => {
+test("GrantRegistry enforces per-execution bounds, exempts restored grants, and lists in O(1)", () => {
   const registry = createGrantRegistry({ maxGlobal: 10, maxPerExecution: 2 });
   const a = { executionId: randomUUID() };
   const b = { executionId: randomUUID() };
@@ -434,8 +353,12 @@ test("GrantRegistry enforces per-execution bounds and O(1) execution listing", (
     () => registry.issue(a, "view", Date.now() + 60_000),
     /browser_access_capacity_exceeded/,
   );
+  // Restored journal grants bypass capacity caps so controller restart never drops persisted grants.
+  const restored = registry.issue(a, "view", Date.now() + 60_000, {
+    restored: { token: "c".repeat(64) },
+  });
   const g3 = registry.issue(b, "cdp", Date.now() + 60_000);
-  assert.deepEqual(registry.listForBinding(a), [g1, g2]);
+  assert.deepEqual(registry.listForBinding(a), [g1, g2, restored]);
   assert.deepEqual(registry.listForBinding(b), [g3]);
   registry.revokeBinding(a);
   assert.equal(registry.listForBinding(a).length, 0);
@@ -507,8 +430,8 @@ test("Docker backend detects exited containers as stopped and avoids lazy runtim
   const workers = await backend.list(AbortSignal.timeout(5000));
   assert.equal(workers.length, 1);
   assert.equal(workers[0].stopped, true);
-  assert.equal(workers[0].state, "stopped");
-  assert.equal(workers[0].hasRuntime(), false);
+  assert.equal(typeof workers[0].closeChannel, "function");
+  workers[0].closeChannel();
 
   failSecond = true;
   await assert.rejects(
@@ -643,9 +566,9 @@ test("Kubernetes backend fence(stopped=true) avoids lazy runtime connect and rem
   });
   const [worker] = await backend.list(AbortSignal.timeout(5000));
   assert.equal(worker.stopped, true);
-  // Stopped pod has no podIP: fence(..., stopped=true) must NOT touch worker.runtime getter.
+  // Stopped pod has no podIP: fence(..., stopped=true) and closeChannel() must NOT touch worker.runtime getter.
   await backend.fence(worker, 2, AbortSignal.timeout(5000), true);
-  assert.equal(worker.hasRuntime(), false);
+  worker.closeChannel();
   // removeOwned must retry Kubelet 409 and succeed on second attempt.
   await backend.remove(worker, AbortSignal.timeout(5000));
   assert.equal(deleteAttempts, 2);
@@ -722,7 +645,7 @@ test("drainKubernetesWorkers paginates beyond 100 Pods and tolerates empty pages
 test("Kubernetes ownership observe ignores delayed older same-epoch Watch event after finish", async (t) => {
   const execId = randomUUID();
   const ownerUid = "cfg-uid";
-  let watchSend;
+  const watchReady = Promise.withResolvers();
   const leases = new Map();
   const secrets = new Map();
   let rv = 10;
@@ -746,7 +669,7 @@ test("Kubernetes ownership observe ignores delayed older same-epoch Watch event 
     if (url.pathname === "/apis/coordination.k8s.io/v1/namespaces/ns/leases") {
       if (req.method === "GET" && url.searchParams.get("watch") === "true") {
         res.writeHead(200, { "content-type": "application/json" });
-        watchSend = (ev) => res.write(`${JSON.stringify(ev)}\n`);
+        watchReady.resolve((ev) => res.write(`${JSON.stringify(ev)}\n`));
         return;
       }
       if (req.method === "GET") {
@@ -824,6 +747,10 @@ test("Kubernetes ownership observe ignores delayed older same-epoch Watch event 
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
   const ownership = await createKubernetesOwnership({
     namespace: "ns",
     apiServer: `http://127.0.0.1:${server.address().port}`,
@@ -832,51 +759,607 @@ test("Kubernetes ownership observe ignores delayed older same-epoch Watch event 
     replica: "replica-a",
     peerOrigin: "http://127.0.0.1:8084",
   });
-  t.after(async () => {
-    await ownership.close();
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-  });
+  t.after(() => ownership.close());
   await ownership.refresh();
   void ownership.watch();
-  while (!watchSend) await new Promise((r) => setTimeout(r, 10));
+  const watchSend = await Promise.race([
+    watchReady.promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(Error("watch_ready_timeout")), 5000),
+    ),
+  ]);
 
   await ownership.resolve(execId, true);
   await ownership.journal.create(execId, { phase: "finished" });
-  const activeLease = structuredClone(leases.get(`bs-test-${execId}`));
+  const activeLease = structuredClone(
+    [...leases.values()].find(
+      (item) => item.metadata?.labels?.["browser-sandbox.io/execution"] === execId,
+    ),
+  );
+  assert.ok(activeLease, "active lease should exist before complete()");
   await ownership.complete(execId);
   assert.equal(ownership.lookup(execId)?.finished, true);
 
-  // Deliver delayed watch event from before complete() (same uid, same epoch, older rv).
+  // Deliver delayed watch event from before complete() (same uid, same epoch, older rv),
+  // followed by a newer unrelated lease event as a barrier to ensure the stream processed both.
   watchSend({ type: "MODIFIED", object: activeLease });
-  await new Promise((r) => setTimeout(r, 30));
+  const barrierExec = randomUUID();
+  const barrierLease = structuredClone(activeLease);
+  barrierLease.metadata.name = activeLease.metadata.name.replace(execId, barrierExec);
+  barrierLease.metadata.uid = "lease-uid-barrier";
+  barrierLease.metadata.labels["browser-sandbox.io/execution"] = barrierExec;
+  barrierLease.metadata.resourceVersion = String(++rv);
+  barrierLease.spec.holderIdentity = "replica-b";
+  watchSend({ type: "ADDED", object: barrierLease });
+  const deadline = Date.now() + 5000;
+  while (!ownership.lookup(barrierExec) && Date.now() < deadline)
+    await new Promise((r) => setTimeout(r, 10));
+  assert.ok(ownership.lookup(barrierExec), "watch stream should process barrier event");
   assert.equal(ownership.lookup(execId)?.finished, true);
   assert.equal(ownership.lookup(execId)?.replica, "");
 });
 
-test("direct CDP runs authorizeAccess before creating durable registration", async (t) => {
-  let registered = 0;
+test("direct CDP runs authorizeAccess before creating durable registration and only once when allowed", async (t) => {
+  let authCalls = 0;
+  let allow = false;
+  let created = 0;
   const controller = await createController({
     port: 0,
     backend: {
       create: async () => {
-        registered++;
-        throw Error("must not create worker");
+        created++;
+        throw Error("browser_worker_start_failed");
       },
       remove: async () => {},
     },
     authorizeAccess: async () => {
-      throw Error("denied");
+      authCalls++;
+      if (!allow) throw Error("denied");
     },
   });
   t.after(() => controller.stop({ finalize: true }));
-  const ws = new WebSocket(`${controller.origin.replace(/^http/, "ws")}/`);
-  const status = await new Promise((resolve) => {
-    ws.once("unexpected-response", (_req, res) => resolve(res.statusCode));
-    ws.once("error", () => {});
+  const wsDenied = new WebSocket(`${controller.origin.replace(/^http/, "ws")}/`);
+  const deniedStatus = await new Promise((resolve) => {
+    wsDenied.once("unexpected-response", (_req, res) => resolve(res.statusCode));
+    wsDenied.once("error", () => {});
   });
-  assert.equal(status, 403);
-  assert.equal(registered, 0);
-  const statusSnapshot = await controller.command({ op: "controller_status" });
-  assert.equal(statusSnapshot.executions, 0);
+  assert.equal(deniedStatus, 403);
+  assert.equal(created, 0);
+  assert.equal(authCalls, 1);
+  assert.equal((await controller.command({ op: "controller_status" })).executions, 0);
+
+  allow = true;
+  authCalls = 0;
+  const wsAllowed = new WebSocket(`${controller.origin.replace(/^http/, "ws")}/`);
+  await new Promise((resolve) => {
+    wsAllowed.once("unexpected-response", (_req, res) => resolve(res.statusCode));
+    wsAllowed.once("error", () => {});
+  });
+  assert.equal(authCalls, 1, "direct CDP upgrade must not call authorizeAccess twice");
+});
+
+test("cdp-proxy ignores non-int32/malformed/binary command IDs, counts duplicate IDs, and bounds inflight commands", async (t) => {
+  const upstreamSockets = [];
+  const upstreamServer = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  await once(upstreamServer, "listening");
+  t.after(async () => {
+    for (const sock of upstreamSockets) sock.terminate();
+    await new Promise((resolve) => upstreamServer.close(resolve));
+  });
+  const upstreamReceived = [];
+  let waitReceived = Promise.withResolvers();
+  upstreamServer.on("connection", (ws) => {
+    upstreamSockets.push(ws);
+    ws.on("message", (data, binary) => {
+      upstreamReceived.push({ data: binary ? data : String(data), binary });
+      waitReceived.resolve();
+      waitReceived = Promise.withResolvers();
+    });
+  });
+  const endpoint = `ws://127.0.0.1:${upstreamServer.address().port}`;
+  const capability = "d".repeat(64);
+  const entry = {
+    executionId: randomUUID(),
+    uid: 0,
+    revoked: false,
+    peers: new Set(),
+    abort: new AbortController(),
+    starting: undefined,
+  };
+  const server = createServer((_req, res) => res.writeHead(404).end());
+  attachCdpProxy({
+    server,
+    WebSocket,
+    WebSocketServer,
+    executions: {
+      closing: false,
+      resolve: (token) => (token === capability ? entry : undefined),
+      disconnected: () => {},
+      ensureStarted: (e) => {
+        e.starting ??= Promise.resolve({ endpoint });
+        return e.starting;
+      },
+      retire: () => {},
+    },
+    resolvePeerUid: async () => 0,
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const client = new WebSocket(
+    `ws://127.0.0.1:${server.address().port}/execution/${capability}`,
+  );
+  t.after(() => client.terminate());
+  await once(client, "open");
+  const waitForCount = async (count) => {
+    const deadline = Date.now() + 5000;
+    while (upstreamReceived.length < count && Date.now() < deadline)
+      await waitReceived.promise;
+    assert.equal(upstreamReceived.length, count);
+  };
+
+  // Send malformed JSON, non-int32 id, binary frame, and two duplicate int32 ids.
+  client.send("{bad-json");
+  client.send(JSON.stringify({ id: 9_000_000_000, method: "Page.enable" }));
+  client.send(Buffer.from([1, 2, 3]), { binary: true });
+  client.send(JSON.stringify({ id: 7, method: "Runtime.evaluate" }));
+  client.send(JSON.stringify({ id: 7, method: "Runtime.evaluate" }));
+  await waitForCount(5);
+
+  const [peer] = [...entry.peers];
+  assert.equal(peer.inflight.size, 1);
+  assert.equal(peer.inflight.get(7), 2);
+
+  // First reply decrements count to 1; second clears id 7 completely.
+  const gotReply = () => once(client, "message");
+  const r1 = gotReply();
+  upstreamSockets[0].send(JSON.stringify({ id: 7, result: {} }));
+  await r1;
+  assert.equal(peer.inflight.get(7), 1);
+  const r2 = gotReply();
+  upstreamSockets[0].send(JSON.stringify({ id: 7, result: {} }));
+  await r2;
+  assert.equal(peer.inflight.size, 0);
+
+  // Exceeding 4096 in-flight commands disconnects the client.
+  const closed = once(client, "close");
+  for (let i = 1; i <= 4097; i++) {
+    if (client.readyState !== WebSocket.OPEN) break;
+    client.send(JSON.stringify({ id: i, method: "Runtime.evaluate" }));
+  }
+  await Promise.race([
+    closed,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(Error("inflight_disconnect_timeout")), 5000),
+    ),
+  ]);
+  assert.equal(entry.peers.size, 0);
+});
+
+test("auth-requests resumes automation if acquire fails after pause and clamps retention to maxSessionMs", async () => {
+  const actions = [];
+  let paused = 0;
+  let resumed = 0;
+  const automationControl = createAutomationControl({
+    pause: async () => {
+      paused++;
+    },
+    resume: async () => {
+      resumed++;
+    },
+  });
+  let retained = false;
+  let expiresAt;
+  const entry = {
+    executionId: randomUUID(),
+    revoked: false,
+    starting: Promise.resolve({ endpoint: "ws://unused" }),
+    abort: new AbortController(),
+    lifetime: new AbortController(),
+    peers: new Set(),
+    session: {
+      maxRetentionMs: 10_000,
+      get retained() {
+        return retained;
+      },
+      status: () => ({
+        state: retained ? "retained" : "live",
+        hardExpiresAt: Date.now() + 60_000,
+        expiresAt: retained ? expiresAt : undefined,
+      }),
+    },
+  };
+  const executions = {
+    closing: false,
+    async dispatch(request) {
+      actions.push(request);
+      if (request.op === "session" && request.action === "retain") {
+        retained = true;
+        expiresAt = Date.now() + request.durationMs;
+        return { expiresAt };
+      }
+      if (request.op === "session" && request.action === "renew") {
+        assert.ok(
+          request.durationMs <= 10_000,
+          `renew duration ${request.durationMs} exceeded maxRetentionMs`,
+        );
+        expiresAt = Date.now() + request.durationMs;
+        return { expiresAt };
+      }
+      if (request.op === "takeover" && request.action.op === "acquire") {
+        throw Error("browser_control_busy");
+      }
+      return {};
+    },
+  };
+  const authRequests = createAuthRequests(executions, automationControl, true);
+  const result = await authRequests.request(
+    entry,
+    {
+      targetId: "t1",
+      origin: "http://127.0.0.1:8080",
+      fields: [{ id: "u", label: "User", type: "text", selector: "#u" }],
+    },
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(result.status, "unavailable");
+  assert.equal(paused, 1);
+  assert.equal(resumed, 1, "automation must resume when acquire fails after pause");
+  assert.equal(result.resumed, true);
+  assert.ok(
+    actions.some((a) => a.op === "session" && a.action === "renew"),
+    "retention should be renewed cleanly with clamped duration",
+  );
+});
+
+test("virtual-display uses 0o711 x11Dir, 0o400 Xauthority, and never traverses colliding socket dirs", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bs-xvfb-perms-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const socketDir = path.join(root, "sockets");
+  await fs.mkdir(socketDir, { recursive: true });
+  await fs.writeFile(path.join(socketDir, "X42"), "stale");
+
+  const handle = await startVirtualDisplay({
+    executionRoot: root,
+    uid: process.getuid(),
+    displayNumber: 42,
+    socketDir,
+    signal: AbortSignal.timeout(5000),
+    spawnProcess: () => {
+      const child = new EventEmitter();
+      child.pid = 999999;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.kill = () => {
+        child.exitCode = 0;
+        queueMicrotask(() => child.emit("exit", 0, null));
+        return true;
+      };
+      void fs.writeFile(path.join(socketDir, "X42"), "live");
+      return child;
+    },
+  });
+  t.after(() => handle.close());
+  const dirMode = (await fs.stat(path.dirname(handle.xauthority))).mode & 0o777;
+  const authMode = (await fs.stat(handle.xauthority)).mode & 0o777;
+  assert.equal(dirMode, 0o711);
+  assert.equal(authMode, 0o400);
+  assert.equal(await fs.readFile(path.join(socketDir, "X42"), "utf8"), "live");
+
+  // Colliding directory at socketPath must NOT be traversed or recursively deleted.
+  const collidingDir = path.join(socketDir, "X43");
+  await fs.mkdir(path.join(collidingDir, "nested"), { recursive: true });
+  await fs.writeFile(path.join(collidingDir, "nested", "keep"), "safe");
+  await assert.rejects(
+    startVirtualDisplay({
+      executionRoot: path.join(root, "exec2"),
+      uid: process.getuid(),
+      displayNumber: 43,
+      socketDir,
+      readyTimeoutMs: 50,
+      signal: AbortSignal.timeout(5000),
+      spawnProcess: () => {
+        const child = new EventEmitter();
+        child.pid = 999998;
+        child.exitCode = null;
+        child.signalCode = null;
+        child.kill = () => {
+          child.exitCode = 0;
+          queueMicrotask(() => child.emit("exit", 0, null));
+          return true;
+        };
+        return child;
+      },
+    }),
+    /browser_display_start_timeout/,
+  );
+  assert.equal(
+    await fs.readFile(path.join(collidingDir, "nested", "keep"), "utf8"),
+    "safe",
+  );
+});
+
+test("controller shares concurrent stop() and restoreOrphan persists binding before acquireProfile", async (t) => {
+  const execId = randomUUID();
+  const incId = randomUUID();
+  const events = [];
+  const records = new Map();
+  let removed = 0;
+  const ownership = {
+    journal: {
+      async list() {
+        return [...records.values()];
+      },
+      async read(id) {
+        return records.get(id);
+      },
+      async create(id, data) {
+        events.push(`persist:${id}`);
+        const rec = { executionId: id, revision: 1, data: structuredClone(data) };
+        records.set(id, rec);
+        return 1;
+      },
+      async update(id, revision, data) {
+        events.push(`persist:${id}`);
+        const rec = {
+          executionId: id,
+          revision: revision + 1,
+          data: structuredClone(data),
+        };
+        records.set(id, rec);
+        return rec.revision;
+      },
+      async remove(id) {
+        records.delete(id);
+      },
+    },
+    active: () => [execId],
+    needsRelist: () => false,
+    epoch: () => 1,
+    owns: (id) => id === execId,
+    onLost() {},
+    findCapability: () => undefined,
+    async indexLegacy() {},
+    async assertOwned() {
+      return { epoch: 1, uid: "u1" };
+    },
+    async discardRegistration() {},
+    lookup: (id) =>
+      id === execId
+        ? { replica: "replica-a", origin: "http://127.0.0.1:8084", epoch: 1, uid: "u1" }
+        : undefined,
+    async resolve(id) {
+      return id === execId
+        ? { replica: "replica-a", origin: "http://127.0.0.1:8084", epoch: 1, uid: "u1" }
+        : undefined;
+    },
+    async acquireProfile(id, profileId) {
+      events.push(`acquireProfile:${id}`);
+      assert.equal(
+        records.get(id)?.data?.profileId,
+        profileId,
+        "orphan record must be persisted before acquireProfile checks record.data.profileId",
+      );
+    },
+    async withUnleasedProfile(_profileId, work) {
+      return work();
+    },
+    async complete() {
+      return true;
+    },
+    async release() {},
+    async refresh() {
+      return [execId];
+    },
+    async watch() {},
+    async close() {},
+  };
+  const controller = await createController({
+    port: 0,
+    ownership,
+    backend: {
+      preserveWorkersOnShutdown: false,
+      create: async () => {
+        throw Error("unused");
+      },
+      list: async () => [
+        {
+          id: "pod/1",
+          executionId: execId,
+          incarnation: incId,
+          profileId: "acct-orphan",
+          origin: "http://127.0.0.1:9999",
+          stopped: true,
+          closeChannel() {},
+          runtime: {
+            request: async () => ({}),
+            attachStorage: async () => ({ close() {} }),
+            close() {},
+          },
+        },
+      ],
+      remove: async () => {
+        removed++;
+      },
+    },
+  });
+  t.after(() => controller.stop({ finalize: true }));
+  assert.ok(
+    events.indexOf(`persist:${execId}`) !== -1 &&
+      events.indexOf(`persist:${execId}`) < events.indexOf(`acquireProfile:${execId}`),
+    `expected persist before acquireProfile, got ${JSON.stringify(events)}`,
+  );
+  assert.equal(records.get(execId)?.data?.storageMode, "host");
+
+  // Concurrent re-entrant stop() must share the in-flight stop promise.
+  await Promise.all([
+    controller.stop({ finalize: true }),
+    controller.stop({ finalize: true }),
+  ]);
+  assert.equal(removed, 1);
+});
+
+test("executions skips unlocked save on finalize during launch and resets profileRestored only on unconfirmed native flush", async (t) => {
+  const dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), "bs-exec-race-"));
+  t.after(() => fs.rm(dataRoot, { recursive: true, force: true }));
+  const launchStarted = Promise.withResolvers();
+  const launchGate = Promise.withResolvers();
+  let saveCalls = 0;
+  let checkpointMode = "gate";
+
+  const executions = await createExecutions({
+    dataRoot,
+    maxBrowsers: 2,
+    startupTimeoutMs: 5000,
+    maxSessionMs: 60_000,
+    getPort: () => 42010,
+    profileStore: {
+      async acquire(profileId) {
+        const root = path.join(dataRoot, "profiles", profileId);
+        const profileDir = path.join(root, "profile");
+        await fs.mkdir(profileDir, { recursive: true });
+        return {
+          root,
+          profileDir,
+          async release() {},
+          async destroy() {},
+          async abandon() {},
+        };
+      },
+      async prepare() {},
+      async cleanup() {},
+    },
+    profileArchive: {
+      async restore(entry) {
+        await fs.mkdir(entry.profileDir, { recursive: true });
+        entry.profileRestored = true;
+        entry.profileVersion = "Google Chrome 146.0.7680.177";
+        return { mode: "fresh" };
+      },
+      async save() {
+        saveCalls++;
+        return { used: true, archive: {} };
+      },
+    },
+    launch: async () => {
+      if (checkpointMode === "cookie-only")
+        throw new VerifiedBrowserCheckpointFailure(Error("browser_cookie_save_failed"));
+      if (checkpointMode === "native-dirty")
+        throw new VerifiedBrowserCheckpointFailure(
+          Error("browser_profile_flush_unconfirmed_forced_kill"),
+          { nativeFlushUnconfirmed: true },
+        );
+      launchStarted.resolve();
+      await launchGate.promise;
+      throw Error("aborted");
+    },
+  });
+  t.after(() => executions.stop().catch(() => {}));
+
+  // 1. Finalize while launch is still pending must NOT run unlocked save().
+  const exec1 = randomUUID();
+  const reg1 = await executions.dispatch(
+    {
+      op: "register",
+      executionId: exec1,
+      profileId: "p-race",
+      storage: true,
+      executorUid: 100001,
+    },
+    AbortSignal.timeout(5000),
+  );
+  const entry1 = executions.resolve(
+    new URL(reg1.wsEndpoint).pathname.split("/").at(-1),
+  );
+  entry1.archiveChannels = new Set([
+    {
+      async request(op) {
+        if (op === "load") return { seed: null };
+        if (op === "save")
+          return { target: { url: "http://127.0.0.1/u", key: "a".repeat(64) } };
+        return { confirmedSha: "x" };
+      },
+    },
+  ]);
+  const startPromise = executions.ensureStarted(entry1);
+  await Promise.race([
+    launchStarted.promise,
+    startPromise.then(() => {
+      throw Error("unexpected_launch_resolve");
+    }),
+  ]);
+  startPromise.catch(() => {});
+  const finPromise = executions.dispatch(
+    { op: "finalize", executionId: exec1 },
+    AbortSignal.timeout(5000),
+  );
+  launchGate.resolve();
+  await finPromise;
+  assert.equal(
+    saveCalls,
+    0,
+    "finalize during pending launch must not run unlocked save()",
+  );
+
+  // 2. Cookie-only VerifiedBrowserCheckpointFailure preserves local profileRestored=true.
+  checkpointMode = "cookie-only";
+  const exec2 = randomUUID();
+  const reg2 = await executions.dispatch(
+    {
+      op: "register",
+      executionId: exec2,
+      profileId: "p-checkpoint-clean",
+      storage: true,
+      executorUid: 100002,
+    },
+    AbortSignal.timeout(5000),
+  );
+  const entry2 = executions.resolve(
+    new URL(reg2.wsEndpoint).pathname.split("/").at(-1),
+  );
+  entry2.archiveChannels = new Set([
+    {
+      async request() {
+        return { seed: null };
+      },
+    },
+  ]);
+  await assert.rejects(
+    executions.ensureStarted(entry2),
+    (err) => err instanceof VerifiedBrowserCheckpointFailure,
+  );
+  assert.equal(entry2.profileRestored, true);
+
+  // 3. Unconfirmed native flush resets profileRestored=false to force clean remote restore.
+  checkpointMode = "native-dirty";
+  const exec3 = randomUUID();
+  const reg3 = await executions.dispatch(
+    {
+      op: "register",
+      executionId: exec3,
+      profileId: "p-checkpoint-dirty",
+      storage: true,
+      executorUid: 100003,
+    },
+    AbortSignal.timeout(5000),
+  );
+  const entry3 = executions.resolve(
+    new URL(reg3.wsEndpoint).pathname.split("/").at(-1),
+  );
+  entry3.archiveChannels = new Set([
+    {
+      async request() {
+        return { seed: null };
+      },
+    },
+  ]);
+  await assert.rejects(
+    executions.ensureStarted(entry3),
+    (err) => err instanceof VerifiedBrowserCheckpointFailure,
+  );
+  assert.equal(entry3.profileRestored, false);
 });

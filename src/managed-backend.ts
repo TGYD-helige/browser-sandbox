@@ -12,8 +12,6 @@ export const WORKER_ENVIRONMENT = [
 ] as const;
 export const WORKER_UID = 100001;
 
-export type WorkerState = "running" | "stopped" | "infrastructure_only";
-
 /** Exact backend incarnation. Private addresses never leave the controller. */
 export interface ManagedWorker {
   id: string;
@@ -23,14 +21,10 @@ export interface ManagedWorker {
   profileId?: string;
   /** Controller epoch persisted on a shared-backend resource. */
   epoch?: number;
-  /** Explicit three-state lifecycle classification. */
-  state?: WorkerState;
   /** An owned cleanup resource with no surviving browser process or Profile disk. */
   infrastructureOnly?: boolean;
   /** The backend confirmed the worker process exited and cannot restart. */
   stopped?: true;
-  /** Returns true when a control channel has already been instantiated without triggering lazy connect. */
-  hasRuntime?(): boolean;
   /** Closes an already-instantiated control channel without opening a new one. */
   closeChannel?(): void;
   runtime: BrowserRuntime & {

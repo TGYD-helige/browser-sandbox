@@ -88,7 +88,10 @@ export function createGrantRegistry<TBinding extends { executionId: string }>({
       } = {},
     ): ControllerGrant<TBinding> {
       const existing = byExecution.get(binding.executionId);
-      if (byToken.size >= maxGlobal || (existing && existing.size >= maxPerExecution))
+      if (
+        byToken.size >= maxGlobal ||
+        (!restored && existing && existing.size >= maxPerExecution)
+      )
         throw Error("browser_access_capacity_exceeded");
       const token = restored?.token ?? randomBytes(32).toString("hex");
       const grant: ControllerGrant<TBinding> = {

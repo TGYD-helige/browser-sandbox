@@ -554,12 +554,11 @@ export async function createProfileStore({
       ) => Promise<void>,
     ) {
       if (!idleTtlMs) return 0;
-      const candidates = Object.values(profiles).filter(
-        (record) =>
-          !sessions.has(record.profileId) &&
-          !isLeased(record.profileId) &&
-          record.lastUsed + idleTtlMs <= now(),
-      );
+      const isExpired = (record: StoredProfile) =>
+        !sessions.has(record.profileId) &&
+        !isLeased(record.profileId) &&
+        record.lastUsed + idleTtlMs <= now();
+      const candidates = Object.values(profiles).filter(isExpired);
       if (!candidates.length) return 0;
       if (!whenUnleased) {
         const expiredKeys: string[] = [];
@@ -570,13 +569,7 @@ export async function createProfileStore({
           for (const record of candidates) {
             const id = profileKey(record.profileId),
               current = next[id];
-            if (
-              !current ||
-              sessions.has(record.profileId) ||
-              isLeased(record.profileId) ||
-              current.lastUsed + idleTtlMs > now()
-            )
-              continue;
+            if (!current || !isExpired(current)) continue;
             deleting.add(record.profileId);
             marked.push(record.profileId);
             delete next[id];
@@ -585,7 +578,14 @@ export async function createProfileStore({
           if (!expiredKeys.length) return;
           try {
             await publish(next, signal);
-            for (const objectKey of expiredKeys) await removeObject(objectKey);
+            let removeError: unknown;
+            for (const objectKey of expiredKeys)
+              try {
+                await removeObject(objectKey);
+              } catch (error) {
+                removeError ??= error;
+              }
+            if (removeError) throw removeError;
           } finally {
             for (const profileId of marked) deleting.delete(profileId);
           }
@@ -600,13 +600,7 @@ export async function createProfileStore({
             check(signal);
             const id = profileKey(record.profileId),
               current = profiles[id];
-            if (
-              !current ||
-              sessions.has(record.profileId) ||
-              isLeased(record.profileId) ||
-              current.lastUsed + idleTtlMs > now()
-            )
-              return;
+            if (!current || !isExpired(current)) return;
             deleting.add(record.profileId);
             try {
               const next = { ...profiles };

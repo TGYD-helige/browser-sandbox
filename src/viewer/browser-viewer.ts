@@ -154,6 +154,7 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
   };
   #events: AbortController;
   #refreshTimer: ReturnType<typeof setTimeout>;
+  #pendingFrameSequence: number | undefined;
   #queue: ViewerInput[] = [];
   #documentId: string;
   #lastStatus: string;
@@ -587,9 +588,7 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
     });
     socket.addEventListener("close", () => {
       if (socket !== this.#socket) return;
-      clearTimeout(this.#refreshTimer);
-      this.#elements.image.onload = null;
-      this.#elements.image.onerror = null;
+      this.#clearPendingFrame();
       this.#renderAuth(undefined);
       this.#connected = false;
       this.#human = false;
@@ -622,12 +621,22 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
         binding ? { targetId: binding.targetId, origin: binding.origin } : {},
       );
   }
-  disconnect() {
+  #ackPendingFrame() {
+    const sequence = this.#pendingFrameSequence;
+    this.#pendingFrameSequence = undefined;
+    if (sequence && this.#socket?.readyState === WebSocket.OPEN)
+      this.#socket.send(JSON.stringify({ type: "ack", sequence }));
+  }
+  #clearPendingFrame() {
     clearTimeout(this.#refreshTimer);
+    this.#ackPendingFrame();
     if (this.#elements) {
       this.#elements.image.onload = null;
       this.#elements.image.onerror = null;
     }
+  }
+  disconnect() {
+    this.#clearPendingFrame();
     this.#socket?.close();
     this.#socket = undefined;
     clearTimeout(this.#pending?.timer);
@@ -996,9 +1005,7 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
             ? "Waiting for the agent to use its browser. This view does not start it."
             : "Preparing the browser. This can take a moment.";
       if (["lost", "stopped", "expired"].includes(message.browser.state)) {
-        clearTimeout(this.#refreshTimer);
-        this.#elements.image.onload = null;
-        this.#elements.image.onerror = null;
+        this.#clearPendingFrame();
         this.#frame = undefined;
         this.#elements.image.hidden = true;
         this.#elements.empty.hidden = false;
@@ -1013,10 +1020,10 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
         ? this.#selectedTarget
         : (this.#targets[0]?.targetId ?? "");
       if (selected !== this.#selectedTarget) {
+        this.#clearPendingFrame();
         this.#frame = undefined;
         this.#queue = [];
         this.#inputBlocked = true;
-        this.#elements.image.onload = null;
         this.#selectedTarget = selected;
       }
       this.#elements.tabs.replaceChildren(
@@ -1046,11 +1053,10 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
         return;
       }
       const image = this.#elements.image;
+      this.#ackPendingFrame();
+      this.#pendingFrameSequence = message.sequence;
       image.onerror = () => {
-        if (message.sequence && this.#socket?.readyState === WebSocket.OPEN)
-          this.#socket.send(
-            JSON.stringify({ type: "ack", sequence: message.sequence }),
-          );
+        this.#ackPendingFrame();
       };
       image.onload = () => {
         if (
@@ -1076,10 +1082,7 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
           this.#elements.url.value =
             this.#targets.find((target) => target.targetId === this.#selectedTarget)
               ?.url ?? "";
-        if (message.sequence && this.#socket?.readyState === WebSocket.OPEN)
-          this.#socket.send(
-            JSON.stringify({ type: "ack", sequence: message.sequence }),
-          );
+        this.#ackPendingFrame();
         this.#update();
         this.#flush();
         if (message.interactive) this.#syncViewport();
@@ -1113,9 +1116,7 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
       if (message.type === "error") {
         if (pending?.type === "authRespond" && message.id === pending.id)
           this.#authSubmitted = false;
-        clearTimeout(this.#refreshTimer);
-        this.#elements.image.onload = null;
-        this.#elements.image.onerror = null;
+        this.#clearPendingFrame();
         this.#frame = undefined;
         this.#queue = [];
         this.#inputBlocked = true;

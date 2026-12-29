@@ -3,16 +3,18 @@ export const BROWSER_CDP_LOST = Error("browser_cdp_lost");
 // Only the launcher may construct this after observing its captured child's exit.
 // The checkpoint still failed; this proves profile reuse, not successful persistence.
 export class VerifiedBrowserCheckpointFailure extends Error {
-  constructor(cause) {
+  readonly nativeFlushUnconfirmed: boolean;
+  constructor(cause: unknown, { nativeFlushUnconfirmed = false } = {}) {
     super(
       /^browser_(cookie_save_failed_[a-z_]+|cookie_partition_unsupported|profile_flush_unconfirmed[a-z_]*)$/.test(
-        cause?.message ?? "",
+        (cause as { message?: string })?.message ?? "",
       )
-        ? cause.message
+        ? (cause as { message: string }).message
         : "browser_cookie_save_failed",
       { cause },
     );
     this.name = "VerifiedBrowserCheckpointFailure";
+    this.nativeFlushUnconfirmed = nativeFlushUnconfirmed;
   }
 }
 

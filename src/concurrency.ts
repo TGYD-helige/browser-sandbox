@@ -6,14 +6,25 @@ export async function mapBounded<T>(
 ): Promise<void> {
   if (!items.length) return;
   let index = 0;
+  let failed = false;
+  let firstError: unknown;
   const workers = Array.from(
     { length: Math.min(Math.max(1, limit), items.length) },
     async () => {
-      while (index < items.length) {
+      while (!failed && index < items.length) {
         const current = items[index++];
-        await work(current);
+        try {
+          await work(current);
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            firstError = error;
+          }
+          return;
+        }
       }
     },
   );
   await Promise.all(workers);
+  if (failed) throw firstError;
 }

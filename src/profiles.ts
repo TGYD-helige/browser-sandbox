@@ -13,11 +13,9 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-import { createZstdCompress, createZstdDecompress } from "node:zlib";
 import { browserBinaries, resolveBrowserEngine } from "./launch-mode.js";
 import {
   clearWindowState,
-  MAX_TREE_DEPTH,
   noFollowFlags,
   pinnedPath,
   removeTree,
@@ -81,18 +79,6 @@ function restoreMode(
     if (prev !== next) return next > prev ? "migrated" : "cookies_only_fallback";
   }
   return before[1] === after[1] ? "full" : "migrated";
-}
-const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-
-async function isZstdFile(filePath: string): Promise<boolean> {
-  const handle = await fs.open(filePath, "r");
-  try {
-    const header = Buffer.alloc(4);
-    const { bytesRead } = await handle.read(header, 0, 4, 0);
-    return bytesRead === 4 && header.equals(ZSTD_MAGIC);
-  } finally {
-    await handle.close();
-  }
 }
 
 const transient = isTransientProfilePath;
@@ -170,12 +156,7 @@ async function extract(
     })().catch((error) => unpack.destroy(error));
   });
   try {
-    const compressed = await isZstdFile(plain);
-    if (compressed)
-      await pipeline(createReadStream(plain), createZstdDecompress(), unpack, {
-        signal,
-      });
-    else await pipeline(createReadStream(plain), unpack, { signal });
+    await pipeline(createReadStream(plain), unpack, { signal });
   } finally {
     // Drain an in-flight filesystem operation before releasing Profile ownership.
     await pending;
@@ -214,26 +195,15 @@ async function pack(
   cipher: CipherGCM,
   measurement: Transform,
   signal?: AbortSignal,
-  compression: "none" | "zstd" = "none",
 ) {
   const archive = tar().pack();
-  const writing =
-    compression === "zstd"
-      ? pipeline(
-          archive,
-          createZstdCompress(),
-          cipher,
-          measurement,
-          createWriteStream(output, { flags: "wx", mode: 0o600 }),
-          { signal },
-        )
-      : pipeline(
-          archive,
-          cipher,
-          measurement,
-          createWriteStream(output, { flags: "wx", mode: 0o600 }),
-          { signal },
-        );
+  const writing = pipeline(
+    archive,
+    cipher,
+    measurement,
+    createWriteStream(output, { flags: "wx", mode: 0o600 }),
+    { signal },
+  );
   writing.catch(() => {});
   let bytes = 0,
     count = 0;
@@ -243,7 +213,7 @@ async function pack(
     if (transient(relative)) return;
     if (!safeName(relative)) throw Error("browser_profile_entry_unsafe");
     // Each level holds a descriptor, so one Profile cannot exhaust descriptors other executions share.
-    if (relative.split("/").length > MAX_TREE_DEPTH)
+    if (!validProfileTreeDepth(relative))
       throw Error("browser_profile_capacity_exceeded");
     const file = await fs.open(location, noFollowFlags).catch((error) => {
       throw ["ELOOP", "ENXIO"].includes(error.code)
@@ -301,11 +271,9 @@ async function pack(
 export function createProfileArchive({
   browserVersion = version,
   fetchImpl = fetch,
-  compression = "none",
 }: {
   browserVersion?: (signal?: AbortSignal) => Promise<string>;
   fetchImpl?: (input: any, init?: any) => Promise<Response>;
-  compression?: "none" | "zstd";
 } = {}) {
   return {
     async restore(entry, archive, signal) {
@@ -417,7 +385,7 @@ export function createProfileArchive({
           cipher = createCipheriv("aes-256-gcm", Buffer.from(target.key, "hex"), iv);
         cipher.setAAD(Buffer.from(entry.profileId + "\n" + entry.profileVersion));
         const measurement = measureArchive(MAX_ARCHIVE_BYTES);
-        await pack(root, encrypted, cipher, measurement.stream, signal, compression);
+        await pack(root, encrypted, cipher, measurement.stream, signal);
         const { byteSize, sha256 } = measurement.result();
         signal?.throwIfAborted();
         const uploadSignal = AbortSignal.any([

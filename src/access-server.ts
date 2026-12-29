@@ -581,7 +581,7 @@ export async function createAccessServer({
       });
       try {
         if (!resolve(grant.token, "view"))
-          return client.close(1008, "browser_access_denied");
+          return closeWithTeardown(client, 1008, "browser_access_denied");
         const status = grant.entry.session.status(grant.entry.peers.size);
         if (generation !== status.generation) {
           generation = status.generation;
@@ -688,7 +688,7 @@ export async function createAccessServer({
         if (!message || typeof message !== "object" || Array.isArray(message))
           throw Error();
       } catch {
-        client.close(1008, "browser_request_invalid");
+        closeWithTeardown(client, 1008, "browser_request_invalid");
         return;
       }
       if (message.type === "ack") {
@@ -700,7 +700,7 @@ export async function createAccessServer({
         return;
       }
       if (!Number.isSafeInteger(message.id)) {
-        client.close(1008, "browser_request_invalid");
+        closeWithTeardown(client, 1008, "browser_request_invalid");
         return;
       }
       busy = true;

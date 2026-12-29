@@ -114,13 +114,14 @@ export async function startVirtualDisplay({
     throw Error("browser_display_unavailable");
 
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  const isCustomSpawner = spawnProcess !== spawn;
   const readyCheck =
     checkReady ??
     ((path: string) =>
       lstat(path).then(
         (stat) =>
-          (isRoot ? stat.isSocket() : stat.isSocket() || stat.isFile()) &&
-          (!isRoot || stat.uid === uid),
+          (isCustomSpawner ? stat.isSocket() || stat.isFile() : stat.isSocket()) &&
+          (!isRoot || isCustomSpawner || stat.uid === uid),
         () => false,
       ));
 
@@ -137,8 +138,8 @@ export async function startVirtualDisplay({
       unlink(xauthority)
         .catch(() => {})
         .then(() => rmdir(x11Dir).catch(() => {})),
-      rm(socketPath, { recursive: true, force: true }).catch(() => {}),
-      rm(lockPath, { recursive: true, force: true }).catch(() => {}),
+      unlink(socketPath).catch(() => {}),
+      unlink(lockPath).catch(() => {}),
     ]);
   }
 
@@ -152,6 +153,7 @@ export async function startVirtualDisplay({
     }
 
     // Keep x11Dir root-owned (0o711) and allow the execution UID read-only access to Xauthority.
+    // Set mode before chown: worker containers intentionally drop CAP_FOWNER.
     await mkdir(x11Dir, { recursive: true, mode: 0o711 });
     if (isRoot) {
       await chown(x11Dir, 0, 0);
@@ -159,17 +161,17 @@ export async function startVirtualDisplay({
     }
     await unlink(xauthority).catch(() => {});
     await writeFile(xauthority, buildXauthorityBuffer(displayNumber), { mode: 0o400 });
+    await chmod(xauthority, 0o400);
     if (isRoot) {
       await chown(xauthority, uid, uid);
-      await chmod(xauthority, 0o400);
     }
     await writeFile(configPath, JSON.stringify({ display, xauthority }), {
       mode: 0o600,
     });
 
-    // Remove any stale or colliding socket/lock entry from a previously crashed display slot.
-    await rm(socketPath, { recursive: true, force: true }).catch(() => {});
-    await rm(lockPath, { recursive: true, force: true }).catch(() => {});
+    // Remove only stale non-directory socket/lock files; never traverse directories in sticky /tmp.
+    await unlink(socketPath).catch(() => {});
+    await unlink(lockPath).catch(() => {});
     if (beforeSpawn) await beforeSpawn();
     if (signal.aborted) throw Error("browser_launch_cancelled");
   } catch (error) {

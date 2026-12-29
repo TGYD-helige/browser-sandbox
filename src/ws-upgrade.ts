@@ -11,8 +11,8 @@ const guardedSockets = new WeakSet<Duplex>();
 export function onProtectedUpgrade(
   server: Server,
   handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void | Promise<void>,
-) {
-  server.on("upgrade", (req, socket, head) => {
+): () => void {
+  const listener = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     if (!guardedSockets.has(socket)) {
       guardedSockets.add(socket);
       socket.on("error", () => socket.destroy());
@@ -24,7 +24,11 @@ export function onProtectedUpgrade(
     } catch {
       socket.destroy();
     }
-  });
+  };
+  server.on("upgrade", listener);
+  return () => {
+    server.off("upgrade", listener);
+  };
 }
 
 /** Close a WebSocket with a bounded teardown fallback so silent peers cannot pin slots for 30s. */

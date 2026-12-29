@@ -3,6 +3,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
 import type { Registration, StorageAdapter } from "./host-client.js";
 import type { BrowserRuntime } from "./runtime-provider.js";
+import { onProtectedUpgrade } from "./ws-upgrade.js";
 
 export const CONTROL_TIMEOUT_MS = 180000;
 
@@ -184,9 +185,8 @@ export function createNetworkHostControl({
   authenticateHost?: (request: import("node:http").IncomingMessage) => Promise<void>;
 }) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
-  const upgrade = async (request, socket, head) => {
+  const offUpgrade = onProtectedUpgrade(server, async (request, socket, head) => {
     if (request.url !== "/host") return;
-    socket.on("error", () => socket.destroy());
     try {
       await authenticateHost(request);
       if (socket.destroyed) return;
@@ -202,11 +202,10 @@ export function createNetworkHostControl({
     } catch {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     }
-  };
-  server.on("upgrade", upgrade);
+  });
   return {
     close() {
-      server.off("upgrade", upgrade);
+      offUpgrade();
       for (const socket of sockets.clients) socket.terminate();
       sockets.close();
     },

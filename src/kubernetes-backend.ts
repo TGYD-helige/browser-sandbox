@@ -425,6 +425,11 @@ export async function createKubernetesBackend(
               "browser_kubernetes_response_invalid",
             );
             await assertSameOwner();
+            const runtime = createControllerRuntime(origin, {
+              automation: placement.automation,
+              epoch,
+              ownerUid: fence?.uid,
+            });
             return {
               id: `${name}/${uid}`,
               epoch,
@@ -432,12 +437,8 @@ export async function createKubernetesBackend(
               incarnation,
               origin,
               profileId,
-              state: "running",
-              runtime: createControllerRuntime(origin, {
-                automation: placement.automation,
-                epoch,
-                ownerUid: fence?.uid,
-              }),
+              closeChannel: () => runtime.close(),
+              runtime,
             };
           }
           await delay(100, undefined, { signal });
@@ -535,9 +536,7 @@ export async function createKubernetesBackend(
             executionId,
             incarnation,
             profileId: profileId || undefined,
-            state: stopped ? "stopped" : "running",
             ...(stopped ? { stopped: true } : {}),
-            hasRuntime: () => Boolean(runtime),
             closeChannel: () => runtime?.close?.(),
             get origin() {
               return origin();

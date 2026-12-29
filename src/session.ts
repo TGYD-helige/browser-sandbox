@@ -49,15 +49,18 @@ export class BrowserSession {
   get retained() {
     return this.state === "retained" && Date.now() < (this.expiresAt ?? 0);
   }
-  status(connectedClients: number): SessionStatus {
-    if (this.state === "retained" && !this.retained) {
-      if (connectedClients > 0) {
-        this.state = "live";
-        this.expiresAt = undefined;
-      } else {
-        this.state = "expired";
-      }
+  private settleExpiry() {
+    this.clear();
+    const retired = this.expire();
+    if (retired === false) {
+      this.state = "live";
+      this.expiresAt = undefined;
+    } else {
+      this.state = "expired";
     }
+  }
+  status(connectedClients: number): SessionStatus {
+    if (this.state === "retained" && !this.retained) this.settleExpiry();
     return {
       state: this.state,
       generation: this.generation,
@@ -92,15 +95,7 @@ export class BrowserSession {
     this.state = "retained";
     this.expiresAt = expiresAt;
     this.timer = setTimeout(
-      () => {
-        const retired = this.expire();
-        if (retired === false) {
-          this.state = "live";
-          this.expiresAt = undefined;
-        } else {
-          this.state = "expired";
-        }
-      },
+      () => this.settleExpiry(),
       Math.max(1, expiresAt - Date.now()),
     );
     this.timer.unref();

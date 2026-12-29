@@ -221,15 +221,17 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
           await delay(100, undefined, { signal });
         }
         networks.set(id, network);
+        const runtime = createControllerRuntime(origin, {
+          automation: placement.automation,
+        });
         return {
           id,
           executionId: placement.executionId,
           incarnation: placement.incarnation,
           origin,
           profileId: placement.profileId,
-          runtime: createControllerRuntime(origin, {
-            automation: placement.automation,
-          }),
+          closeChannel: () => runtime.close(),
+          runtime,
         };
       } catch (error) {
         if (!network && error.requestSent === false) throw error;
@@ -329,9 +331,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             incarnation,
             origin,
             profileId,
-            state: stopped ? "stopped" : "running",
             ...(stopped ? { stopped: true as const } : {}),
-            hasRuntime: () => Boolean(runtime),
             closeChannel: () => runtime?.close?.(),
             get runtime() {
               return (runtime ??= createControllerRuntime(origin));
@@ -364,9 +364,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             incarnation,
             profileId,
             origin: "",
-            state: "infrastructure_only",
             infrastructureOnly: true,
-            hasRuntime: () => false,
             closeChannel: () => {},
             runtime: {
               request: async () => {
@@ -383,7 +381,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
       } catch (error) {
         for (const worker of workers)
           if (worker.closeChannel) worker.closeChannel();
-          else if (!worker.hasRuntime || worker.hasRuntime()) worker.runtime.close?.();
+          else worker.runtime.close?.();
         const status = error?.statusCode;
         if (
           error?.message === "browser_docker_operation_failed" &&

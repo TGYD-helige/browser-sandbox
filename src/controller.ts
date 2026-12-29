@@ -57,6 +57,7 @@ import {
   type WorkerViewerReleaseResult,
   workerIdleProtection,
 } from "./worker-protocol.js";
+import { closeWithTeardown, onProtectedUpgrade } from "./ws-upgrade.js";
 
 export interface ExecutionBinding {
   executionId: string;
@@ -611,9 +612,6 @@ export async function createController(options: ControllerOptions) {
     !req.headers.origin ||
     req.headers.origin === origin ||
     (options.viewerOrigins ?? []).includes(req.headers.origin);
-  function revoke(grant: Access) {
-    grants.revoke(grant);
-  }
   function revokeExecution(binding: ExecutionBinding) {
     binding.revoked = true;
     binding.life.abort();
@@ -641,6 +639,7 @@ export async function createController(options: ControllerOptions) {
     grant: Access | undefined,
     kind: Access["kind"],
     request,
+    skipAuthorize = false,
   ): Promise<Access | undefined> {
     if (
       !grant ||
@@ -651,10 +650,12 @@ export async function createController(options: ControllerOptions) {
       !allowedOrigin(request)
     )
       return;
-    try {
-      await options.authorizeAccess?.(grant.binding.executionId, request);
-    } catch {
-      throw Error("browser_access_denied");
+    if (!skipAuthorize) {
+      try {
+        await options.authorizeAccess?.(grant.binding.executionId, request);
+      } catch {
+        throw Error("browser_access_denied");
+      }
     }
     if (
       accessEnded(grant.binding, grant) ||
@@ -902,7 +903,6 @@ export async function createController(options: ControllerOptions) {
       worker.closeChannel();
       return;
     }
-    if (worker.hasRuntime && !worker.hasRuntime()) return;
     let runtime: ManagedWorker["runtime"];
     try {
       runtime = worker.runtime;
@@ -1179,7 +1179,7 @@ export async function createController(options: ControllerOptions) {
   function revokeViewerGrants(binding: ExecutionBinding) {
     binding.viewerRevision = undefined;
     for (const grant of grants.listForBinding(binding))
-      if (grant.kind === "view") revoke(grant);
+      if (grant.kind === "view") grants.revoke(grant);
   }
   async function finishViewerRelease(binding: ExecutionBinding, signal: AbortSignal) {
     const { starting } = binding;
@@ -1499,6 +1499,7 @@ export async function createController(options: ControllerOptions) {
         throw Error("browser_storage_already_attached");
       const previousPeer = binding.storagePeer;
       const previousHost = binding.host;
+      let persisted = false;
       try {
         if (hostStorage) {
           if (!binding.storageMode) {
@@ -1537,6 +1538,7 @@ export async function createController(options: ControllerOptions) {
         const result =
           request.op === "storage_attach" ? { attached: true } : endpoint(binding);
         await persist(binding);
+        persisted = true;
         if (ownership) signal.throwIfAborted();
         if (request.op === "register") requireLiveAccess(binding);
         return result;
@@ -1544,7 +1546,13 @@ export async function createController(options: ControllerOptions) {
         if (previousPeer !== peer && binding.storagePeer === peer)
           binding.storageDisconnect?.();
         if (request.automation && binding.host === peer) binding.host = previousHost;
-        if (createdBinding && !ownership && bindings.get(id) === binding) {
+        if (
+          createdBinding &&
+          !persisted &&
+          binding.revision === 0 &&
+          !ownership &&
+          bindings.get(id) === binding
+        ) {
           grants.revokeBinding(binding);
           bindings.delete(id);
           if (profileLeases.get(binding.profileId) === binding)
@@ -1949,9 +1957,8 @@ export async function createController(options: ControllerOptions) {
       : result;
   }
   const controlServer = createServer((_req, res) => res.writeHead(404).end());
-  controlServer.on("upgrade", (req, socket) => {
+  onProtectedUpgrade(controlServer, (req, socket) => {
     if (req.url === "/host") return;
-    socket.on("error", () => socket.destroy());
     socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
   });
   const control = createNetworkHostControl({
@@ -2237,8 +2244,6 @@ export async function createController(options: ControllerOptions) {
   }
   const cdp = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   const handleUpgrade = async (req, socket, head, forwarded = false) => {
-    // Node detaches its HTTP error listener before issuing an upgrade.
-    socket.on("error", () => socket.destroy());
     const life = new AbortController();
     socket.once("close", () => life.abort());
     const started = performance.now();
@@ -2411,7 +2416,8 @@ export async function createController(options: ControllerOptions) {
             } catch (error) {
               client.resume();
               const status = errorStatus(error, grant);
-              client.close(
+              closeWithTeardown(
+                client,
                 status === 403 ? 1008 : status === 503 ? 1013 : 1011,
                 errorCode(error, grant).slice(0, 123),
               );
@@ -2426,7 +2432,7 @@ export async function createController(options: ControllerOptions) {
       const candidate = match ? grants.get(match[1]) : undefined;
       if (candidate?.kind === "cdp")
         requestedExecutionId ??= candidate.binding.executionId;
-      grant = await access(candidate, "cdp", req);
+      grant = await access(candidate, "cdp", req, Boolean(direct));
       if (!grant) throw Error("browser_access_denied");
       grant.binding.lastActivityAt = Date.now();
       await ensureWorker(grant, AbortSignal.any([life.signal, grant.life.signal]));
@@ -2466,7 +2472,7 @@ export async function createController(options: ControllerOptions) {
       );
     }
   };
-  server.on("upgrade", handleUpgrade);
+  onProtectedUpgrade(server, (req, socket, head) => handleUpgrade(req, socket, head));
   async function restoreRecord(
     record,
     discovered: ManagedWorker[],
@@ -2746,21 +2752,34 @@ export async function createController(options: ControllerOptions) {
     if (binding.profileId && !binding.infrastructureOnly) {
       if (profileLeases.has(binding.profileId))
         throw Error("browser_profile_lease_recovery_failed");
+      profileLeases.set(binding.profileId, binding);
       try {
         if (ownership) {
+          // Persist the binding first so Kubernetes ownership can verify record.data.profileId.
+          await persist(binding);
           await ownership.acquireProfile(binding.executionId, binding.profileId);
           if (bindings.get(binding.executionId) !== binding) return;
           binding.profileAcquired = true;
         }
-        profileLeases.set(binding.profileId, binding);
         if (binding.storageMode === "volume") {
           await closeRetiredVolume(binding.profileId);
           if (bindings.get(binding.executionId) !== binding) return;
           bindStorage(binding);
         }
       } catch (error) {
+        if (
+          binding.profileAcquired === false &&
+          profileLeases.get(binding.profileId) === binding
+        )
+          profileLeases.delete(binding.profileId);
         binding.recoveryError = errorCode(error);
       }
+    }
+    if (binding.recoveryError) {
+      if (ownership && !worker.infrastructureOnly && !worker.stopped)
+        binding.fencePending = true;
+      await persist(binding);
+      return;
     }
     try {
       if (ownership && !worker.infrastructureOnly && !worker.stopped)
@@ -3007,9 +3026,10 @@ export async function createController(options: ControllerOptions) {
         dispatch: (request, peer, signal) => command(request, peer, signal, true),
       })
     : undefined;
-  peerServer?.on("upgrade", (req, socket, head) => {
-    if (req.url !== "/host") void handleUpgrade(req, socket, head, true);
-  });
+  if (peerServer)
+    onProtectedUpgrade(peerServer, (req, socket, head) => {
+      if (req.url !== "/host") return handleUpgrade(req, socket, head, true);
+    });
   async function closeListeners() {
     forwarding.close();
     peerControl?.close();

@@ -77,6 +77,7 @@ export function createAuthRequests(
       ]);
       const starting = entry.starting;
       const original = entry.session.status(entry.peers.size);
+      const maxRetention = entry.session.maxRetentionMs ?? 1_800_000;
       const ownedRetention = !entry.session.retained;
       let retainedUntil: number | undefined;
       const stillOwnsRetention = () =>
@@ -129,7 +130,6 @@ export function createAuthRequests(
         if (expiresAt <= Date.now()) throw Error("browser_auth_expired");
         if (entry.takeover && entry.takeover.state !== "automation")
           throw Error("browser_control_busy");
-        const maxRetention = entry.session.maxRetentionMs ?? 1_800_000;
         if (ownedRetention) {
           const retained = await executions.dispatch(
             {
@@ -222,10 +222,7 @@ export function createAuthRequests(
                     op: "session",
                     executionId: entry.executionId,
                     action: "renew",
-                    durationMs: Math.min(
-                      entry.session.maxRetentionMs ?? 1_800_000,
-                      30_000,
-                    ),
+                    durationMs: Math.min(maxRetention, 30_000),
                   },
                   cleanup,
                 );
@@ -266,7 +263,7 @@ export function createAuthRequests(
                 op: "session",
                 executionId: entry.executionId,
                 action: "renew",
-                durationMs: Math.min(entry.session.maxRetentionMs ?? 1_800_000, 30_000),
+                durationMs: Math.min(maxRetention, 30_000),
               },
               AbortSignal.timeout(5000),
             );

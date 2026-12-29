@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open, unlink } from "node:fs/promises";
+import { lstat, open, unlink } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { finished, pipeline } from "node:stream/promises";
@@ -29,16 +29,24 @@ export async function transferFile(
     response.destroy();
   }, 30_000);
   let file: Awaited<ReturnType<typeof open>>;
+  let fileStat: Awaited<ReturnType<Awaited<ReturnType<typeof open>>["stat"]>>;
   let created = false;
   let committed = false;
   const targetPath = join(directory, name);
   const cleanupPartial = async () => {
     const handle = file;
     file = undefined;
-    await handle?.close();
-    if (created && !committed) {
-      created = false;
-      await unlink(targetPath).catch(() => {});
+    try {
+      if (created && !committed && fileStat) {
+        created = false;
+        // Verify the path still resolves to our open inode before unlinking so a
+        // later upload committed under the same name cannot be removed.
+        const current = await lstat(targetPath).catch(() => null);
+        if (current && current.dev === fileStat.dev && current.ino === fileStat.ino)
+          await unlink(targetPath).catch(() => {});
+      }
+    } finally {
+      await handle?.close();
     }
   };
   try {
@@ -52,7 +60,7 @@ export async function transferFile(
       0o600,
     );
     created = request.method === "PUT";
-    const stat = await file.stat();
+    const stat = (fileStat = await file.stat());
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_FILE_BYTES)
       throw Error("browser_file_invalid");
     if (request.method === "PUT") {
