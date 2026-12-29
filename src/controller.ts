@@ -2310,6 +2310,9 @@ export async function createController(options: ControllerOptions) {
 
         const executionId = randomUUID();
         requestedExecutionId = executionId;
+        // A WebSocket client waits for the upgrade response. Read EOF during auth and startup.
+        socket.once("end", () => socket.destroy());
+        socket.resume();
         try {
           await options.authorizeAccess?.(executionId, req);
         } catch {
@@ -2317,10 +2320,12 @@ export async function createController(options: ControllerOptions) {
         }
         if (socket.destroyed || life.signal.aborted)
           throw Error("browser_execution_revoked");
+        if (
+          directCdpExecutions.size >=
+          capacityLimits.maxWorkers + capacityLimits.maxQueued
+        )
+          throw Error("browser_worker_capacity_exceeded");
         directCdpExecutions.add(executionId);
-        // A WebSocket client waits for the upgrade response. Read EOF during startup.
-        socket.once("end", () => socket.destroy());
-        socket.resume();
         // The connection owns its registration, including a disconnect during publication.
         const registered = command(
           { op: "register", executionId },
@@ -2726,7 +2731,10 @@ export async function createController(options: ControllerOptions) {
         );
     }
   }
-  async function ensureRecoveredProfileStorage(binding: ExecutionBinding) {
+  async function ensureRecoveredProfileStorage(
+    binding: ExecutionBinding,
+    persistBeforeLease = false,
+  ) {
     if (!binding.profileId || binding.infrastructureOnly) return;
     const needsLease = Boolean(ownership && binding.profileAcquired === false);
     const needsVolume = binding.storageMode === "volume" && !binding.storage;
@@ -2740,8 +2748,8 @@ export async function createController(options: ControllerOptions) {
     profileLeases.set(binding.profileId, binding);
     try {
       if (needsLease) {
-        // Persist the binding first so Kubernetes ownership can verify record.data.profileId.
-        if (!binding.revision) await persist(binding);
+        // Persist the binding first so Kubernetes ownership can verify a non-finished record with profileId.
+        if (persistBeforeLease || !binding.revision) await persist(binding);
         await ownership.acquireProfile(binding.executionId, binding.profileId);
         if (bindings.get(binding.executionId) !== binding) return;
         binding.profileAcquired = true;
@@ -2796,7 +2804,7 @@ export async function createController(options: ControllerOptions) {
       if (profileLeases.has(binding.profileId))
         throw Error("browser_profile_lease_recovery_failed");
       try {
-        await ensureRecoveredProfileStorage(binding);
+        await ensureRecoveredProfileStorage(binding, true);
         if (bindings.get(binding.executionId) !== binding) return;
       } catch (error) {
         binding.recoveryError = errorCode(error);

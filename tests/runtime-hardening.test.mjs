@@ -30,6 +30,24 @@ import { BrowserSession } from "../dist/session.js";
 import { Takeover } from "../dist/takeover.js";
 import { startVirtualDisplay } from "../dist/virtual-display.js";
 
+function lifoCleanup(t) {
+  const stack = [];
+  t.after(async () => {
+    let firstError;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      try {
+        await stack[i]();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError) throw firstError;
+  });
+  return (fn) => {
+    stack.push(fn);
+  };
+}
+
 test("unauthenticated WebSocket upgrade TCP RST does not crash cdp-proxy", async (t) => {
   const server = createServer((_req, res) => res.writeHead(204).end());
   attachCdpProxy({
@@ -69,14 +87,15 @@ test("unauthenticated WebSocket upgrade TCP RST does not crash cdp-proxy", async
 });
 
 test("failed oversized PUT upload removes partial file so retries succeed cleanly", async (t) => {
+  const defer = lifoCleanup(t);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "bs-files-partial-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  defer(() => fs.rm(root, { recursive: true, force: true }));
   const server = createServer((req, res) =>
     transferFile(root, process.getuid(), req.url.slice(1), req, res),
   );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(async () => {
+  defer(async () => {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   });
@@ -267,8 +286,9 @@ test("profile archive enforces extract depth and filters modern caches", async (
 });
 
 test("profile-store deletes superseded archive on commit without prior load() and batches expire()", async (t) => {
+  const defer = lifoCleanup(t);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "bs-pstore-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  defer(() => fs.rm(root, { recursive: true, force: true }));
   // Orphan .index file on an empty store must not brick bootstrap.
   await fs.writeFile(path.join(root, `${"a".repeat(64)}.index`), "partial");
   let store;
@@ -283,7 +303,7 @@ test("profile-store deletes superseded archive on commit without prior load() an
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(async () => {
+  defer(async () => {
     await store?.close();
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
@@ -1020,8 +1040,9 @@ test("auth-requests resumes automation if acquire fails after pause and clamps r
 });
 
 test("virtual-display uses 0o711 x11Dir, 0o400 Xauthority, and never traverses colliding socket dirs", async (t) => {
+  const defer = lifoCleanup(t);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "bs-xvfb-perms-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  defer(() => fs.rm(root, { recursive: true, force: true }));
   const socketDir = path.join(root, "sockets");
   await fs.mkdir(socketDir, { recursive: true });
   await fs.writeFile(path.join(socketDir, "X42"), "stale");
@@ -1046,7 +1067,7 @@ test("virtual-display uses 0o711 x11Dir, 0o400 Xauthority, and never traverses c
       return child;
     },
   });
-  t.after(() => handle.close());
+  defer(() => handle.close());
   const dirMode = (await fs.stat(path.dirname(handle.xauthority))).mode & 0o777;
   const authMode = (await fs.stat(handle.xauthority)).mode & 0o777;
   assert.equal(dirMode, 0o711);
@@ -1207,8 +1228,9 @@ test("controller shares concurrent stop() and restoreOrphan persists binding bef
 });
 
 test("executions skips unlocked save on finalize during launch and resets profileRestored only on unconfirmed native flush", async (t) => {
+  const defer = lifoCleanup(t);
   const dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), "bs-exec-race-"));
-  t.after(() => fs.rm(dataRoot, { recursive: true, force: true }));
+  defer(() => fs.rm(dataRoot, { recursive: true, force: true }));
   const launchStarted = Promise.withResolvers();
   const launchGate = Promise.withResolvers();
   let saveCalls = 0;
@@ -1261,7 +1283,7 @@ test("executions skips unlocked save on finalize during launch and resets profil
       throw Error("aborted");
     },
   });
-  t.after(() => executions.stop().catch(() => {}));
+  defer(() => executions.stop().catch(() => {}));
 
   // 1. Finalize while launch is still pending must NOT run unlocked save().
   const exec1 = randomUUID();
@@ -1404,25 +1426,34 @@ test("controller access_create rejects durationMs: null and avoids leaking CDP g
   );
 });
 
-test("direct CDP client disconnect during async authorizeAccess does not leak capacity", async (t) => {
+test("direct CDP client disconnect during async authorizeAccess does not leak capacity and concurrent bursts stay bounded", async (t) => {
   let authCalls = 0;
+  let registrations = 0;
   const authStarted = Promise.withResolvers();
   const authRelease = Promise.withResolvers();
+  const serverSocketClosed = Promise.withResolvers();
+  const burstStarted = Promise.withResolvers();
+  const burstRelease = Promise.withResolvers();
   const controller = await createController({
     port: 0,
     maxWorkers: 1,
     maxQueued: 0,
     backend: {
       create: async () => {
+        registrations++;
         throw Error("browser_worker_start_failed");
       },
       remove: async () => {},
     },
-    authorizeAccess: async () => {
-      authCalls++;
-      if (authCalls === 1) {
+    authorizeAccess: async (_id, req) => {
+      const call = ++authCalls;
+      if (call === 1) {
+        req.socket.once("close", () => serverSocketClosed.resolve());
         authStarted.resolve();
         await authRelease.promise;
+      } else if (call === 2 || call === 3) {
+        if (call === 3) burstStarted.resolve();
+        await burstRelease.promise;
       }
     },
   });
@@ -1436,30 +1467,52 @@ test("direct CDP client disconnect during async authorizeAccess does not leak ca
   );
   await authStarted.promise;
   raw.destroy();
-  await once(raw, "close");
-  // Let server observe socket close, then finish authorizeAccess.
-  await new Promise((r) => setTimeout(r, 20));
+  await Promise.race([
+    serverSocketClosed.promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(Error("server_socket_close_timeout")), 5000),
+    ),
+  ]);
   authRelease.resolve();
-  await new Promise((r) => setTimeout(r, 20));
 
-  // Second upgrade must NOT hit 503 browser_worker_capacity_exceeded (limit is 1+0=1).
-  const ws2 = new WebSocket(`${controller.origin.replace(/^http/, "ws")}/`);
-  const body = await new Promise((resolve) => {
-    ws2.once("unexpected-response", (_req, res) => {
-      let data = "";
-      res.on("data", (chunk) => (data += chunk));
-      res.on("end", () => resolve({ status: res.statusCode, body: data }));
+  // Two simultaneous direct CDP upgrades with maxWorkers=1, maxQueued=0:
+  // both enter async authorizeAccess, but post-await capacity check admits at most 1.
+  const openDirect = () =>
+    new Promise((resolve) => {
+      const ws = new WebSocket(`${controller.origin.replace(/^http/, "ws")}/`);
+      ws.once("unexpected-response", (_req, res) => {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => resolve({ status: res.statusCode, body: data }));
+      });
+      ws.once("error", () => {});
     });
-    ws2.once("error", () => {});
-  });
-  assert.doesNotMatch(body.body, /browser_worker_capacity_exceeded/);
-  assert.equal(authCalls, 2);
+  const p2 = openDirect();
+  const p3 = openDirect();
+  await Promise.race([
+    burstStarted.promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(Error("burst_start_timeout")), 5000),
+    ),
+  ]);
+  burstRelease.resolve();
+  const responses = await Promise.all([p2, p3]);
+  assert.equal(authCalls, 3);
+  assert.equal(
+    responses.filter((r) => /browser_worker_capacity_exceeded/.test(r.body)).length,
+    1,
+    `expected exactly 1 capacity rejection in 2-way burst, got ${JSON.stringify(responses)}`,
+  );
+  assert.equal(registrations, 1);
 });
 
-test("restoreOrphan retries transient acquireProfile failure on finalize instead of stranding live profile", async (t) => {
+test("restoreOrphan updates pre-existing finished record before acquireProfile and retries transient failure on finalize", async (t) => {
+  const defer = lifoCleanup(t);
   const execId = randomUUID();
   const incId = randomUUID();
-  const records = new Map();
+  const records = new Map([
+    [execId, { executionId: execId, revision: 1, data: { phase: "finished" } }],
+  ]);
   let acquireAttempts = 0;
   let storageAttached = 0;
   let workerFinalized = 0;
@@ -1509,8 +1562,19 @@ test("restoreOrphan retries transient acquireProfile failure on finalize instead
         ? { replica: "replica-a", origin: "http://127.0.0.1:8084", epoch: 1, uid: "u1" }
         : undefined;
     },
-    async acquireProfile() {
+    async acquireProfile(id, profileId) {
       acquireAttempts++;
+      const current = records.get(id);
+      assert.equal(
+        current?.data?.profileId,
+        profileId,
+        "pre-existing finished record must be updated with profileId before acquireProfile",
+      );
+      assert.notEqual(
+        current?.data?.phase,
+        "finished",
+        "pre-existing finished record must transition out of finished before acquireProfile",
+      );
       if (acquireAttempts === 1) throw Error("browser_kubernetes_request_failed");
     },
     async withUnleasedProfile(_profileId, work) {
@@ -1527,12 +1591,12 @@ test("restoreOrphan retries transient acquireProfile failure on finalize instead
     async close() {},
   };
   const profileRoot = await fs.mkdtemp(path.join(os.tmpdir(), "bs-orphan-retry-"));
-  t.after(() => fs.rm(profileRoot, { recursive: true, force: true }));
+  defer(() => fs.rm(profileRoot, { recursive: true, force: true }));
   const profileStore = await createProfileStore({
     root: profileRoot,
     baseUrl: "http://127.0.0.1:8083",
   });
-  t.after(() => profileStore.close());
+  defer(() => profileStore.close());
 
   const worker = {
     id: "pod/live-orphan",
@@ -1577,7 +1641,7 @@ test("restoreOrphan retries transient acquireProfile failure on finalize instead
       remove: async () => {},
     },
   });
-  t.after(() => controller.stop({ finalize: true }));
+  defer(() => controller.stop({ finalize: true }));
   assert.equal(acquireAttempts, 1);
   assert.equal(records.get(execId)?.data?.profileAcquired, false);
 
