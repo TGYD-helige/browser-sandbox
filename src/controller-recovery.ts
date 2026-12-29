@@ -15,7 +15,7 @@ import type {
   ManagedBackend,
   ManagedWorker,
 } from "./managed-backend.js";
-import type { ExecutionRecord, ExecutionStateStore, ProfileStore } from "./storage.js";
+import type { ExecutionRecord, ProfileStore } from "./storage.js";
 import type { createWorkerAdmission } from "./worker-admission.js";
 import {
   LEGACY_WORKER_PROTOCOL,
@@ -29,7 +29,6 @@ export interface ControllerRecoveryDeps {
   backend: ManagedBackend;
   ownership?: ExecutionOwnership;
   profileStore?: ProfileStore;
-  getStore(): ExecutionStateStore | undefined;
   bindings: Map<string, ExecutionBinding>;
   finished: Set<string>;
   profileLeases: Map<string, { executionId: string; incarnation: string }>;
@@ -83,7 +82,6 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
     backend,
     ownership,
     profileStore,
-    getStore,
     bindings,
     finished,
     profileLeases,
@@ -727,7 +725,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       )
         return;
       await ownership.assertOwned(id);
-      const store = getStore();
+      const store = ownership.journal;
       const record = await store.read(id);
       const terminal = record?.data.phase === "finished";
       if (!terminal) finished.delete(id);
@@ -1163,7 +1161,6 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
 
   return {
     closeWorkerChannel,
-    adoptRecoveredWorker,
     closeUnusedDiscovery,
     removeWorker,
     readWorkerStatus,

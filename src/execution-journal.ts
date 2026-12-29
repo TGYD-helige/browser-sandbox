@@ -196,17 +196,6 @@ export async function createExecutionJournal({
   await compact(0);
   return {
     read,
-    async list() {
-      const records: ExecutionRecord[] = [];
-      for (const id of [...ids]) {
-        try {
-          records.push(await read(id));
-        } catch (error) {
-          if (error?.code !== "ENOENT") throw error;
-        }
-      }
-      return records;
-    },
     ids: () => [...ids],
     has: (id: string) => ids.has(id),
     finishedIds: () => [...finished.keys()],

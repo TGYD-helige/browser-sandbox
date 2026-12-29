@@ -72,7 +72,11 @@ export async function createProfileStore({
   maxGrants = 1024,
   idleTtlMs,
   now = Date.now,
-}: ProfileStoreOptions): Promise<ProfileStore> {
+}: ProfileStoreOptions): Promise<
+  ProfileStore & {
+    handle(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
+  }
+> {
   const origin = new URL(baseUrl);
   if (
     !path.isAbsolute(root) ||

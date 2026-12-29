@@ -408,7 +408,18 @@ export function createProfileArchive({
           redirect: "error",
           signal: uploadSignal,
         });
-        await response.body?.cancel?.().catch(() => {});
+        const reader = response.body?.getReader?.();
+        if (reader) {
+          try {
+            const first = await reader.read();
+            if (!first.done) await reader.cancel();
+          } catch {
+          } finally {
+            reader.releaseLock();
+          }
+        } else {
+          await response.body?.cancel?.().catch(() => {});
+        }
         signal?.throwIfAborted();
         if (!response.ok) throw Error("browser_profile_upload_failed");
         return {

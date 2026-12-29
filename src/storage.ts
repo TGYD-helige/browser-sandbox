@@ -28,13 +28,13 @@ export interface ExecutionStateStore {
 
 /**
  * Durable Profile archive store seam.
- * Default adapter serves encrypted archives from a local volume; future S3/object-store
- * adapters implement this interface (for example by issuing presigned URLs from open()
- * and returning false from handle()).
+ * Default adapter serves encrypted archives from a local volume and exposes handle()
+ * for its worker-facing HTTP listener; object-store adapters can issue presigned URLs
+ * from open() and omit handle().
  */
 export interface ProfileStore {
   open(profileId: string): StorageAdapter & { close(): Promise<void> };
-  handle(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
+  handle?(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
   delete(profileId: string, signal?: AbortSignal): Promise<boolean>;
   expire(
     signal?: AbortSignal,

@@ -1656,6 +1656,7 @@ test("restoreOrphan updates pre-existing finished record before acquireProfile a
 test("controller accepts custom ExecutionStateStore and ProfileStore seams without disk or K8s", async (t) => {
   const defer = lifoCleanup(t);
   const records = new Map();
+  let failAfterCreate = false;
   const stateStore = {
     async read(id) {
       const found = records.get(id);
@@ -1668,6 +1669,10 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
       if (records.has(id)) throw Error("browser_execution_revoked");
       const rec = { executionId: id, revision: 1, data: structuredClone(data) };
       records.set(id, rec);
+      if (failAfterCreate) {
+        failAfterCreate = false;
+        throw Error("browser_execution_journal_unavailable");
+      }
       return structuredClone(rec);
     },
     async update(id, revision, data) {
@@ -1687,15 +1692,19 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
   const openedProfiles = [];
   const closedProfiles = [];
   const deletedProfiles = [];
+  const storageOps = [];
   let expireCalls = 0;
+  // Object-store adapters omit handle() because workers talk directly to presigned URLs.
   const customProfileStore = {
     open(profileId) {
       openedProfiles.push(profileId);
       return {
         async load() {
+          storageOps.push(`load:${profileId}`);
           return { seed: null };
         },
         async save() {
+          storageOps.push(`save:${profileId}`);
           return {
             target: {
               url: `https://object-store.invalid/presigned/${profileId}`,
@@ -1703,16 +1712,14 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
             },
           };
         },
-        async commit() {
-          return {};
+        async commit(result) {
+          storageOps.push(`commit:${profileId}`);
+          return { confirmedSha: result.archive?.sha256 };
         },
         async close() {
           closedProfiles.push(profileId);
         },
       };
-    },
-    async handle() {
-      return false;
     },
     async delete(profileId) {
       deletedProfiles.push(profileId);
@@ -1725,19 +1732,30 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
     async close() {},
   };
 
-  // Validate mutual exclusion and list() requirement on stateStore.
+  const emptyBackend = {
+    create: async () => {
+      throw Error("unused");
+    },
+    list: async () => [],
+    remove: async () => {},
+  };
+
+  // Validate mutual exclusion (stateDirectory & ownership) and list() requirement on stateStore.
   await assert.rejects(
     createController({
       port: 0,
       stateStore,
       stateDirectory: "/tmp/unused",
-      backend: {
-        create: async () => {
-          throw Error("unused");
-        },
-        list: async () => [],
-        remove: async () => {},
-      },
+      backend: emptyBackend,
+    }),
+    /browser_controller_configuration_invalid/,
+  );
+  await assert.rejects(
+    createController({
+      port: 0,
+      stateStore,
+      ownership: { journal: stateStore },
+      backend: emptyBackend,
     }),
     /browser_controller_configuration_invalid/,
   );
@@ -1749,23 +1767,90 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
         create: stateStore.create,
         update: stateStore.update,
       },
-      backend: {
-        create: async () => {
-          throw Error("unused");
-        },
-        list: async () => [],
-        remove: async () => {},
-      },
+      backend: emptyBackend,
     }),
     /browser_controller_configuration_invalid/,
   );
 
+  // Validate envelope, revision, UUID, and duplicate rejection on stateStore.list().
+  const validId = randomUUID();
+  const badLists = [
+    "not-an-array",
+    [{ executionId: "not-a-uuid", revision: 1, data: { phase: "finished" } }],
+    [{ executionId: validId, revision: 0, data: { phase: "finished" } }],
+    [
+      { executionId: validId, revision: 1, data: { phase: "finished" } },
+      { executionId: validId, revision: 2, data: { phase: "finished" } },
+    ],
+  ];
+  for (const listValue of badLists) {
+    await assert.rejects(
+      createController({
+        port: 0,
+        stateStore: {
+          ...stateStore,
+          async list() {
+            return listValue;
+          },
+        },
+        backend: emptyBackend,
+      }),
+      /browser_execution_journal_corrupt/,
+    );
+  }
+
   let workers = [];
   let removedWorkers = 0;
+  const archiveSha = "c".repeat(64);
   const backend = {
     preserveWorkersOnShutdown: true,
-    create: async () => {
-      throw Error("unused");
+    create: async (spec) => {
+      let attachedAdapter;
+      const worker = {
+        id: `worker/${spec.executionId}`,
+        executionId: spec.executionId,
+        incarnation: spec.incarnation,
+        profileId: spec.profileId,
+        origin: "http://127.0.0.1:9999",
+        closeChannel() {},
+        runtime: {
+          async request(req) {
+            if (req.op === "register")
+              return {
+                cdpUrl: `ws://127.0.0.1:9999/execution/${"a".repeat(64)}`,
+                viewerToken: "f".repeat(64),
+              };
+            if (req.op === "worker_status")
+              return {
+                protocol: "browser-sandbox.worker/v2",
+                session: { state: "live", generation: "g1" },
+              };
+            if (req.op === "finalize") {
+              await attachedAdapter.load();
+              await attachedAdapter.save();
+              await attachedAdapter.commit({
+                used: true,
+                graceful: true,
+                archive: { sha256: archiveSha, byteSize: 512 },
+              });
+              return {
+                stopped: true,
+                used: true,
+                graceful: true,
+                archive: { sha256: archiveSha, byteSize: 512 },
+              };
+            }
+            return {};
+          },
+          async attachStorage(_reg, adapter) {
+            attachedAdapter = adapter;
+            return { close() {} };
+          },
+          close() {},
+        },
+      };
+      workers = [worker];
+      return worker;
     },
     list: async () => workers,
     remove: async () => {
@@ -1783,6 +1868,22 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
   let c1Stopped = false;
   defer(() => (c1Stopped ? undefined : c1.stop({ finalize: true })));
 
+  // Uncertain create that committed on store reconciles via reread() on object-preserving store.
+  const execUncertain = randomUUID();
+  failAfterCreate = true;
+  await assert.rejects(
+    c1.command({ op: "register", executionId: execUncertain }),
+    /browser_execution_journal_unavailable/,
+  );
+  assert.equal(c1.bindings.get(execUncertain)?.revision, 1);
+  assert.equal(c1.bindings.get(execUncertain)?.pendingRecordData, undefined);
+  const finUncertain = await c1.command({
+    op: "finalize",
+    executionId: execUncertain,
+  });
+  assert.equal(finUncertain.stopped, true);
+  assert.equal(records.get(execUncertain)?.data?.phase, "finished");
+
   const execId = randomUUID();
   const reg = await c1.command({
     op: "register",
@@ -1794,6 +1895,14 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
   assert.equal(records.get(execId)?.data?.storageMode, "volume");
   assert.deepEqual(openedProfiles, ["acct-custom"]);
 
+  // Trigger lazy worker creation via CDP upgrade (upstream ws fails, but worker attaches storage).
+  const probeWs = new WebSocket(reg.wsEndpoint);
+  await new Promise((resolve) => {
+    probeWs.once("close", resolve);
+    probeWs.once("error", resolve);
+  });
+  assert.equal(records.get(execId)?.data?.phase, "active");
+
   const access = await c1.command({ op: "access_create", executionId: execId });
   assert.ok(access.viewerUrl);
   // Active lease prevents expiry while registered.
@@ -1804,7 +1913,7 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
   c1Stopped = true;
   assert.deepEqual(closedProfiles, ["acct-custom"]);
 
-  // Restart on the same in-memory stateStore: restores binding, grants, and volume adapter.
+  // Restart on the same in-memory stateStore: restores binding, grants, worker, and volume adapter.
   const c2 = await createController({
     port: 0,
     stateStore,
@@ -1818,6 +1927,12 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
 
   const fin = await c2.command({ op: "finalize", executionId: execId });
   assert.equal(fin.stopped, true);
+  assert.equal(fin.archive?.sha256, archiveSha);
+  assert.deepEqual(storageOps, [
+    "load:acct-custom",
+    "save:acct-custom",
+    "commit:acct-custom",
+  ]);
   assert.equal(records.get(execId)?.data?.phase, "finished");
   assert.equal(await c2.expireProfiles(), 1);
   const del = await c2.command({ op: "profile_delete", profileId: "acct-custom" });
@@ -1853,6 +1968,6 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
   defer(() => c3.stop({ finalize: true }));
   assert.equal(c3.bindings.has(execId), true);
   await c3.command({ op: "finalize", executionId: execId });
-  assert.equal(removedWorkers, 1);
+  assert.equal(removedWorkers, 2);
   assert.equal(records.get(execId)?.data?.phase, "finished");
 });

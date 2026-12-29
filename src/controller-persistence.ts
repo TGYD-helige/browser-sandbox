@@ -403,15 +403,20 @@ export function createBindingPersistence({
     };
     const write = async () => {
       // Unknown compatibility must retain the last published binding for rollback.
-      let recordData: Record<string, unknown> = data;
+      let rawRecordData: Record<string, unknown> = data;
       if (mode === "recovery-attempt" && binding.revision) {
         const existing = await store.read(binding.executionId);
         if (!existing) throw Error("browser_execution_record_changed");
-        recordData = {
+        rawRecordData = {
           ...existing.data,
           recoveryAttempts: data.recoveryAttempts,
         };
       }
+      // Normalize to JSON-equivalent shape so object-preserving ExecutionStateStore adapters
+      // match disk/Kubernetes stores during reread() reconciliation.
+      const recordData: Record<string, unknown> = JSON.parse(
+        JSON.stringify(rawRecordData),
+      );
       const reread = async () => {
         const record = await store.read(binding.executionId).catch((error) => {
           if (error?.code === "ENOENT") return undefined;
@@ -421,11 +426,12 @@ export function createBindingPersistence({
           if (binding.revision === 0) binding.pendingRecordData = undefined;
           return 0;
         }
+        const storedData = JSON.parse(JSON.stringify(record.data));
         if (
           [recordData, binding.pendingRecordData].some(
             (candidate) =>
               candidate &&
-              isDeepStrictEqual(record.data, JSON.parse(JSON.stringify(candidate))),
+              isDeepStrictEqual(storedData, JSON.parse(JSON.stringify(candidate))),
           )
         ) {
           binding.revision = record.revision;

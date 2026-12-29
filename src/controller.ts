@@ -19,7 +19,7 @@ import {
   validConfirmedCommit,
 } from "./controller-persistence.js";
 import { createControllerRecovery } from "./controller-recovery.js";
-import { createExecutionJournal } from "./execution-journal.js";
+import { createExecutionJournal, isExecutionRecord } from "./execution-journal.js";
 import type { StorageAdapter } from "./host-client.js";
 import { WorkerCleanupFailure } from "./lifecycle-errors.js";
 import { validProfileId } from "./local-profiles.js";
@@ -37,7 +37,7 @@ import {
 import { normalizeAllowedDomains } from "./network-policy.js";
 import { createSerialWork } from "./serial-work.js";
 import type { SessionStatus } from "./session.js";
-import type { ExecutionStateStore, ProfileStore } from "./storage.js";
+import type { ExecutionRecord, ExecutionStateStore, ProfileStore } from "./storage.js";
 import { createWorkerAdmission } from "./worker-admission.js";
 import {
   LEGACY_WORKER_PROTOCOL,
@@ -60,7 +60,7 @@ export interface ControllerOptions {
   /** Durable Profile archive store; default local-disk adapter owns a single private directory. */
   profileStore?: ProfileStore;
   /** Durable CAS execution state store (mutually exclusive with stateDirectory and ownership). */
-  stateStore?: ExecutionStateStore;
+  stateStore?: ExecutionStateStore & { list(): Promise<ExecutionRecord[]> };
   stateDirectory?: string;
   ownership?: ExecutionOwnership;
   replicas?: number;
@@ -451,7 +451,6 @@ export async function createController(options: ControllerOptions) {
     backend: options.backend,
     ownership,
     profileStore: options.profileStore,
-    getStore: () => journal,
     bindings,
     finished,
     profileLeases,
@@ -1538,45 +1537,49 @@ export async function createController(options: ControllerOptions) {
       const failure = await recovery.refreshOwnership();
       if (failure) throw failure;
       void ownership.watch();
-    } else if (options.stateDirectory) {
+    } else if (options.stateDirectory || options.stateStore) {
       if (!options.backend.list) throw Error("browser_worker_discovery_unavailable");
       const discovered = await options.backend.list(AbortSignal.timeout(30000));
       discoveredWorkers = discovered;
       const owned = new Map(discovered.map((worker) => [worker.id, worker]));
       const finishedRevisions = new Map<string, number>();
-      const localJournal = await createExecutionJournal({
-        directory: options.stateDirectory,
-        installationId: options.installationId,
-        onRecord: (record) =>
-          recovery.restoreRecord(record, discovered, owned, finishedRevisions),
-      });
-      journal = localJournal;
-      for (const id of localJournal.finishedIds()) rememberFinished(id);
-      for (const worker of owned.values())
-        await recovery.restoreOrphan(
-          worker,
-          localJournal.has(worker.executionId)
-            ? (finishedRevisions.get(worker.executionId) ?? 0)
-            : 0,
-        );
-    } else if (options.stateStore) {
-      if (!options.backend.list) throw Error("browser_worker_discovery_unavailable");
-      const discovered = await options.backend.list(AbortSignal.timeout(30000));
-      discoveredWorkers = discovered;
-      const owned = new Map(discovered.map((worker) => [worker.id, worker]));
-      const finishedRevisions = new Map<string, number>();
-      const knownIds = new Set<string>();
-      const records = (await options.stateStore.list?.()) ?? [];
-      for (const record of records) {
-        knownIds.add(record.executionId);
-        await recovery.restoreRecord(record, discovered, owned, finishedRevisions);
+      let hasFinishedRecord: (id: string) => boolean;
+      if (options.stateDirectory) {
+        const localJournal = await createExecutionJournal({
+          directory: options.stateDirectory,
+          installationId: options.installationId,
+          onRecord: (record) =>
+            recovery.restoreRecord(record, discovered, owned, finishedRevisions),
+        });
+        journal = localJournal;
+        for (const id of localJournal.finishedIds()) rememberFinished(id);
+        hasFinishedRecord = (id) => localJournal.has(id);
+      } else {
+        const stateStore = options.stateStore;
+        const records = await stateStore.list();
+        if (!Array.isArray(records)) throw Error("browser_execution_journal_corrupt");
+        if (records.length > 65536) throw Error("browser_execution_capacity_exceeded");
+        const seenIds = new Set<string>();
+        for (const record of records) {
+          if (
+            !record ||
+            typeof record.executionId !== "string" ||
+            !executionIdPattern.test(record.executionId) ||
+            !isExecutionRecord(record, record.executionId) ||
+            seenIds.has(record.executionId)
+          )
+            throw Error("browser_execution_journal_corrupt");
+          seenIds.add(record.executionId);
+          await recovery.restoreRecord(record, discovered, owned, finishedRevisions);
+        }
+        journal = stateStore;
+        for (const id of finishedRevisions.keys()) rememberFinished(id);
+        hasFinishedRecord = (id) => finishedRevisions.has(id);
       }
-      journal = options.stateStore;
-      for (const id of finishedRevisions.keys()) rememberFinished(id);
       for (const worker of owned.values())
         await recovery.restoreOrphan(
           worker,
-          knownIds.has(worker.executionId)
+          hasFinishedRecord(worker.executionId)
             ? (finishedRevisions.get(worker.executionId) ?? 0)
             : 0,
         );
@@ -1600,6 +1603,7 @@ export async function createController(options: ControllerOptions) {
     ingress.server.once("error", reject);
     ingress.server.listen(options.port ?? 8080, options.host ?? "127.0.0.1", resolve);
   }).catch(constructionFailed);
+  origin ??= `http://127.0.0.1:${(ingress.server.address() as AddressInfo).port}`;
   await new Promise<void>((resolve, reject) => {
     controlServer.once("error", reject);
     controlServer.listen(
@@ -1623,7 +1627,6 @@ export async function createController(options: ControllerOptions) {
     ? setInterval(() => void recovery.scanOwnership().catch(() => {}), reconciliationMs)
     : undefined;
   ownershipTimer?.unref();
-  origin ??= `http://127.0.0.1:${(ingress.server.address() as AddressInfo).port}`;
   return {
     controlOrigin: `http://127.0.0.1:${(controlServer.address() as AddressInfo).port}`,
     origin,
