@@ -196,7 +196,7 @@ export function createControllerIngress(deps: ControllerIngressDeps) {
         AbortSignal.timeout(executionRequestTimeout(match[2] === "/auth")),
       ]);
       if (match[2] === "/session") {
-        if (req.method === "POST") addAbortSignal(signal, req);
+        addAbortSignal(signal, req);
         const action = await readSessionRequest(req, res);
         if (!action) return;
         const result = await command(

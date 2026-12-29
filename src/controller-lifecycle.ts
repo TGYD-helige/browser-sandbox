@@ -50,6 +50,7 @@ export function confirmStop(
     incarnation: string;
     confirmedCommit?: { incarnation: string; result: Record<string, unknown> };
     endpoint?: unknown;
+    infrastructureOnly?: boolean;
     cleanupUnconfirmed?: boolean;
     reclaimReason?: string;
     recoveryError?: string;
@@ -78,6 +79,7 @@ export function confirmStop(
       if (binding.profileId) throw Error("browser_worker_stop_unconfirmed");
       result = { stopped: true, used: true, graceful: false };
     } else if (
+      binding.infrastructureOnly ||
       binding.cleanupUnconfirmed ||
       (!binding.endpoint && binding.reclaimReason !== "orphan")
     ) {

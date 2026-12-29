@@ -56,8 +56,7 @@ export async function readSessionRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<{ action?: string; durationMs?: number } | undefined> {
-  if (req.method === "GET") return { action: "status" };
-  if (req.method !== "POST") {
+  if (req.method !== "POST" && req.method !== "GET") {
     res.writeHead(405).end();
     return;
   }
@@ -69,8 +68,9 @@ export async function readSessionRequest(
       res.writeHead(413).end();
       return;
     }
-    chunks.push(chunk);
+    if (req.method === "POST") chunks.push(chunk);
   }
+  if (req.method === "GET") return { action: "status" };
   try {
     const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (input && typeof input === "object" && !Array.isArray(input)) return input;

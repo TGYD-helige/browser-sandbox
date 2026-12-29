@@ -83,7 +83,13 @@ for (const managed of [false, true]) {
       assert.equal(res.status, 200);
       assert.equal((await res.json()).state, "unused");
     }
-    assert.equal((await post(body + " ")).status, 413);
+    assert.equal((await post(`${body} `)).status, 413);
+    const get = request(url, { headers: { "content-length": 8193 } });
+    const response = once(get, "response");
+    get.end(`${body} `);
+    const [oversized] = await response;
+    oversized.resume();
+    assert.equal(oversized.statusCode, 413);
     assert.equal((await post("[]")).status, 400);
     assert.equal((await post("{")).status, 400);
     assert.equal((await fetch(url, { method: "PUT" })).status, 405);

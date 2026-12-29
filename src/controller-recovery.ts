@@ -595,11 +595,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       slot: admission.restore(),
       registeredAt: Date.now(),
       lastActivityAt: Date.now(),
-      phase: worker.infrastructureOnly ? "cleanup-pending" : "recovery-required",
-      stopConfirmed: worker.infrastructureOnly ? true : undefined,
-      finalResult: worker.infrastructureOnly
-        ? { stopped: true, used: false }
-        : undefined,
+      phase: "recovery-required",
       reclaimReason: "orphan",
       fencePending:
         ownership && !worker.infrastructureOnly && !worker.stopped ? true : undefined,
@@ -609,6 +605,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       life: new AbortController(),
       revoked: true,
     };
+    if (worker.infrastructureOnly) confirmStop(binding, { kind: "exited" });
     bindings.set(binding.executionId, binding);
     if (binding.profileId && !binding.infrastructureOnly) {
       if (profileLeases.has(binding.profileId))
