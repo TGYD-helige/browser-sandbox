@@ -8,6 +8,9 @@ import { pipeline } from "node:stream/promises";
 import type { StorageAdapter } from "./host-client.js";
 import { validProfileId } from "./local-profiles.js";
 import { MAX_ARCHIVE_BYTES } from "./profiles.js";
+import type { ProfileStore } from "./storage.js";
+
+export type { ProfileStore } from "./storage.js";
 
 interface StoredProfile {
   profileId: string;
@@ -69,7 +72,7 @@ export async function createProfileStore({
   maxGrants = 1024,
   idleTtlMs,
   now = Date.now,
-}: ProfileStoreOptions) {
+}: ProfileStoreOptions): Promise<ProfileStore> {
   const origin = new URL(baseUrl);
   if (
     !path.isAbsolute(root) ||

@@ -115,6 +115,12 @@ async function extract(
   cookiesOnly = false,
 ) {
   const unpack = tar().extract();
+  const madeDirs = new Set<string>();
+  const ensureDir = async (dir: string) => {
+    if (madeDirs.has(dir)) return;
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    madeDirs.add(dir);
+  };
   let bytes = 0,
     count = 0,
     cookiesExtracted = false;
@@ -140,10 +146,10 @@ async function extract(
       }
       const target = path.join(root, header.name);
       if (header.type === "directory") {
-        await fs.mkdir(target, { recursive: true, mode: 0o700 });
+        await ensureDir(target);
         stream.resume();
       } else {
-        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        await ensureDir(path.dirname(target));
         await pipeline(
           stream,
           createWriteStream(target, { flags: "wx", mode: 0o600 }),

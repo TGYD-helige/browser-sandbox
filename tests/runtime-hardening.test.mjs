@@ -1652,3 +1652,207 @@ test("restoreOrphan updates pre-existing finished record before acquireProfile a
   assert.equal(storageAttached, 1);
   assert.equal(workerFinalized, 1);
 });
+
+test("controller accepts custom ExecutionStateStore and ProfileStore seams without disk or K8s", async (t) => {
+  const defer = lifoCleanup(t);
+  const records = new Map();
+  const stateStore = {
+    async read(id) {
+      const found = records.get(id);
+      return found ? structuredClone(found) : undefined;
+    },
+    async list() {
+      return [...records.values()].map((rec) => structuredClone(rec));
+    },
+    async create(id, data) {
+      if (records.has(id)) throw Error("browser_execution_revoked");
+      const rec = { executionId: id, revision: 1, data: structuredClone(data) };
+      records.set(id, rec);
+      return structuredClone(rec);
+    },
+    async update(id, revision, data) {
+      const current = records.get(id);
+      if (!current || current.revision !== revision)
+        throw Error("browser_execution_record_changed");
+      const rec = {
+        executionId: id,
+        revision: revision + 1,
+        data: structuredClone(data),
+      };
+      records.set(id, rec);
+      return structuredClone(rec);
+    },
+  };
+
+  const openedProfiles = [];
+  const closedProfiles = [];
+  const deletedProfiles = [];
+  let expireCalls = 0;
+  const customProfileStore = {
+    open(profileId) {
+      openedProfiles.push(profileId);
+      return {
+        async load() {
+          return { seed: null };
+        },
+        async save() {
+          return {
+            target: {
+              url: `https://object-store.invalid/presigned/${profileId}`,
+              key: "b".repeat(64),
+            },
+          };
+        },
+        async commit() {
+          return {};
+        },
+        async close() {
+          closedProfiles.push(profileId);
+        },
+      };
+    },
+    async handle() {
+      return false;
+    },
+    async delete(profileId) {
+      deletedProfiles.push(profileId);
+      return true;
+    },
+    async expire(_signal, isLeased) {
+      expireCalls++;
+      return isLeased?.("acct-custom") ? 0 : 1;
+    },
+    async close() {},
+  };
+
+  // Validate mutual exclusion and list() requirement on stateStore.
+  await assert.rejects(
+    createController({
+      port: 0,
+      stateStore,
+      stateDirectory: "/tmp/unused",
+      backend: {
+        create: async () => {
+          throw Error("unused");
+        },
+        list: async () => [],
+        remove: async () => {},
+      },
+    }),
+    /browser_controller_configuration_invalid/,
+  );
+  await assert.rejects(
+    createController({
+      port: 0,
+      stateStore: {
+        read: stateStore.read,
+        create: stateStore.create,
+        update: stateStore.update,
+      },
+      backend: {
+        create: async () => {
+          throw Error("unused");
+        },
+        list: async () => [],
+        remove: async () => {},
+      },
+    }),
+    /browser_controller_configuration_invalid/,
+  );
+
+  let workers = [];
+  let removedWorkers = 0;
+  const backend = {
+    preserveWorkersOnShutdown: true,
+    create: async () => {
+      throw Error("unused");
+    },
+    list: async () => workers,
+    remove: async () => {
+      removedWorkers++;
+      workers = [];
+    },
+  };
+
+  const c1 = await createController({
+    port: 0,
+    stateStore,
+    profileStore: customProfileStore,
+    backend,
+  });
+  let c1Stopped = false;
+  defer(() => (c1Stopped ? undefined : c1.stop({ finalize: true })));
+
+  const execId = randomUUID();
+  const reg = await c1.command({
+    op: "register",
+    executionId: execId,
+    profileId: "acct-custom",
+  });
+  assert.match(reg.wsEndpoint, /^ws:\/\//);
+  assert.equal(records.get(execId)?.data?.phase, "registered");
+  assert.equal(records.get(execId)?.data?.storageMode, "volume");
+  assert.deepEqual(openedProfiles, ["acct-custom"]);
+
+  const access = await c1.command({ op: "access_create", executionId: execId });
+  assert.ok(access.viewerUrl);
+  // Active lease prevents expiry while registered.
+  assert.equal(await c1.expireProfiles(), 0);
+  assert.equal(expireCalls, 1);
+
+  await c1.stop({ preserveWorkers: true });
+  c1Stopped = true;
+  assert.deepEqual(closedProfiles, ["acct-custom"]);
+
+  // Restart on the same in-memory stateStore: restores binding, grants, and volume adapter.
+  const c2 = await createController({
+    port: 0,
+    stateStore,
+    profileStore: customProfileStore,
+    backend,
+  });
+  let c2Stopped = false;
+  defer(() => (c2Stopped ? undefined : c2.stop({ finalize: true })));
+  assert.equal(c2.bindings.get(execId)?.profileId, "acct-custom");
+  assert.equal(openedProfiles.length, 2);
+
+  const fin = await c2.command({ op: "finalize", executionId: execId });
+  assert.equal(fin.stopped, true);
+  assert.equal(records.get(execId)?.data?.phase, "finished");
+  assert.equal(await c2.expireProfiles(), 1);
+  const del = await c2.command({ op: "profile_delete", profileId: "acct-custom" });
+  assert.equal(del.deleted, true);
+  assert.deepEqual(deletedProfiles, ["acct-custom"]);
+
+  await c2.stop({ finalize: true });
+  c2Stopped = true;
+
+  // Restart with a stopped orphan matching the previously finished executionId.
+  workers = [
+    {
+      id: "worker/orphan-after-finish",
+      executionId: execId,
+      incarnation: randomUUID(),
+      profileId: "acct-custom",
+      origin: "http://127.0.0.1:9999",
+      stopped: true,
+      closeChannel() {},
+      runtime: {
+        request: async () => ({}),
+        attachStorage: async () => ({ close() {} }),
+        close() {},
+      },
+    },
+  ];
+  const c3 = await createController({
+    port: 0,
+    stateStore,
+    profileStore: customProfileStore,
+    backend,
+  });
+  defer(() => c3.stop({ finalize: true }));
+  assert.equal(c3.bindings.has(execId), true);
+  await c3.command({ op: "finalize", executionId: execId });
+  assert.equal(removedWorkers, 1);
+  assert.equal(records.get(execId)?.data?.phase, "finished");
+});
