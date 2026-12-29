@@ -677,8 +677,10 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       }
     }
     if (binding.recoveryError) {
-      if (ownership && !worker.infrastructureOnly && !worker.stopped)
-        binding.fencePending = true;
+      if (!worker.infrastructureOnly && !worker.stopped) {
+        if (ownership) binding.fencePending = true;
+        binding.protocolUnverified = true;
+      }
       await persist(binding);
       return;
     }

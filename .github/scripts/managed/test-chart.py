@@ -391,6 +391,45 @@ class ChartTest(unittest.TestCase):
         mounts = deployment["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
         self.assertTrue(next(mount for mount in mounts if mount["name"] == "controller-data")["readOnly"])
 
+    def test_host_storage_egress_validates_ipv6_forms_and_rejects_invalid(self):
+        for address in [
+            "fd00::2",
+            "fd00:1:2:3:4:5:6::",
+            "2001:db8::192.0.2.1",
+            "::ffff:192.0.2.1",
+            "::192.0.2.1",
+            "::1",
+            "::",
+            "2001:db8:1:2:3:4:5:6",
+            "1:2:3:4:5:6:192.0.2.1",
+        ]:
+            with self.subTest(valid=address):
+                resources = render(
+                    "--set", f"networkPolicy.storageEgress[0].address={address}",
+                    "--set", "networkPolicy.storageEgress[0].port=9083",
+                )
+                policy = next(item for item in resources if item["kind"] == "NetworkPolicy")
+                self.assertEqual(
+                    policy["spec"]["egress"][-1]["to"][0]["ipBlock"]["cidr"],
+                    f"{address}/128",
+                )
+        for address in [
+            "10.42.1.2/32",
+            "fd00::2/128",
+            "fd00:::2",
+            "2001:db8::1::2",
+            "1:2:3:4:5:6:7:8:9",
+            "1:2:3:4:5:6:7:192.0.2.1",
+            "10.42.1.999",
+            "storage.example.com",
+        ]:
+            with self.subTest(invalid=address):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    render(
+                        "--set", f"networkPolicy.storageEgress[0].address={address}",
+                        "--set", "networkPolicy.storageEgress[0].port=9083",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

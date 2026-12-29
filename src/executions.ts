@@ -512,6 +512,15 @@ export async function createExecutions({
       }
       // No await separates the idle recheck from close() revoking this execution.
       let result: any = { used: !!entry.browserRequested };
+      if (
+        entry.profileId &&
+        entry.storageRequired &&
+        (entry.profileUsed || entry.starting)
+      ) {
+        entry.finalizing = true;
+        await close(entry, false);
+        if (signal?.aborted) fail("browser_request_cancelled");
+      }
       if (entry.profileId && entry.profileUsed && entry.storageRequired) {
         result = await command(
           { ...request, op: "profile_finalize" },
@@ -532,7 +541,8 @@ export async function createExecutions({
         fail("browser_host_authority_required");
       const entry = executions.get(request.executionId);
       if (!entry) return { status: "absent" };
-      if (!entry.storageRequired || !entry.profileUsed) return { used: false };
+      if (!entry.storageRequired || (!entry.profileUsed && !entry.starting))
+        return { used: false };
       entry.finalizing = true;
       await close(entry, false);
       if (signal?.aborted) fail("browser_request_cancelled");
@@ -580,6 +590,15 @@ export async function createExecutions({
       fail("browser_request_invalid");
     const entry = executions.get(request.executionId);
     if (entry?.profileId && !host) fail("browser_host_authority_required");
+    if (
+      request.op === "finish" &&
+      entry?.storageRequired &&
+      entry.starting &&
+      !entry.profileUsed
+    ) {
+      entry.finalizing = true;
+      await close(entry, false, signal);
+    }
     if (
       request.op === "finish" &&
       entry?.storageRequired &&
@@ -885,9 +904,10 @@ export async function createExecutions({
       const cleanup = await Promise.allSettled(
         [...executions.values()].map(async (entry) => {
           try {
-            if (entry.storageRequired && entry.profileUsed) {
+            if (entry.storageRequired && (entry.profileUsed || entry.starting)) {
+              entry.finalizing = true;
               await close(entry, false);
-              fail("browser_profile_save_unconfirmed");
+              if (entry.profileUsed) fail("browser_profile_save_unconfirmed");
             }
             await close(entry, true);
           } catch (error) {

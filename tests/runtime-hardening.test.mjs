@@ -19,6 +19,7 @@ import { createGrantRegistry } from "../dist/controller-grants.js";
 import { createDockerBackend } from "../dist/docker-backend.js";
 import { createExecutions } from "../dist/executions.js";
 import { transferFile } from "../dist/files.js";
+import { createKubernetesClient, KubernetesError } from "../dist/kubernetes-api.js";
 import { createKubernetesBackend } from "../dist/kubernetes-backend.js";
 import { drainKubernetesWorkers } from "../dist/kubernetes-drain.js";
 import { createKubernetesOwnership } from "../dist/kubernetes-ownership.js";
@@ -920,8 +921,18 @@ test("cdp-proxy ignores non-int32/malformed/binary command IDs, counts duplicate
   await once(client, "open");
   const waitForCount = async (count) => {
     const deadline = Date.now() + 5000;
-    while (upstreamReceived.length < count && Date.now() < deadline)
-      await waitReceived.promise;
+    while (upstreamReceived.length < count) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      let timer;
+      await Promise.race([
+        waitReceived.promise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, remaining);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
     assert.equal(upstreamReceived.length, count);
   };
 
@@ -1598,6 +1609,7 @@ test("restoreOrphan updates pre-existing finished record before acquireProfile a
   });
   defer(() => profileStore.close());
 
+  let advertisedProtocol = "browser-sandbox.worker/v3";
   const worker = {
     id: "pod/live-orphan",
     executionId: execId,
@@ -1609,7 +1621,7 @@ test("restoreOrphan updates pre-existing finished record before acquireProfile a
       async request(req) {
         if (req.op === "worker_status")
           return {
-            protocol: "browser-sandbox.worker/v3",
+            protocol: advertisedProtocol,
             session: { state: "live", generation: "g1" },
           };
         if (req.op === "finalize") {
@@ -1645,7 +1657,16 @@ test("restoreOrphan updates pre-existing finished record before acquireProfile a
   assert.equal(acquireAttempts, 1);
   assert.equal(records.get(execId)?.data?.profileAcquired, false);
 
-  // Subsequent finalize retries acquireProfile + volume bindStorage + attachWorkerStorage.
+  // Explicit finalize must validate protocol even after initial storage recovery failed.
+  await assert.rejects(
+    controller.command({ op: "finalize", executionId: execId }),
+    /browser_worker_protocol_unsupported/,
+  );
+  assert.equal(workerFinalized, 0);
+
+  // Once the orphan advertises a supported protocol, explicit finalize retries storage and finishes.
+  advertisedProtocol = "browser-sandbox.worker/v2";
+  controller.bindings.get(execId).recoveryError = undefined;
   const fin = await controller.command({ op: "finalize", executionId: execId });
   assert.equal(fin.stopped, true);
   assert.equal(acquireAttempts, 2);
@@ -1970,4 +1991,204 @@ test("controller accepts custom ExecutionStateStore and ProfileStore seams witho
   await c3.command({ op: "finalize", executionId: execId });
   assert.equal(removedWorkers, 2);
   assert.equal(records.get(execId)?.data?.phase, "finished");
+});
+
+test("executions finalize, finish, and stop settle pending startup before evaluating profileUsed", async (t) => {
+  const defer = lifoCleanup(t);
+  const dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), "bs-exec-settle-"));
+  defer(() => fs.rm(dataRoot, { recursive: true, force: true }));
+  const archiveSha = "d".repeat(64);
+
+  const makeHarness = async () => {
+    let launchStarted = Promise.withResolvers();
+    let launchGate = Promise.withResolvers();
+    let saveCalls = 0;
+    let commitCalls = 0;
+    let releaseCalls = 0;
+    let abandonCalls = 0;
+    const executions = await createExecutions({
+      dataRoot: await fs.mkdtemp(path.join(dataRoot, "run-")),
+      maxBrowsers: 2,
+      startupTimeoutMs: 5000,
+      maxSessionMs: 60_000,
+      getPort: () => 42020,
+      profileStore: {
+        async acquire(profileId) {
+          const root = path.join(dataRoot, "profiles", profileId);
+          const profileDir = path.join(root, "profile");
+          await fs.mkdir(profileDir, { recursive: true });
+          return {
+            root,
+            profileDir,
+            async release() {
+              releaseCalls++;
+            },
+            async destroy() {},
+            async abandon() {
+              abandonCalls++;
+            },
+          };
+        },
+        async prepare() {},
+        async cleanup() {},
+      },
+      profileArchive: {
+        async restore(entry) {
+          await fs.mkdir(entry.profileDir, { recursive: true });
+          entry.profileRestored = true;
+          entry.profileVersion = "Google Chrome 146.0.7680.177";
+          return { mode: "fresh" };
+        },
+        async save() {
+          saveCalls++;
+          return { used: true, archive: { sha256: archiveSha, byteSize: 128 } };
+        },
+      },
+      launch: async () => {
+        launchStarted.resolve();
+        await launchGate.promise;
+        return {
+          endpoint: "ws://127.0.0.1:42020/devtools/browser/fake",
+          async close() {},
+        };
+      },
+    });
+    const startPending = async (profileId, uid) => {
+      launchStarted = Promise.withResolvers();
+      launchGate = Promise.withResolvers();
+      const executionId = randomUUID();
+      const reg = await executions.dispatch(
+        {
+          op: "register",
+          executionId,
+          profileId,
+          storage: true,
+          executorUid: uid,
+        },
+        AbortSignal.timeout(5000),
+      );
+      const entry = executions.resolve(
+        new URL(reg.wsEndpoint).pathname.split("/").at(-1),
+      );
+      entry.archiveChannels = new Set([
+        {
+          async request(op) {
+            if (op === "load") return { seed: null };
+            if (op === "save")
+              return { target: { url: "http://127.0.0.1/u", key: "a".repeat(64) } };
+            commitCalls++;
+            return { confirmedSha: archiveSha };
+          },
+        },
+      ]);
+      const startPromise = executions.ensureStarted(entry);
+      await launchStarted.promise;
+      return { executionId, entry, startPromise };
+    };
+    return {
+      executions,
+      startPending,
+      releaseLaunch: () => launchGate.resolve(),
+      counts: () => ({ saveCalls, commitCalls, releaseCalls, abandonCalls }),
+    };
+  };
+
+  // 1. Combined finalize during pending launch that succeeds must save and commit before releasing.
+  const h1 = await makeHarness();
+  defer(() => h1.executions.stop().catch(() => {}));
+  const p1 = await h1.startPending("p-settle-finalize", 100101);
+  const finPromise = h1.executions.dispatch(
+    { op: "finalize", executionId: p1.executionId },
+    AbortSignal.timeout(5000),
+  );
+  h1.releaseLaunch();
+  const finResult = await finPromise;
+  await p1.startPromise;
+  assert.equal(finResult.stopped, true);
+  assert.equal(h1.counts().saveCalls, 1);
+  assert.equal(h1.counts().commitCalls, 1);
+  assert.equal(h1.counts().releaseCalls, 1);
+
+  // 2. Bare finish during pending launch that succeeds must reject without releasing the Profile.
+  const h2 = await makeHarness();
+  defer(() => h2.executions.stop().catch(() => {}));
+  const p2 = await h2.startPending("p-settle-finish", 100102);
+  const finishPromise = h2.executions.dispatch(
+    { op: "finish", executionId: p2.executionId },
+    AbortSignal.timeout(5000),
+  );
+  h2.releaseLaunch();
+  await assert.rejects(finishPromise, /browser_profile_save_unconfirmed/);
+  await p2.startPromise;
+  assert.equal(h2.counts().releaseCalls, 0);
+  assert.ok(
+    h2.executions.get(p2.executionId),
+    "unconfirmed entry must remain retained",
+  );
+
+  // 3. stop() during pending launch that succeeds must fail save_unconfirmed and abandon instead of releasing.
+  const h3 = await makeHarness();
+  const p3 = await h3.startPending("p-settle-stop", 100103);
+  const stopPromise = h3.executions.stop();
+  h3.releaseLaunch();
+  await assert.rejects(stopPromise, (err) =>
+    err.errors?.some((inner) => inner?.message === "browser_profile_save_unconfirmed"),
+  );
+  await p3.startPromise;
+  assert.equal(h3.counts().releaseCalls, 0);
+  assert.equal(h3.counts().abandonCalls, 1);
+});
+
+test("createKubernetesClient retries once with refreshed tokenFile after cached-token 401", async (t) => {
+  const defer = lifoCleanup(t);
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bs-k8s-token-"));
+  defer(() => fs.rm(dir, { recursive: true, force: true }));
+  const tokenFile = path.join(dir, "token");
+  await fs.writeFile(tokenFile, "token-v1");
+
+  let expectedToken = "token-v1";
+  const seenAuth = [];
+  const server = createServer((req, res) => {
+    seenAuth.push(req.headers.authorization);
+    if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+      res.writeHead(401, { "content-type": "application/json" }).end("{}");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}');
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  defer(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const client = createKubernetesClient({
+    apiServer: `http://127.0.0.1:${server.address().port}`,
+    tokenFile,
+  });
+
+  // First call caches token-v1.
+  assert.deepEqual(
+    await client("/api/v1/test", "GET", undefined, AbortSignal.timeout(5000)),
+    { ok: true },
+  );
+  assert.deepEqual(seenAuth, ["Bearer token-v1"]);
+
+  // Rotate token on server and on disk within the cache window: next call transparently refreshes and succeeds.
+  expectedToken = "token-v2";
+  await fs.writeFile(tokenFile, "token-v2");
+  assert.deepEqual(
+    await client("/api/v1/test", "GET", undefined, AbortSignal.timeout(5000)),
+    { ok: true },
+  );
+  assert.deepEqual(seenAuth, ["Bearer token-v1", "Bearer token-v1", "Bearer token-v2"]);
+
+  // If the refreshed token is also rejected, retry at most once and surface the 401.
+  expectedToken = "token-v3";
+  await assert.rejects(
+    client("/api/v1/test", "GET", undefined, AbortSignal.timeout(5000)),
+    (err) => err instanceof KubernetesError && err.status === 401,
+  );
+  assert.equal(seenAuth.length, 5);
 });
