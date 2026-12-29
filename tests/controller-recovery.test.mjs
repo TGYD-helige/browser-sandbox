@@ -582,6 +582,27 @@ test("idle reclamation keeps retained sessions and failed status reads; maximum 
   assert.equal(f.resources.size, 0);
 });
 
+test("an unconfirmed idle stop cannot poison the recovery journal", async (t) => {
+  const f = await fixture(t);
+  const controller = await f.start();
+  const executionId = randomUUID();
+  const endpoint = await controller.command({ op: "register", executionId });
+  await fetch(fileUrl(controller, endpoint));
+  const [worker] = f.resources.values();
+  const original = worker.runtime.request;
+  worker.runtime.request = async (input) =>
+    input.op === "finalize" && input.ifIdle ? { stopped: false } : original(input);
+  await assert.rejects(
+    controller.command({ op: "finalize", executionId, ifIdle: true }),
+    /browser_worker_stop_unconfirmed/,
+  );
+  assert.equal(f.resources.size, 1);
+  await controller.stop();
+  const restarted = await f.start();
+  await restarted.reconcile();
+  assert.equal(f.resources.size, 0);
+});
+
 test("failed deletion retries only infrastructure after confirmed finalization, including after restart", async (t) => {
   const f = await fixture(t);
   const controller = await f.start();

@@ -60,6 +60,36 @@ test("remote CDP, files and observation work without bypassing the local UID che
 });
 
 for (const managed of [false, true]) {
+  test(`access and session byte limits (${managed ? "managed" : "standalone"})`, {
+    timeout: 5000,
+  }, async (t) => {
+    const f = await fixture(t, {}, {}, managed);
+    for (const options of [
+      { durationMs: null },
+      { durationMs: 0 },
+      { durationMs: 1800001 },
+      { actorId: "bad actor" },
+      { control: 1 },
+      { resize: "true" },
+    ])
+      await assert.rejects(f.issue(options), /browser_access_request_invalid/);
+    const access = await f.issue({ durationMs: 1800000, actorId: "a".repeat(128) });
+    const url = access.cdpUrl.replace(/^ws/, "http") + "/session";
+    const post = (body) => fetch(url, { method: "POST", body });
+    const json = JSON.stringify({ action: "status", extra: "中" });
+    const body = json + " ".repeat(8192 - Buffer.byteLength(json));
+    for (const input of [body.slice(0, -1), body]) {
+      const res = await post(input);
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).state, "unused");
+    }
+    assert.equal((await post(body + " ")).status, 413);
+    assert.equal((await post("[]")).status, 400);
+    assert.equal((await post("{")).status, 400);
+    assert.equal((await fetch(url, { method: "PUT" })).status, 405);
+    assert.equal(f.launches, 0);
+  });
+
   test(`CDP-only access issues one expiring grant without changing viewer handback (${managed ? "managed" : "standalone"})`, {
     timeout: 5000,
   }, async (t) => {

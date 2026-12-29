@@ -334,6 +334,33 @@ test("restart discards interrupted staging only after validating the durable ind
   );
 });
 
+test("restart validates each archive once and rejects hard links before staging cleanup", async (t) => {
+  const f = await fixture(t);
+  const adapter = f.store.open("account");
+  const saved = await upload(adapter, Buffer.from("confirmed"));
+  await adapter.commit(saved, signal());
+  await adapter.close();
+  const file = path.join(f.root, saved.archive.objectKey + ".archive");
+  const stage = path.join(f.root, "0".repeat(64) + ".upload");
+  const link = path.join(f.root, "other");
+  await f.store.close();
+  await fs.writeFile(stage, "staged");
+  await fs.link(file, link);
+  await assert.rejects(f.restart(), /browser_profile_store_invalid/);
+  assert.equal(await fs.readFile(stage, "utf8"), "staged");
+  await fs.unlink(link);
+  const stat = fs.lstat;
+  let reads = 0;
+  t.mock.method(fs, "lstat", async (name, ...args) => {
+    if (name === file) reads++;
+    return stat(name, ...args);
+  });
+  await f.restart();
+  assert.equal(reads, 1);
+  assert.equal(await fs.readFile(file, "utf8"), "confirmed");
+  await assert.rejects(fs.stat(stage), { code: "ENOENT" });
+});
+
 test("lost store metadata is unknown state and cannot erase existing archives", async (t) => {
   const f = await fixture(t);
   const adapter = f.store.open("account");

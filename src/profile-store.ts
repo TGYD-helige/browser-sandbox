@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { mapBounded } from "./concurrency.js";
 import type { StorageAdapter } from "./host-client.js";
 import { validProfileId } from "./local-profiles.js";
 import { MAX_ARCHIVE_BYTES } from "./profiles.js";
@@ -100,6 +101,7 @@ export async function createProfileStore({
   const indexFile = path.join(root, "index.json");
   let profiles: Record<string, StoredProfile> = {};
   let initialized = false;
+  const referenced = new Map<string, number>();
   try {
     const handle = await fs.open(indexFile, constants.O_RDONLY | constants.O_NOFOLLOW);
     let data: any;
@@ -124,30 +126,32 @@ export async function createProfileStore({
       Array.isArray(data.profiles)
     )
       throw invalid();
-    for (const [id, record] of Object.entries(data.profiles) as [
-      string,
-      StoredProfile,
-    ][]) {
-      if (
-        !record ||
-        !validProfileId(record.profileId) ||
-        profileKey(record.profileId) !== id ||
-        !validArchive(record.archive, true) ||
-        !hex(record.key, 64) ||
-        !Number.isSafeInteger(record.lastUsed) ||
-        record.lastUsed < 0
-      )
-        throw invalid();
-      const object = await fs.lstat(
-        path.join(root, `${record.archive.objectKey}.archive`),
-      );
-      if (
-        !object.isFile() ||
-        object.size !== record.archive.byteSize ||
-        object.mode & 0o077
-      )
-        throw invalid();
-    }
+    await mapBounded(
+      Object.entries<StoredProfile>(data.profiles),
+      8,
+      async ([id, record]) => {
+        if (
+          !record ||
+          !validProfileId(record.profileId) ||
+          profileKey(record.profileId) !== id ||
+          !validArchive(record.archive, true) ||
+          !hex(record.key, 64) ||
+          !Number.isSafeInteger(record.lastUsed) ||
+          record.lastUsed < 0
+        )
+          throw invalid();
+        const name = `${record.archive.objectKey}.archive`;
+        const object = await fs.lstat(path.join(root, name));
+        if (
+          !object.isFile() ||
+          object.nlink !== 1 ||
+          object.size !== record.archive.byteSize ||
+          object.mode & 0o077
+        )
+          throw invalid();
+        referenced.set(name, object.size);
+      },
+    );
     profiles = data.profiles;
     initialized = true;
   } catch (error) {
@@ -162,22 +166,19 @@ export async function createProfileStore({
       throw invalid();
   }
   let diskBytes = 0;
-  const referenced = new Set(
-    Object.values(profiles).map((record) => `${record.archive.objectKey}.archive`),
-  );
   for (const entry of await fs.readdir(root, { withFileTypes: true })) {
     if (!/^[a-f0-9]{64}\.(archive|upload|index)$/.test(entry.name)) continue;
+    const size = referenced.get(entry.name);
+    if (size !== undefined) {
+      diskBytes += size;
+      continue;
+    }
     const filename = path.join(root, entry.name);
     const item = await fs.lstat(filename);
     if (!item.isFile() || item.nlink !== 1) throw invalid();
-    if (!initialized) {
-      if (!entry.name.endsWith(".index")) throw invalid();
-      await fs.unlink(filename);
-      continue;
-    }
-    if (referenced.has(entry.name)) diskBytes += item.size;
-    // Unconfirmed upload keys existed only in the old process. Keep every indexed object.
-    else await fs.unlink(filename);
+    if (!initialized && !entry.name.endsWith(".index")) throw invalid();
+    // Only remove abandoned uploads after all confirmed archives have passed validation.
+    await fs.unlink(filename);
   }
   const grants = new Map<string, Grant>();
   const sessions = new Map<string, AbortController>();
@@ -395,14 +396,13 @@ export async function createProfileStore({
             );
             await serial(async () => {
               if (poisoned) return;
-              for (const objectKey of objects) {
-                if (
-                  !Object.values(profiles).some(
-                    (record) => record.archive.objectKey === objectKey,
-                  )
-                )
-                  await removeObject(objectKey);
+              if (!objects.size) return;
+              // A session may have staged many objects. Scan the index only once.
+              for (const id in profiles) {
+                objects.delete(profiles[id].archive.objectKey);
+                if (!objects.size) return;
               }
+              for (const objectKey of objects) await removeObject(objectKey);
             }, true);
             if (sessions.get(profileId) === session) sessions.delete(profileId);
           })().catch((error) => {

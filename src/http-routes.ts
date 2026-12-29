@@ -1,3 +1,4 @@
+import { readSessionRequest } from "./access-protocol.js";
 import { transferFile } from "./files.js";
 export function createHttpHandler({
   executions,
@@ -90,11 +91,6 @@ export function createHttpHandler({
           res.end();
           return;
         }
-        if (!["GET", "POST"].includes(req.method)) {
-          res.writeHead(405);
-          res.end();
-          return;
-        }
         const starting = entry.starting;
         const abort = new AbortController();
         const timer = setTimeout(() => {
@@ -107,27 +103,8 @@ export function createHttpHandler({
         };
         res.once("close", disconnected);
         try {
-          let request: Record<string, any> = {
-            action: "status",
-            durationMs: undefined,
-          };
-          if (req.method === "POST") {
-            const chunks: Buffer[] = [];
-            let size = 0;
-            for await (const chunk of req) {
-              size += chunk.length;
-              if (size > 8192) {
-                res.writeHead(413);
-                res.end();
-                return;
-              }
-              chunks.push(chunk);
-            }
-            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-              throw Error("browser_request_invalid");
-            request = parsed;
-          }
+          const request = await readSessionRequest(req, res);
+          if (!request) return;
           if (request.action === "stop") onSessionStop?.(req, res);
           const result = await executions.dispatch(
             {
