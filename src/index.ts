@@ -55,3 +55,8 @@ export {
 } from "./runtime-provider.js";
 export type { SessionAction, SessionState, SessionStatus } from "./session.js";
 export { sessionRequest } from "./session.js";
+export type {
+  ExecutionRecord,
+  ExecutionStateStore,
+  ProfileStore,
+} from "./storage.js";

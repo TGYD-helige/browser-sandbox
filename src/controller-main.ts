@@ -140,7 +140,9 @@ const controller = await createController({
   directCdpToken: process.env.BROWSER_DIRECT_CDP_TOKEN,
   controlPort: Number(process.env.BROWSER_HOST_CONTROL_PORT ?? 8082),
   controlHost: process.env.BROWSER_HOST_CONTROL_HOST ?? "127.0.0.1",
-  viewerOrigins: process.env.BROWSER_VIEWER_ORIGINS?.split(","),
+  viewerOrigins: process.env.BROWSER_VIEWER_ORIGINS?.split(",")
+    .map((value) => value.trim())
+    .filter(Boolean),
 });
 const maintenance = store
   ? setInterval(() => {

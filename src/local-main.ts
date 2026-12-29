@@ -136,7 +136,9 @@ const gateway = await createGateway({
           port: Number(process.env.BROWSER_ACCESS_PORT),
           host: process.env.BROWSER_ACCESS_HOST ?? "127.0.0.1",
           publicOrigin: process.env.BROWSER_ACCESS_ORIGIN,
-          viewerOrigins: process.env.BROWSER_VIEWER_ORIGINS?.split(","),
+          viewerOrigins: process.env.BROWSER_VIEWER_ORIGINS?.split(",")
+            .map((value) => value.trim())
+            .filter(Boolean),
         }
       : undefined,
 });
@@ -196,7 +198,7 @@ const networkControl = workerExecutionId
         async (request, peer, signal) => {
           if (!controllerPeer || controllerPeer.signal.aborted || request.automation)
             controllerPeer = peer;
-          if (request.op === "register")
+          if (request.op === "register" || request.automation !== undefined)
             controllerAutomation = request.automation === true;
           const storageResult = await workerStorage(request, peer, signal);
           if (storageResult) return storageResult;

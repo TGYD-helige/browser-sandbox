@@ -492,9 +492,15 @@ export function createMcpAppHost({
         assertSafeAppPayload(result);
         return result;
       } catch (error) {
-        assertSafeAppPayload(
-          error instanceof Error ? error.message : String(error ?? ""),
-        );
+        if (error instanceof Error) {
+          assertSafeAppPayload(error.message);
+          if ("cause" in error && error.cause !== undefined)
+            assertSafeAppPayload(
+              error.cause instanceof Error ? error.cause.message : error.cause,
+            );
+        } else {
+          assertSafeAppPayload(error);
+        }
         throw error;
       } finally {
         instance.pendingActions.delete(actionId);

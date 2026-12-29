@@ -16,12 +16,12 @@ import { promisify } from "node:util";
 import { browserBinaries, resolveBrowserEngine } from "./launch-mode.js";
 import {
   clearWindowState,
-  MAX_TREE_DEPTH,
   noFollowFlags,
   pinnedPath,
   removeTree,
   visitProfileFiles,
 } from "./local-profiles.js";
+import { isTransientProfilePath, validProfileTreeDepth } from "./profile-tree.js";
 
 // Resolve the pinned archive dependency only when persistence is used.
 const require = createRequire(import.meta.url);
@@ -47,11 +47,13 @@ const version = async (signal?: AbortSignal) => {
     // Standalone installations may not have the image's build-time version.
     if (error.code !== "ENOENT") throw error;
   }
-  return promisify(execFile)(binary.executable, ["--version"], {
+  const value = await promisify(execFile)(binary.executable, ["--version"], {
     timeout: 10_000,
     signal,
     maxBuffer: 4096,
   }).then((r) => r.stdout.trim());
+  if (!parseVersion(value)) throw Error("browser_profile_restore_incompatible");
+  return value;
 };
 export type ProfileRestoreMode =
   "fresh" | "full" | "migrated" | "cookies_only_fallback";
@@ -78,12 +80,8 @@ function restoreMode(
   }
   return before[1] === after[1] ? "full" : "migrated";
 }
-const transient = (name) =>
-  /^(profile\/)?(Singleton(?:Socket|Lock|Cookie)|DevToolsActivePort)$/.test(name) ||
-  /^(profile\/)?Default\/(Sessions|Session Storage|Cache|Code Cache|GPUCache)(\/|$)/.test(
-    name,
-  ) ||
-  /^(profile\/)?(GPUCache|ShaderCache|GrShaderCache)(\/|$)/.test(name);
+
+const transient = isTransientProfilePath;
 function measureArchive(limit: number) {
   let byteSize = 0;
   const hash = createHash("sha256");
@@ -117,6 +115,12 @@ async function extract(
   cookiesOnly = false,
 ) {
   const unpack = tar().extract();
+  const madeDirs = new Set<string>();
+  const ensureDir = async (dir: string) => {
+    if (madeDirs.has(dir)) return;
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    madeDirs.add(dir);
+  };
   let bytes = 0,
     count = 0,
     cookiesExtracted = false;
@@ -126,6 +130,7 @@ async function extract(
       signal?.throwIfAborted();
       if (
         !safeName(header.name) ||
+        !validProfileTreeDepth(header.name) ||
         !["file", "directory"].includes(header.type) ||
         (header.name === "cookies.json" && header.type !== "file") ||
         ++count > MAX_FILES ||
@@ -141,10 +146,10 @@ async function extract(
       }
       const target = path.join(root, header.name);
       if (header.type === "directory") {
-        await fs.mkdir(target, { recursive: true, mode: 0o700 });
+        await ensureDir(target);
         stream.resume();
       } else {
-        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        await ensureDir(path.dirname(target));
         await pipeline(
           stream,
           createWriteStream(target, { flags: "wx", mode: 0o600 }),
@@ -214,7 +219,7 @@ async function pack(
     if (transient(relative)) return;
     if (!safeName(relative)) throw Error("browser_profile_entry_unsafe");
     // Each level holds a descriptor, so one Profile cannot exhaust descriptors other executions share.
-    if (relative.split("/").length > MAX_TREE_DEPTH)
+    if (!validProfileTreeDepth(relative))
       throw Error("browser_profile_capacity_exceeded");
     const file = await fs.open(location, noFollowFlags).catch((error) => {
       throw ["ELOOP", "ENXIO"].includes(error.code)
@@ -268,6 +273,26 @@ async function pack(
   }
 }
 
+async function cancelBody(response: Response, signal: AbortSignal) {
+  const body = response.body;
+  if (!body?.cancel) return;
+  let cancelling: Promise<unknown>;
+  try {
+    cancelling = Promise.resolve(body.cancel()).catch(() => {});
+  } catch {
+    return;
+  }
+  if (signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    void cancelling.finally(done);
+  });
+}
+
 /** Browser-owned archive lifecycle. Host only grants HTTP access and records the confirmed reference. */
 export function createProfileArchive({
   browserVersion = version,
@@ -315,15 +340,19 @@ export function createProfileArchive({
           );
           decipher.setAAD(Buffer.from(entry.profileId + "\n" + seed.browserVersion));
           decipher.setAuthTag(Buffer.from(seed.tag, "hex"));
+          const downloadSignal = AbortSignal.any([
+            AbortSignal.timeout(120000),
+            ...(signal ? [signal] : []),
+          ]);
           const response = await fetchImpl(seed.url, {
             redirect: "error",
-            signal: AbortSignal.any([
-              AbortSignal.timeout(120000),
-              ...(signal ? [signal] : []),
-            ]),
+            signal: downloadSignal,
           });
-          if (!response.ok || !response.body)
+          if (!response.ok || !response.body) {
+            await cancelBody(response, downloadSignal);
+            signal?.throwIfAborted();
             throw Error("browser_profile_download_failed");
+          }
           // GCM emits plaintext before it verifies the tag. Keep it private until
           // the pipeline authenticates it and the ciphertext matches the seed.
           await pipeline(
@@ -401,6 +430,7 @@ export function createProfileArchive({
           redirect: "error",
           signal: uploadSignal,
         });
+        await cancelBody(response, uploadSignal);
         signal?.throwIfAborted();
         if (!response.ok) throw Error("browser_profile_upload_failed");
         return {

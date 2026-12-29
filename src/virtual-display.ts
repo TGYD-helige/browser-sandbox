@@ -1,6 +1,15 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, chown, lstat, mkdir, rm, unlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  chown,
+  lstat,
+  mkdir,
+  rm,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import timers from "node:timers/promises";
@@ -94,11 +103,7 @@ export async function startVirtualDisplay({
   socketDir = "/tmp/.X11-unix",
   spawnProcess = spawn,
   beforeSpawn = undefined,
-  checkReady = (path: string) =>
-    lstat(path).then(
-      () => true,
-      () => false,
-    ),
+  checkReady = undefined,
 }: VirtualDisplayOptions): Promise<VirtualDisplayHandle> {
   signal.throwIfAborted();
   if (
@@ -107,6 +112,18 @@ export async function startVirtualDisplay({
     displayNumber > DISPLAY_MAX
   )
     throw Error("browser_display_unavailable");
+
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  const isCustomSpawner = spawnProcess !== spawn;
+  const readyCheck =
+    checkReady ??
+    ((path: string) =>
+      lstat(path).then(
+        (stat) =>
+          (isCustomSpawner ? stat.isSocket() || stat.isFile() : stat.isSocket()) &&
+          (!isRoot || isCustomSpawner || stat.uid === uid),
+        () => false,
+      ));
 
   const display = `:${displayNumber}`;
   const x11Dir = join(executionRoot, "x11");
@@ -118,13 +135,14 @@ export async function startVirtualDisplay({
   async function cleanupFiles() {
     await Promise.all([
       rm(configPath, { force: true }).catch(() => {}),
-      rm(x11Dir, { recursive: true, force: true }).catch(() => {}),
+      unlink(xauthority)
+        .catch(() => {})
+        .then(() => rmdir(x11Dir).catch(() => {})),
       unlink(socketPath).catch(() => {}),
       unlink(lockPath).catch(() => {}),
     ]);
   }
 
-  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
   try {
     // Ensure the X11 socket directory is world-writable with sticky bit owned by root
     // so distinct execution UIDs cannot block one another on a fresh container.
@@ -134,17 +152,24 @@ export async function startVirtualDisplay({
       await chmod(socketDir, 0o1777).catch(() => {});
     }
 
-    await mkdir(x11Dir, { recursive: true, mode: 0o700 });
-    await writeFile(xauthority, buildXauthorityBuffer(displayNumber), { mode: 0o600 });
+    // Keep x11Dir root-owned (0o711) and allow the execution UID read-only access to Xauthority.
+    // Set mode before chown: worker containers intentionally drop CAP_FOWNER.
+    await mkdir(x11Dir, { recursive: true, mode: 0o711 });
     if (isRoot) {
-      await chown(x11Dir, uid, uid);
+      await chown(x11Dir, 0, 0);
+      await chmod(x11Dir, 0o711);
+    }
+    await unlink(xauthority).catch(() => {});
+    await writeFile(xauthority, buildXauthorityBuffer(displayNumber), { mode: 0o400 });
+    await chmod(xauthority, 0o400);
+    if (isRoot) {
       await chown(xauthority, uid, uid);
     }
     await writeFile(configPath, JSON.stringify({ display, xauthority }), {
       mode: 0o600,
     });
 
-    // Remove any stale Unix socket and lock file from a previously crashed display slot.
+    // Remove only stale non-directory socket/lock files; never traverse directories in sticky /tmp.
     await unlink(socketPath).catch(() => {});
     await unlink(lockPath).catch(() => {});
     if (beforeSpawn) await beforeSpawn();
@@ -239,7 +264,7 @@ export async function startVirtualDisplay({
       if (signal.aborted) throw Error("browser_launch_cancelled");
       if (spawnError) throw Error("browser_display_unavailable", { cause: spawnError });
       if (exitedInfo) throw Error("browser_display_start_failed");
-      const ready = await checkReady(socketPath);
+      const ready = await readyCheck(socketPath);
       if (signal.aborted) throw Error("browser_launch_cancelled");
       if (ready && !exitedInfo && !spawnError) break;
       if (Date.now() >= deadline) throw Error("browser_display_start_timeout");

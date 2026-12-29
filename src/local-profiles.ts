@@ -3,11 +3,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isRootSingletonEntry, MAX_TREE_DEPTH } from "./profile-tree.js";
 
 export const validProfileId = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(value);
-/** Every recursive walk holds a descriptor per level, so all walks share one depth bound. */
-export const MAX_TREE_DEPTH = 128;
 export const noFollowFlags =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const directoryFlags = noFollowFlags | constants.O_DIRECTORY;
@@ -147,8 +146,26 @@ async function ownTree(directory, uid, signal?: AbortSignal) {
       )
         throw Error("browser_profile_entry_unsafe");
       if (stat.isDirectory()) {
+        // When reclaiming ownership for root, seal the directory before reading children
+        // so a surviving browser process cannot race symlinks into the directory mid-walk.
+        if (uid === 0) {
+          signal?.throwIfAborted();
+          if (stat.uid !== 0 || stat.gid !== 0) await fd.chown(0, 0);
+          await fd.chmod(0o700);
+        }
         const pinned = "/proc/self/fd/" + fd.fd;
-        const entries = await fs.readdir(pinned, { withFileTypes: true });
+        const rawEntries = await fs.readdir(pinned, { withFileTypes: true });
+        const entries = [];
+        for (const item of rawEntries) {
+          // Chromium leaves Singleton* symlinks at the profile root; remove them instead of failing with ELOOP.
+          if (depth === 0 && isRootSingletonEntry(item.name) && item.isSymbolicLink()) {
+            await fs.unlink(path.join(pinned, item.name)).catch((error) => {
+              if (error.code !== "ENOENT") throw error;
+            });
+            continue;
+          }
+          entries.push(item);
+        }
         await visitProfileFiles(
           entries,
           async (name) =>
@@ -161,11 +178,13 @@ async function ownTree(directory, uid, signal?: AbortSignal) {
             await visit(path.join(pinned, item.name), depth + 1, parallel);
       }
       // The browser container has CHOWN, but deliberately no FOWNER capability.
-      signal?.throwIfAborted();
-      if (stat.uid !== 0 || stat.gid !== 0) await fd.chown(0, 0);
-      const mode = stat.isDirectory() ? 0o700 : 0o600;
-      await fd.chmod(mode);
-      if (uid !== 0) await fd.chown(uid, uid);
+      if (!(stat.isDirectory() && uid === 0)) {
+        signal?.throwIfAborted();
+        if (stat.uid !== 0 || stat.gid !== 0) await fd.chown(0, 0);
+        const mode = stat.isDirectory() ? 0o700 : 0o600;
+        await fd.chmod(mode);
+        if (uid !== 0) await fd.chown(uid, uid);
+      }
     } finally {
       await fd.close();
     }
@@ -196,9 +215,9 @@ async function fileLock(filename, signal?: AbortSignal) {
       "-E",
       "73",
       filename,
-      process.execPath,
-      "-e",
-      "process.stdout.write('locked\\n');process.stdin.resume();process.stdin.on('end',()=>process.exit(0))",
+      "/bin/sh",
+      "-c",
+      "printf 'locked\\n'; exec cat >/dev/null",
     ],
     { stdio: ["pipe", "pipe", "ignore"] },
   );
@@ -254,7 +273,13 @@ async function fileLock(filename, signal?: AbortSignal) {
 export function createLocalProfiles({ root }) {
   if (!path.isAbsolute(root ?? "")) throw Error("browser_profile_root_invalid");
   return {
-    async acquire(profileId, executionId, uid, signal?: AbortSignal) {
+    async acquire(
+      profileId,
+      executionId,
+      uid,
+      signal?: AbortSignal,
+      options?: { skipOwnTree?: boolean },
+    ) {
       signal?.throwIfAborted();
       if (
         process.getuid?.() !== 0 ||
@@ -298,7 +323,7 @@ export function createLocalProfiles({ root }) {
         await fs.mkdir(profileDir, { mode: 0o700 }).catch((error) => {
           if (error.code !== "EEXIST") throw error;
         });
-        await ownTree(profileDir, uid, signal);
+        if (!options?.skipOwnTree) await ownTree(profileDir, uid, signal);
       } catch (error) {
         // No lease was handed out, so this attempt cannot have started Chrome.
         try {

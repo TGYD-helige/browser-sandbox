@@ -41,6 +41,9 @@ export class KubernetesError extends Error {
 const kubernetesUnavailable = () =>
   Object.assign(Error("browser_kubernetes_unavailable"), { retryable: true });
 
+const MAX_KUBERNETES_RESPONSE_BYTES = 8 * 1024 * 1024;
+const TOKEN_CACHE_MS = 30_000;
+
 export function createKubernetesClient(options: KubernetesAccess) {
   const server = new URL(options.apiServer ?? defaultApiServer());
   if (
@@ -52,6 +55,7 @@ export function createKubernetesClient(options: KubernetesAccess) {
       ))
   )
     throw Error("browser_kubernetes_configuration_invalid");
+  let cachedToken: { value: string; expiresAt: number } | undefined;
   return async (
     path: string,
     method: string,
@@ -61,96 +65,125 @@ export function createKubernetesClient(options: KubernetesAccess) {
   ): Promise<any> => {
     const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(15000)]);
     signal.throwIfAborted();
-    const token = options.tokenFile
-      ? (await readFile(options.tokenFile, "utf8")).trim()
-      : undefined;
-    signal.throwIfAborted();
     const payload = body === undefined ? undefined : JSON.stringify(body);
     if (payload && Buffer.byteLength(payload) > 1048576)
       throw Error("browser_kubernetes_request_too_large");
-    return new Promise((resolve, reject) => {
-      const request = (server.protocol === "https:" ? httpsRequest : httpRequest)(
-        new URL(path, server),
-        {
-          method,
-          ca: options.ca,
-          signal,
-          headers: {
-            "content-type":
-              method === "PATCH" ? "application/merge-patch+json" : "application/json",
-            ...(payload
-              ? { "content-length": String(Buffer.byteLength(payload)) }
-              : {}),
-            ...(token ? { authorization: `Bearer ${token}` } : {}),
+    const loadToken = async (
+      forceRefresh = false,
+    ): Promise<{ value?: string; fromCache: boolean }> => {
+      if (!options.tokenFile) return { value: undefined, fromCache: false };
+      const now = Date.now();
+      if (!forceRefresh && cachedToken && now < cachedToken.expiresAt)
+        return { value: cachedToken.value, fromCache: true };
+      const value = (await readFile(options.tokenFile, "utf8")).trim();
+      cachedToken = { value, expiresAt: now + TOKEN_CACHE_MS };
+      return { value, fromCache: false };
+    };
+    const send = (token?: string) =>
+      new Promise((resolve, reject) => {
+        const request = (server.protocol === "https:" ? httpsRequest : httpRequest)(
+          new URL(path, server),
+          {
+            method,
+            ca: options.ca,
+            signal,
+            headers: {
+              "content-type":
+                method === "PATCH"
+                  ? "application/merge-patch+json"
+                  : "application/json",
+              ...(payload
+                ? { "content-length": String(Buffer.byteLength(payload)) }
+                : {}),
+              ...(token ? { authorization: `Bearer ${token}` } : {}),
+            },
           },
-        },
-        (response) => {
-          if (onEvent && response.statusCode === 200) {
-            let input = "";
-            response.setEncoding("utf8");
-            // Settle before destroying: an error passed to destroy() after the response ended is uncaught.
-            const fail = (code: string) => {
-              reject(Error(code));
-              request.destroy();
-            };
-            response.on("data", (chunk) => {
-              input += chunk;
-              if (Buffer.byteLength(input) > 1048576)
-                return fail("browser_kubernetes_response_too_large");
-              let end: number;
-              while ((end = input.indexOf("\n")) >= 0) {
-                const line = input.slice(0, end);
-                input = input.slice(end + 1);
-                if (!line.trim()) continue;
-                try {
-                  onEvent(JSON.parse(line));
-                } catch {
-                  return fail("browser_kubernetes_response_invalid");
+          (response) => {
+            if (onEvent && response.statusCode === 200) {
+              let input = "";
+              response.setEncoding("utf8");
+              // Settle before destroying: an error passed to destroy() after the response ended is uncaught.
+              const fail = (code: string) => {
+                reject(Error(code));
+                request.destroy();
+              };
+              response.on("data", (chunk) => {
+                input += chunk;
+                if (Buffer.byteLength(input) > MAX_KUBERNETES_RESPONSE_BYTES)
+                  return fail("browser_kubernetes_response_too_large");
+                let end: number;
+                while ((end = input.indexOf("\n")) >= 0) {
+                  const line = input.slice(0, end);
+                  input = input.slice(end + 1);
+                  if (!line.trim()) continue;
+                  try {
+                    onEvent(JSON.parse(line));
+                  } catch {
+                    return fail("browser_kubernetes_response_invalid");
+                  }
                 }
-              }
-            });
-            response.on("error", () => reject(kubernetesUnavailable()));
-            response.on("end", () =>
-              input.trim()
-                ? reject(Error("browser_kubernetes_response_invalid"))
-                : resolve({}),
-            );
-            return;
-          }
-          const chunks: Buffer[] = [];
-          let size = 0;
-          response.on("data", (chunk) => {
-            size += chunk.length;
-            if (size <= 1048576) return chunks.push(chunk);
-            reject(Error("browser_kubernetes_response_too_large"));
-            request.destroy();
-          });
-          response.on("error", () => reject(kubernetesUnavailable()));
-          response.on("end", () => {
-            if (response.statusCode < 200 || response.statusCode >= 300) {
-              let quotaExceeded = false;
-              if (response.statusCode === 403) {
-                try {
-                  const failure = JSON.parse(Buffer.concat(chunks).toString());
-                  quotaExceeded =
-                    typeof failure.message === "string" &&
-                    /\bexceeded quota\b/i.test(failure.message);
-                } catch {}
-              }
-              reject(new KubernetesError(response.statusCode, quotaExceeded));
+              });
+              response.on("error", () => reject(kubernetesUnavailable()));
+              response.on("end", () =>
+                input.trim()
+                  ? reject(Error("browser_kubernetes_response_invalid"))
+                  : resolve({}),
+              );
               return;
             }
-            try {
-              resolve(size ? JSON.parse(Buffer.concat(chunks).toString()) : {});
-            } catch {
-              reject(Error("browser_kubernetes_response_invalid"));
-            }
-          });
-        },
-      );
-      request.on("error", () => reject(kubernetesUnavailable()));
-      request.end(payload);
-    });
+            const chunks: Buffer[] = [];
+            let size = 0;
+            response.on("data", (chunk) => {
+              size += chunk.length;
+              if (size <= MAX_KUBERNETES_RESPONSE_BYTES) return chunks.push(chunk);
+              reject(Error("browser_kubernetes_response_too_large"));
+              request.destroy();
+            });
+            response.on("error", () => reject(kubernetesUnavailable()));
+            response.on("end", () => {
+              if (response.statusCode === 401 && cachedToken?.value === token)
+                cachedToken = undefined;
+              if (response.statusCode < 200 || response.statusCode >= 300) {
+                let quotaExceeded = false;
+                if (response.statusCode === 403) {
+                  try {
+                    const failure = JSON.parse(Buffer.concat(chunks).toString());
+                    quotaExceeded =
+                      typeof failure.message === "string" &&
+                      /\bexceeded quota\b/i.test(failure.message);
+                  } catch {}
+                }
+                reject(new KubernetesError(response.statusCode, quotaExceeded));
+                return;
+              }
+              try {
+                resolve(size ? JSON.parse(Buffer.concat(chunks).toString()) : {});
+              } catch {
+                reject(Error("browser_kubernetes_response_invalid"));
+              }
+            });
+          },
+        );
+        request.on("error", () => reject(kubernetesUnavailable()));
+        request.end(payload);
+      });
+    const first = await loadToken(false);
+    signal.throwIfAborted();
+    try {
+      return await send(first.value);
+    } catch (error) {
+      if (
+        first.fromCache &&
+        error instanceof KubernetesError &&
+        error.status === 401 &&
+        !signal.aborted
+      ) {
+        const refreshed = await loadToken(true);
+        signal.throwIfAborted();
+        return await send(refreshed.value);
+      }
+      throw error;
+    }
   };
 }
 

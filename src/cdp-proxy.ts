@@ -1,4 +1,19 @@
-function commandId(data: Buffer) {
+import { BROWSER_CDP_LOST, isSanitizedStartupError } from "./lifecycle-errors.js";
+import { closeWithTeardown, onProtectedUpgrade } from "./ws-upgrade.js";
+
+const INT32_MIN = -2147483648;
+const INT32_MAX = 2147483647;
+
+function validCommandId(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= INT32_MIN &&
+    value <= INT32_MAX
+  );
+}
+
+function commandId(data: Buffer): number | undefined {
   const source = String(data);
   // Only skip parsing complete parameterless commands. A prefix cannot prove
   // valid JSON or rule out a later id overriding the first one.
@@ -7,21 +22,36 @@ function commandId(data: Buffer) {
     /^\{"id":(0|[1-9]\d*),"method":"\w+\.\w+"(?:,"params":\{\})?(?:,"sessionId":"[a-fA-F0-9]+")?\}$/.exec(
       source,
     );
-  if (match) return Number(match[1]);
+  if (match) {
+    const id = Number(match[1]);
+    return validCommandId(id) ? id : undefined;
+  }
   try {
     const message = JSON.parse(source);
-    if (message.method) return message.id;
+    if (
+      message &&
+      typeof message === "object" &&
+      typeof message.method === "string" &&
+      message.method.length > 0 &&
+      validCommandId(message.id)
+    )
+      return message.id;
   } catch {}
+  return undefined;
 }
 
 // Chrome serializes command replies with "id" first; events start with "method" and settle nothing.
-function replyId(data) {
+function replyId(data): number | undefined {
   const head = String(data.subarray?.(0, 32) ?? data);
-  const match = /^\{"id":(\d+)[,}]/.exec(head);
-  if (match) return Number(match[1]);
+  const match = /^\{"id":(-?\d+)[,}]/.exec(head);
+  if (match) {
+    const id = Number(match[1]);
+    return validCommandId(id) ? id : undefined;
+  }
   if (head.startsWith('{"method"')) return undefined;
   try {
-    return JSON.parse(String(data)).id;
+    const id = JSON.parse(String(data))?.id;
+    return validCommandId(id) ? id : undefined;
   } catch {
     return undefined;
   }
@@ -40,7 +70,7 @@ export function attachCdpProxy({
     noServer: true,
     maxPayload: 32 * 1024 * 1024,
   });
-  server.on("upgrade", async (req, socket, head) => {
+  onProtectedUpgrade(server, async (req, socket, head) => {
     if (canUpgrade && !canUpgrade(req)) return;
     const match = /^\/execution\/([a-f0-9]{64})$/.exec(req.url ?? "");
     if (authorize && !match) return;
@@ -69,7 +99,8 @@ export function attachCdpProxy({
     }
     ws.handleUpgrade(req, socket, head, (client) => {
       entry.browserRequested = true;
-      const pair: any = { client, upstream: null, inflight: new Set() };
+      const pair: any = { client, upstream: null, inflight: new Map<number, number>() };
+      let inflightTotal = 0;
       entry.peers.add(pair);
       const isCurrentConnection = () =>
         !entry.revoked &&
@@ -86,6 +117,8 @@ export function attachCdpProxy({
         pair.upstream?.terminate();
         pending = [];
         pendingBytes = 0;
+        pair.inflight.clear();
+        inflightTotal = 0;
         executions.disconnected(entry);
       });
       client.on("error", cleanup);
@@ -93,9 +126,12 @@ export function attachCdpProxy({
       client.on("message", (data, binary) => {
         if (!isCurrentConnection()) return;
         if (entry.takeover && entry.takeover.state !== "automation") return;
-        const id = commandId(data);
-        if (id !== undefined) pair.inflight.add(id);
-        if (pair.inflight.size > 4096) return cleanup();
+        const id = binary ? undefined : commandId(data);
+        if (id !== undefined) {
+          pair.inflight.set(id, (pair.inflight.get(id) ?? 0) + 1);
+          inflightTotal++;
+        }
+        if (inflightTotal > 4096) return cleanup();
         if (entry.revoked) return cleanup();
         if ((pair.upstream?.bufferedAmount ?? 0) + data.length > 32 * 1024 * 1024)
           return cleanup();
@@ -135,7 +171,17 @@ export function attachCdpProxy({
             pendingBytes = 0;
           });
           upstream.on("message", (data, binary) => {
-            if (pair.inflight.size) pair.inflight.delete(replyId(data));
+            if (inflightTotal > 0 && !binary) {
+              const id = replyId(data);
+              if (id !== undefined) {
+                const count = pair.inflight.get(id);
+                if (count !== undefined) {
+                  if (count <= 1) pair.inflight.delete(id);
+                  else pair.inflight.set(id, count - 1);
+                  inflightTotal--;
+                }
+              }
+            }
             if (client.bufferedAmount + data.length > 32 * 1024 * 1024)
               return cleanup();
             if (isCurrentConnection() && client.readyState === WebSocket.OPEN)
@@ -143,16 +189,17 @@ export function attachCdpProxy({
           });
         })
         .catch((error) => {
+          pending = [];
+          pendingBytes = 0;
           const code =
             error instanceof Error && isSanitizedStartupError(error.message)
               ? error.message
               : null;
-          if (code && client.readyState === WebSocket.OPEN) client.close(1011, code);
+          if (code && client.readyState === WebSocket.OPEN)
+            closeWithTeardown(client, 1011, code);
           else cleanup();
         });
     });
   });
   return ws;
 }
-
-import { BROWSER_CDP_LOST, isSanitizedStartupError } from "./lifecycle-errors.js";

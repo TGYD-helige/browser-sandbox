@@ -77,14 +77,25 @@ test("managed startup prepends both firewall families in two no-flush batches", 
     );
     // Each insert is at the front, so storage and DNS must follow the deny rules in input.
     assert(rules.slice(0, -3).every((rule) => rule.endsWith("-j REJECT")));
-    assert.equal(
-      rules.at(-4),
-      `-I OUTPUT -d ${ipv6 ? "::ffff:0:0/96" : "0.0.0.0/8"} -m conntrack --ctstate NEW -j REJECT`,
+    assert(
+      rules.includes(
+        `-I OUTPUT -d ${ipv6 ? "64:ff9b::/96" : "240.0.0.0/4"} -m conntrack --ctstate NEW -j REJECT`,
+      ),
     );
     for (const uid of [20001, WORKER_UID]) {
       assert(
         rules.includes(
           `-I OUTPUT -d ${loopback} -p tcp --dport 8081 -m owner --uid-owner ${uid} -j REJECT`,
+        ),
+      );
+      assert(
+        rules.includes(
+          `-I OUTPUT -m addrtype --dst-type LOCAL -p tcp --dport 8081 -m owner --uid-owner ${uid} -j REJECT`,
+        ),
+      );
+      assert(
+        rules.includes(
+          `-I OUTPUT -d ${storage} -p tcp --dport ${port} -m owner --uid-owner ${uid} -j REJECT`,
         ),
       );
     }

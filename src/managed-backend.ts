@@ -1,6 +1,6 @@
 import type { AutomationCoordinator } from "./automation-control.js";
-import type { ExecutionRecord } from "./execution-journal.js";
 import type { BrowserRuntime, Placement } from "./runtime-provider.js";
+import type { ExecutionRecord, ExecutionStateStore } from "./storage.js";
 
 export const WORKER_ENVIRONMENT = [
   "TIMEOUT",
@@ -25,6 +25,8 @@ export interface ManagedWorker {
   infrastructureOnly?: boolean;
   /** The backend confirmed the worker process exited and cannot restart. */
   stopped?: true;
+  /** Closes an already-instantiated control channel without opening a new one. */
+  closeChannel?(): void;
   runtime: BrowserRuntime & {
     close?(): void;
     setEpoch?(epoch: number, ownerUid?: string): void;
@@ -98,14 +100,5 @@ export interface ExecutionOwnership {
   watch(): Promise<void>;
   release(): Promise<void>;
   close(): Promise<void>;
-  journal: {
-    read(id: string): Promise<ExecutionRecord | undefined>;
-    create(id: string, data: Record<string, unknown>): Promise<ExecutionRecord>;
-    update(
-      id: string,
-      revision: number,
-      data: Record<string, unknown>,
-      purpose?: "read-endpoint",
-    ): Promise<ExecutionRecord>;
-  };
+  journal: ExecutionStateStore;
 }

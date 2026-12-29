@@ -99,9 +99,7 @@ export class Takeover {
       throw Error("browser_stop_uncertain");
   }
 
-  releaseFromHost() {
-    this.assertHostReleaseAllowed();
-    if (this.state === "automation") return;
+  private resetLeaseState() {
     this.epoch = randomUUID();
     this.state = "automation";
     this.expiresAt = 0;
@@ -110,6 +108,12 @@ export class Takeover {
     this.targetId = undefined;
     this.origin = undefined;
     this.bound = false;
+  }
+
+  releaseFromHost() {
+    this.assertHostReleaseAllowed();
+    if (this.state === "automation") return;
+    this.resetLeaseState();
   }
 
   heldBy(actorId: string, leaseId: string, epoch?: string) {
@@ -320,9 +324,7 @@ export class Takeover {
       throw Error("browser_control_stale");
     if (request.op === "completeRequest") {
       // The trusted request owner has closed its private input channel before releasing.
-      this.epoch = randomUUID();
-      this.state = "automation";
-      this.frame = undefined;
+      this.resetLeaseState();
       return { state: this.state };
     }
     if (request.op === "release") {
@@ -339,14 +341,13 @@ export class Takeover {
         )
           throw Error("browser_origin_mismatch");
         const epoch = this.epoch;
-        this.epoch = randomUUID();
-        this.state = "automation";
-        this.uncertainReason = undefined;
-        this.frame = undefined;
+        const actorId = this.actorId;
+        const leaseId = this.leaseId;
+        this.resetLeaseState();
         const result = { state: this.state, epoch: this.epoch, ...page };
         this.lastRelease = {
-          actorId: this.actorId,
-          leaseId: this.leaseId,
+          actorId,
+          leaseId,
           epoch,
           result,
         };

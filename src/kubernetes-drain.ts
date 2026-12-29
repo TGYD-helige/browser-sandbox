@@ -3,6 +3,7 @@ import {
   createKubernetesClient,
   type KubernetesAccess,
   KubernetesError,
+  listKubernetesPages,
   readKubernetesOwner,
   workerOwnerCheck,
 } from "./kubernetes-api.js";
@@ -34,21 +35,23 @@ export async function drainKubernetesWorkers(
     "app.kubernetes.io/instance": options.installation,
   };
   async function list(role: string) {
-    const selector = Object.entries({ ...labels, "app.kubernetes.io/component": role })
-      .map(([name, value]) => `${name}=${value}`)
-      .join(",");
-    const result = await api(
-      `${base}/pods?labelSelector=${encodeURIComponent(selector)}&limit=100`,
-      "GET",
-      undefined,
-      signal,
+    const selector = encodeURIComponent(
+      Object.entries({ ...labels, "app.kubernetes.io/component": role })
+        .map(([name, value]) => `${name}=${value}`)
+        .join(","),
     );
-    if (
-      !Array.isArray(result.items) ||
-      (!result.items.length && result.metadata?.continue)
-    )
-      throw Error("browser_kubernetes_response_invalid");
-    return result.items;
+    const items: any[] = [];
+    for await (const page of listKubernetesPages(
+      api,
+      `${base}/pods`,
+      selector,
+      signal,
+      10000,
+      "browser_kubernetes_response_invalid",
+    )) {
+      items.push(...page.items);
+    }
+    return items;
   }
   try {
     const owner = await readKubernetesOwner(api, options, signal);

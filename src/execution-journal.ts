@@ -3,14 +3,12 @@ import { constants } from "node:fs";
 import { chmod, link, mkdir, open, opendir, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { createSerialWork } from "./serial-work.js";
+import type { ExecutionRecord } from "./storage.js";
+
+export type { ExecutionRecord, ExecutionStateStore } from "./storage.js";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MAX_RECORD_BYTES = 65536;
-export interface ExecutionRecord {
-  executionId: string;
-  revision: number;
-  data: Record<string, unknown>;
-}
 
 export function isExecutionRecord(value: any, id: string): value is ExecutionRecord {
   return (
@@ -138,12 +136,12 @@ export async function createExecutionJournal({
     const temporary = join(directory, `.pending-${randomUUID()}`);
     const file = await open(temporary, "wx", 0o600);
     try {
-      await file.writeFile(body);
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    try {
+      try {
+        await file.writeFile(body);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       if (create) await link(temporary, target);
       else await rename(temporary, target);
       await syncDirectory();

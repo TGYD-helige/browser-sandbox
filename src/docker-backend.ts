@@ -160,6 +160,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
                 ? ["BROWSER_EXTENSIONS_DIR=/browser-extensions"]
                 : []),
             ],
+            Healthcheck: { Test: ["NONE"] },
             Labels: {
               ...expected,
               [`${prefix}network`]: network,
@@ -220,15 +221,17 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
           await delay(100, undefined, { signal });
         }
         networks.set(id, network);
+        const runtime = createControllerRuntime(origin, {
+          automation: placement.automation,
+        });
         return {
           id,
           executionId: placement.executionId,
           incarnation: placement.incarnation,
           origin,
           profileId: placement.profileId,
-          runtime: createControllerRuntime(origin, {
-            automation: placement.automation,
-          }),
+          closeChannel: () => runtime.close(),
+          runtime,
         };
       } catch (error) {
         if (!network && error.requestSent === false) throw error;
@@ -318,6 +321,9 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             );
           accounted.add(network);
           networks.set(item.Id, network);
+          const stopped =
+            state.State?.Running === false &&
+            ["exited", "dead"].includes(state.State?.Status);
           let runtime: ReturnType<typeof createControllerRuntime>;
           workers.push({
             id: item.Id,
@@ -325,6 +331,8 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             incarnation,
             origin,
             profileId,
+            ...(stopped ? { stopped: true as const } : {}),
+            closeChannel: () => runtime?.close?.(),
             get runtime() {
               return (runtime ??= createControllerRuntime(origin));
             },
@@ -357,6 +365,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             profileId,
             origin: "",
             infrastructureOnly: true,
+            closeChannel: () => {},
             runtime: {
               request: async () => {
                 throw Error("browser_worker_unavailable");
@@ -370,7 +379,9 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
         }
         return workers;
       } catch (error) {
-        for (const worker of workers) worker.runtime.close?.();
+        for (const worker of workers)
+          if (worker.closeChannel) worker.closeChannel();
+          else worker.runtime.close?.();
         const status = error?.statusCode;
         if (
           error?.message === "browser_docker_operation_failed" &&

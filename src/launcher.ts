@@ -376,8 +376,18 @@ export function createBrowserLauncher({
           const child = entry.child;
           if (child && child.exitCode === null && child.signalCode === null) {
             const exited = entry.exited.promise;
-            // Browserless owns normal shutdown; retain the existing bounded process-exit fallback.
-            await waitForExit(exited, sessionBoundary ? 15000 : 5000);
+            // Share one bounded graceful-exit deadline so cookies.save + flushNative cannot stack past pod grace.
+            const deadline = Date.now() + (sessionBoundary ? 25000 : 5000);
+            if (entry.stopping) {
+              await Promise.race([
+                entry.stopping.catch(() => {}),
+                waitForExit(exited, Math.max(1, deadline - Date.now())),
+              ]);
+            }
+            if (child.exitCode === null && child.signalCode === null) {
+              const remaining = deadline - Date.now();
+              if (remaining > 0) await waitForExit(exited, remaining);
+            }
             if (child.exitCode === null && child.signalCode === null) {
               entry.forcedStop = true;
               child.kill("SIGKILL");
@@ -395,12 +405,15 @@ export function createBrowserLauncher({
               displayCloseError = error;
             }
           }
+          const nativeFlushUnconfirmed = Boolean(
+            sessionBoundary &&
+              (entry.forcedStop ||
+                child?.signalCode ||
+                (child && child.exitCode !== 0)),
+          );
           try {
             await entry.stopping;
-            if (
-              sessionBoundary &&
-              (entry.forcedStop || child?.signalCode || (child && child.exitCode !== 0))
-            )
+            if (nativeFlushUnconfirmed)
               throw new VerifiedBrowserCheckpointFailure(
                 Error(
                   "browser_profile_flush_unconfirmed_" +
@@ -408,6 +421,7 @@ export function createBrowserLauncher({
                       ? "forced_kill"
                       : (child?.signalCode?.toLowerCase() ?? "nonzero_exit")),
                 ),
+                { nativeFlushUnconfirmed: true },
               );
           } catch (error) {
             if (displayCloseError) throw displayCloseError;
@@ -418,7 +432,9 @@ export function createBrowserLauncher({
               child &&
               (child.exitCode !== null || child.signalCode !== null)
             ) {
-              throw new VerifiedBrowserCheckpointFailure(error);
+              throw new VerifiedBrowserCheckpointFailure(error, {
+                nativeFlushUnconfirmed,
+              });
             }
             throw error;
           }

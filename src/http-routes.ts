@@ -107,18 +107,26 @@ export function createHttpHandler({
         };
         res.once("close", disconnected);
         try {
-          let request = { action: "status", durationMs: undefined };
+          let request: Record<string, any> = {
+            action: "status",
+            durationMs: undefined,
+          };
           if (req.method === "POST") {
-            let input = "";
+            const chunks: Buffer[] = [];
+            let size = 0;
             for await (const chunk of req) {
-              input += chunk;
-              if (Buffer.byteLength(input) > 8192) {
+              size += chunk.length;
+              if (size > 8192) {
                 res.writeHead(413);
                 res.end();
                 return;
               }
+              chunks.push(chunk);
             }
-            request = JSON.parse(input);
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+              throw Error("browser_request_invalid");
+            request = parsed;
           }
           if (request.action === "stop") onSessionStop?.(req, res);
           const result = await executions.dispatch(
@@ -192,14 +200,21 @@ export function createHttpHandler({
         res.end();
       }
     } catch (error) {
-      if (!res.headersSent) res.writeHead(400, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          error: /^browser_[a-z_]+$/.test(error.message)
-            ? error.message
-            : "browser_request_invalid",
-        }),
-      );
+      if (res.destroyed || res.writableEnded) return;
+      if (!res.headersSent) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error:
+              typeof error?.message === "string" &&
+              /^browser_[a-z_]+$/.test(error.message)
+                ? error.message
+                : "browser_request_invalid",
+          }),
+        );
+      } else {
+        res.destroy();
+      }
     }
   };
 }

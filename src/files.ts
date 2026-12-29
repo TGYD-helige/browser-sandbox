@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat, open, unlink } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { finished, pipeline } from "node:stream/promises";
@@ -29,9 +29,29 @@ export async function transferFile(
     response.destroy();
   }, 30_000);
   let file: Awaited<ReturnType<typeof open>>;
+  let fileStat: Awaited<ReturnType<Awaited<ReturnType<typeof open>>["stat"]>>;
+  let created = false;
+  let committed = false;
+  const targetPath = join(directory, name);
+  const cleanupPartial = async () => {
+    const handle = file;
+    file = undefined;
+    try {
+      if (created && !committed && fileStat) {
+        created = false;
+        // Verify the path still resolves to our open inode before unlinking so a
+        // later upload committed under the same name cannot be removed.
+        const current = await lstat(targetPath).catch(() => null);
+        if (current && current.dev === fileStat.dev && current.ino === fileStat.ino)
+          await unlink(targetPath).catch(() => {});
+      }
+    } finally {
+      await handle?.close();
+    }
+  };
   try {
     file = await open(
-      join(directory, name),
+      targetPath,
       constants.O_NOFOLLOW |
         constants.O_NONBLOCK |
         (request.method === "PUT"
@@ -39,7 +59,8 @@ export async function transferFile(
           : constants.O_RDONLY),
       0o600,
     );
-    const stat = await file.stat();
+    created = request.method === "PUT";
+    const stat = (fileStat = await file.stat());
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_FILE_BYTES)
       throw Error("browser_file_invalid");
     if (request.method === "PUT") {
@@ -50,11 +71,10 @@ export async function transferFile(
         await file.writeFile(chunk);
       }
       if (process.getuid?.() === 0) await file.chown(uid, uid);
+      committed = true;
       response.writeHead(201, { "content-type": "application/json" });
       const sent = finished(response, { cleanup: true });
-      response.end(
-        JSON.stringify({ name, path: join(directory, name), byteSize: size }),
-      );
+      response.end(JSON.stringify({ name, path: targetPath, byteSize: size }));
       await sent;
     } else {
       response.writeHead(200, {
@@ -72,6 +92,8 @@ export async function transferFile(
       await sent;
     }
   } catch (error) {
+    // Remove failed partial uploads before answering so immediate retries never race EEXIST.
+    await cleanupPartial();
     if (!response.headersSent && !response.destroyed) {
       response.writeHead(
         error.code === "ENOENT" ? 404 : error.code === "EEXIST" ? 409 : 400,
@@ -80,6 +102,6 @@ export async function transferFile(
     } else response.destroy();
   } finally {
     clearTimeout(deadline);
-    await file?.close();
+    await cleanupPartial();
   }
 }

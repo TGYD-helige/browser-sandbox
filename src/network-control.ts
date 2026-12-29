@@ -3,6 +3,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
 import type { Registration, StorageAdapter } from "./host-client.js";
 import type { BrowserRuntime } from "./runtime-provider.js";
+import { onProtectedUpgrade } from "./ws-upgrade.js";
 
 export const CONTROL_TIMEOUT_MS = 180000;
 
@@ -38,7 +39,23 @@ export function connectPeer(
       throw Error("browser_control_overloaded");
     socket.send(body);
   };
+  let alive = true;
+  socket.on("pong", () => {
+    alive = true;
+  });
+  const heartbeat = setInterval(() => {
+    if (life.signal.aborted || socket.readyState !== WebSocket.OPEN) return;
+    if (!alive) return socket.terminate();
+    alive = false;
+    try {
+      socket.ping();
+    } catch {
+      socket.terminate();
+    }
+  }, 30_000);
+  heartbeat.unref?.();
   const close = () => {
+    clearInterval(heartbeat);
     life.abort();
     for (const entry of pending.values())
       entry.reject(Error("browser_control_disconnected"));
@@ -69,7 +86,15 @@ export function connectPeer(
         }
       } else if (frame.type === "cancel") incoming.get(frame.id)?.abort();
       else if (frame.type === "request") {
-        if (incoming.size >= 64 || incoming.has(frame.id)) throw Error();
+        if (incoming.has(frame.id)) throw Error();
+        if (incoming.size >= 64) {
+          send({
+            type: "result",
+            id: frame.id,
+            error: "browser_control_overloaded",
+          });
+          return;
+        }
         const controller = new AbortController();
         incoming.set(frame.id, controller);
         const signal = AbortSignal.any([
@@ -160,9 +185,8 @@ export function createNetworkHostControl({
   authenticateHost?: (request: import("node:http").IncomingMessage) => Promise<void>;
 }) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
-  const upgrade = async (request, socket, head) => {
+  const offUpgrade = onProtectedUpgrade(server, async (request, socket, head) => {
     if (request.url !== "/host") return;
-    socket.on("error", () => socket.destroy());
     try {
       await authenticateHost(request);
       if (socket.destroyed) return;
@@ -178,11 +202,10 @@ export function createNetworkHostControl({
     } catch {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     }
-  };
-  server.on("upgrade", upgrade);
+  });
   return {
     close() {
-      server.off("upgrade", upgrade);
+      offUpgrade();
       for (const socket of sockets.clients) socket.terminate();
       sockets.close();
     },

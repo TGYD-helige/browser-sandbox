@@ -7,6 +7,7 @@ import {
   type BrowserAuthStatus,
   prepareBrowserAuth,
   validateAuthRequest,
+  validateAuthSubmitResponse,
 } from "./browser-auth.js";
 
 /** Human waits live outside execution mutation queues so finish and cancellation remain available. */
@@ -37,37 +38,8 @@ export function createAuthRequests(
         )
       )
         throw Error("browser_auth_response_invalid");
-      if (response.action === "submit") {
-        const { fields, options } = request.prompt;
-        if (options) {
-          if (
-            response.values !== undefined ||
-            !options.some((option) => option.id === response.selectedOption)
-          )
-            throw Error("browser_auth_response_invalid");
-        } else {
-          const values = response.values;
-          if (
-            response.selectedOption !== undefined ||
-            !values ||
-            typeof values !== "object" ||
-            Array.isArray(values) ||
-            Object.keys(values).some(
-              (id) => !fields.some((field) => field.id === id),
-            ) ||
-            fields.some(
-              (field) =>
-                (field.required &&
-                  (!Object.hasOwn(values, field.id) || !values[field.id])) ||
-                (Object.hasOwn(values, field.id) &&
-                  (typeof values[field.id] !== "string" ||
-                    values[field.id].length > 2000)),
-            ) ||
-            Buffer.byteLength(JSON.stringify(values)) > 8192
-          )
-            throw Error("browser_auth_response_invalid");
-        }
-      }
+      if (response.action === "submit")
+        validateAuthSubmitResponse(request.prompt, response);
       request.prompt.phase = "submitting";
       request.respond(response);
     },
@@ -105,6 +77,7 @@ export function createAuthRequests(
       ]);
       const starting = entry.starting;
       const original = entry.session.status(entry.peers.size);
+      const maxRetention = entry.session.maxRetentionMs ?? 1_800_000;
       const ownedRetention = !entry.session.retained;
       let retainedUntil: number | undefined;
       const stillOwnsRetention = () =>
@@ -127,6 +100,7 @@ export function createAuthRequests(
       };
       let privateInput: Awaited<ReturnType<typeof prepareBrowserAuth>>;
       let acquired = false;
+      let paused = false;
       let controlReleased = false;
       let resumed = false;
       let status: BrowserAuthStatus = "unavailable";
@@ -162,21 +136,27 @@ export function createAuthRequests(
               op: "session",
               executionId: entry.executionId,
               action: "retain",
-              durationMs: Math.min(1_800_000, expiresAt - Date.now() + 30_000),
+              durationMs: Math.max(
+                1,
+                Math.min(maxRetention, expiresAt - Date.now() + 30_000),
+              ),
             },
             signal,
           );
           retainedUntil = retained.expiresAt;
         }
-        const lease = await automationControl.run(entry, signal, async () => {
+        await automationControl.run(entry, signal, async () => {
           await automationControl.pause(entry, signal);
-          return control("acquire", {
+          paused = true;
+          const lease = await control("acquire", {
             automationStopped: true,
             targetId: spec.targetId,
           });
+          // Mark acquired synchronously inside the run callback so a late abort cannot strand the lease.
+          identity.epoch = lease.epoch;
+          acquired = true;
+          return lease;
         });
-        identity.epoch = lease.epoch;
-        acquired = true;
         const browser = await starting;
         signal.throwIfAborted();
         privateInput = await prepareBrowserAuth(
@@ -242,7 +222,7 @@ export function createAuthRequests(
                     op: "session",
                     executionId: entry.executionId,
                     action: "renew",
-                    durationMs: 30_000,
+                    durationMs: Math.min(maxRetention, 30_000),
                   },
                   cleanup,
                 );
@@ -252,6 +232,23 @@ export function createAuthRequests(
           } catch {
             /* Release and host resumption have independent outcomes. */
           }
+        }
+        if (
+          !acquired &&
+          paused &&
+          !entry.revoked &&
+          entry.starting === starting &&
+          !executions.closing &&
+          !entry.abort.signal.aborted &&
+          !caller.aborted &&
+          (!entry.takeover || entry.takeover.state === "automation")
+        ) {
+          const cleanup = AbortSignal.timeout(5000);
+          try {
+            await automationControl.run(entry, cleanup, async () => {
+              resumed = await automationControl.resume(entry, cleanup);
+            });
+          } catch {}
         }
         if (
           !acquired &&
@@ -266,7 +263,7 @@ export function createAuthRequests(
                 op: "session",
                 executionId: entry.executionId,
                 action: "renew",
-                durationMs: 30_000,
+                durationMs: Math.min(maxRetention, 30_000),
               },
               AbortSignal.timeout(5000),
             );

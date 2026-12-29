@@ -157,51 +157,72 @@ export async function createKubernetesBackend(
     uid?: string,
     requirePresent = false,
   ) {
-    const pod = await getPod(name, signal);
-    if (!pod) {
-      if (requirePresent) throw Error("browser_worker_cleanup_unconfirmed");
-      return;
-    }
-    owned(pod, expected, uid);
-    const ownership = options.ownership;
-    const executionId = expected[prefix + "execution"];
-    const current = await ownership?.assertOwned(
-      executionId,
-      `${name}/${pod.metadata.uid}`,
-    );
-    if (current) needsFence(pod, current);
-    else if (!hasKubernetesOwner(pod, parent))
-      throw Error("browser_worker_ownership_mismatch");
-    await api(
-      `${base}/pods/${name}`,
-      "DELETE",
-      {
-        apiVersion: "v1",
-        kind: "DeleteOptions",
-        preconditions: {
-          uid: pod.metadata.uid,
-          ...(options.ownership
-            ? { resourceVersion: pod.metadata.resourceVersion }
-            : {}),
-        },
-        propagationPolicy: "Background",
-      },
-      signal,
-    ).catch((error) => {
-      if (error instanceof KubernetesError) {
-        if (error.status === 404) return;
-        if (error.status === 409 && current)
-          return ownership.rethrowOwnedMutationError(
-            executionId,
-            current,
-            signal,
-          )(error);
+    let deletedUid: string | undefined;
+    for (let attempt = 0; ; attempt++) {
+      const pod = await getPod(name, signal);
+      if (!pod) {
+        if (requirePresent && !deletedUid)
+          throw Error("browser_worker_cleanup_unconfirmed");
+        return;
       }
-      throw error;
-    });
+      owned(pod, expected, uid);
+      const ownership = options.ownership;
+      const executionId = expected[prefix + "execution"];
+      const current = await ownership?.assertOwned(
+        executionId,
+        `${name}/${pod.metadata.uid}`,
+      );
+      if (current) needsFence(pod, current);
+      else if (!hasKubernetesOwner(pod, parent))
+        throw Error("browser_worker_ownership_mismatch");
+      deletedUid = pod.metadata.uid;
+      try {
+        await api(
+          `${base}/pods/${name}`,
+          "DELETE",
+          {
+            apiVersion: "v1",
+            kind: "DeleteOptions",
+            preconditions: {
+              uid: pod.metadata.uid,
+              ...(options.ownership
+                ? { resourceVersion: pod.metadata.resourceVersion }
+                : {}),
+            },
+            propagationPolicy: "Background",
+          },
+          signal,
+        );
+        break;
+      } catch (error) {
+        if (error instanceof KubernetesError) {
+          if (error.status === 404) return;
+          if (error.status === 409 && current) {
+            // Confirm Lease ownership did not move; Kubelet status writes can advance Pod resourceVersion.
+            await ownership
+              .rethrowOwnedMutationError(
+                executionId,
+                current,
+                signal,
+              )(error)
+              .catch((checked) => {
+                if (
+                  checked instanceof KubernetesError &&
+                  checked.status === 409 &&
+                  attempt < 2
+                )
+                  return;
+                throw checked;
+              });
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
     while (true) {
       const remaining = await getPod(name, signal);
-      if (!remaining || remaining.metadata.uid !== pod.metadata.uid) return;
+      if (!remaining || remaining.metadata.uid !== deletedUid) return;
       await delay(100, undefined, { signal });
     }
   }
@@ -404,6 +425,11 @@ export async function createKubernetesBackend(
               "browser_kubernetes_response_invalid",
             );
             await assertSameOwner();
+            const runtime = createControllerRuntime(origin, {
+              automation: placement.automation,
+              epoch,
+              ownerUid: fence?.uid,
+            });
             return {
               id: `${name}/${uid}`,
               epoch,
@@ -411,11 +437,8 @@ export async function createKubernetesBackend(
               incarnation,
               origin,
               profileId,
-              runtime: createControllerRuntime(origin, {
-                automation: placement.automation,
-                epoch,
-                ownerUid: fence?.uid,
-              }),
+              closeChannel: () => runtime.close(),
+              runtime,
             };
           }
           await delay(100, undefined, { signal });
@@ -514,6 +537,7 @@ export async function createKubernetesBackend(
             incarnation,
             profileId: profileId || undefined,
             ...(stopped ? { stopped: true } : {}),
+            closeChannel: () => runtime?.close?.(),
             get origin() {
               return origin();
             },
@@ -566,8 +590,8 @@ export async function createKubernetesBackend(
         }
       }
       worker.epoch = epoch;
-      worker.runtime.setEpoch?.(epoch, before.uid);
       if (stopped) return;
+      worker.runtime.setEpoch?.(epoch, before.uid);
       await worker.runtime.request(
         { op: "worker_status", executionId: worker.executionId },
         { signal, timeoutMs: 10000 },
