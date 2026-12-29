@@ -502,3 +502,220 @@ test("restore cancellation drains pending writes before reporting failure and ne
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+async function packEncrypted(entries, browserVersion, profileId = "tenant/custom") {
+  const pack = tar.pack();
+  const chunks = [];
+  const collected = (async () => {
+    for await (const chunk of pack) chunks.push(chunk);
+  })();
+  for (const [name, content] of entries) {
+    if (content === null) pack.entry({ name, type: "directory" });
+    else pack.entry({ name }, content);
+  }
+  pack.finalize();
+  await collected;
+  const key = Buffer.alloc(32, 7),
+    iv = Buffer.alloc(12, 8);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(`${profileId}\n${browserVersion}`));
+  const encrypted = Buffer.concat([
+    cipher.update(Buffer.concat(chunks)),
+    cipher.final(),
+  ]);
+  return {
+    encrypted,
+    seed: {
+      schema: "browser-sandbox.profile/v1",
+      browserVersion,
+      key: key.toString("hex"),
+      iv: iv.toString("hex"),
+      tag: cipher.getAuthTag().toString("hex"),
+      sha256: createHash("sha256").update(encrypted).digest("hex"),
+      byteSize: encrypted.length,
+      url: "archive",
+    },
+  };
+}
+
+test("restore migrates across Chromium family upgrades and falls back to cookies.json on downgrades", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "archive-tiered-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const objects = new Map();
+  const makeArchive = (browserVersion) =>
+    createProfileArchive({
+      browserVersion: async () => browserVersion,
+      fetchImpl: async (url, options) => {
+        if (options?.method === "PUT") {
+          const chunks = [];
+          for await (const chunk of options.body) chunks.push(chunk);
+          objects.set(url, Buffer.concat(chunks));
+          return new Response("", { status: 200 });
+        }
+        return new Response(objects.get(url), { status: objects.has(url) ? 200 : 404 });
+      },
+    });
+  const makeEntry = async () => {
+    const journalDir = path.join(root, randomUUID());
+    await fs.mkdir(journalDir);
+    return {
+      profileId: "tenant/cross-engine",
+      uid: process.getuid(),
+      gid: process.getgid(),
+      journalDir,
+      profileDir: path.join(journalDir, "profile"),
+    };
+  };
+  const saveSeed = async (arch, entry, id) => {
+    const key = id.repeat(64);
+    const saved = await arch.save(entry, {
+      target: { key, url: id, headers: {}, objectKey: id },
+    });
+    return { saved, seed: { ...saved.archive, key, url: id } };
+  };
+  const cookiesJson = JSON.stringify([
+    {
+      name: "session_token",
+      value: "abc123",
+      domain: "example.com",
+      path: "/",
+      expires: Math.floor(Date.now() / 1000) + 3600,
+      session: false,
+      secure: true,
+      httpOnly: true,
+    },
+  ]);
+
+  const cloak = makeArchive("Chromium 146.0.7680.177");
+  const chromium161 = makeArchive("Google Chrome for Testing 161.0.8219.4");
+
+  // 1. Seed Chromium 146 archive, then upgrade to Google Chrome for Testing 161 (full migration).
+  const e1 = await makeEntry();
+  assert.equal((await cloak.restore(e1, { seed: null })).mode, "fresh");
+  await fs.mkdir(path.join(e1.profileDir, "Default"), { recursive: true });
+  await fs.writeFile(path.join(e1.profileDir, "Default", "state"), "cloak-146");
+  await fs.writeFile(path.join(e1.journalDir, "cookies.json"), cookiesJson);
+  const { seed: seed146 } = await saveSeed(cloak, e1, "1");
+
+  const e2 = await makeEntry();
+  assert.deepEqual(await chromium161.restore(e2, { seed: seed146 }), {
+    mode: "migrated",
+    savedVersion: "Chromium 146.0.7680.177",
+    currentVersion: "Google Chrome for Testing 161.0.8219.4",
+    cookiesExtracted: true,
+  });
+  assert.equal(
+    await fs.readFile(path.join(e2.profileDir, "Default", "state"), "utf8"),
+    "cloak-146",
+  );
+  assert.equal(
+    await fs.readFile(path.join(e2.journalDir, "cookies.json"), "utf8"),
+    cookiesJson,
+  );
+  assert.equal(e2.profileVersion, "Google Chrome for Testing 161.0.8219.4");
+  const { saved: saved161, seed: seed161 } = await saveSeed(chromium161, e2, "2");
+
+  // 2. Downgrade 161 -> 146 falls back to clean profile/ + cookies.json and overwrites head on save.
+  const e3 = await makeEntry();
+  await fs.mkdir(e3.profileDir, { recursive: true });
+  await fs.writeFile(path.join(e3.profileDir, "stale"), "old");
+  assert.deepEqual(await cloak.restore(e3, { seed: seed161 }), {
+    mode: "cookies_only_fallback",
+    savedVersion: "Google Chrome for Testing 161.0.8219.4",
+    currentVersion: "Chromium 146.0.7680.177",
+    cookiesExtracted: true,
+  });
+  assert.deepEqual(await fs.readdir(e3.profileDir), []);
+  assert.equal(
+    await fs.readFile(path.join(e3.journalDir, "cookies.json"), "utf8"),
+    cookiesJson,
+  );
+  const { saved: savedRollback } = await saveSeed(cloak, e3, "3");
+  assert.equal(savedRollback.previousSha256, saved161.archive.sha256);
+  assert.equal(savedRollback.archive.browserVersion, "Chromium 146.0.7680.177");
+
+  // 3. Downgrade of an archive without cookies.json proceeds with empty profile and cookiesExtracted: false.
+  const e4 = await makeEntry();
+  await chromium161.restore(e4, { seed: null });
+  await fs.writeFile(path.join(e4.profileDir, "native"), "only-profile");
+  const { seed: seedNoCookies } = await saveSeed(chromium161, e4, "4");
+  const e5 = await makeEntry();
+  assert.deepEqual(await cloak.restore(e5, { seed: seedNoCookies }), {
+    mode: "cookies_only_fallback",
+    savedVersion: "Google Chrome for Testing 161.0.8219.4",
+    currentVersion: "Chromium 146.0.7680.177",
+    cookiesExtracted: false,
+  });
+  assert.deepEqual(await fs.readdir(e5.profileDir), []);
+  await assert.rejects(fs.stat(path.join(e5.journalDir, "cookies.json")), {
+    code: "ENOENT",
+  });
+
+  // 4. Unsupported schema, invalid metadata, and tampered AAD reject without touching local state.
+  await fs.writeFile(path.join(e5.profileDir, "keep"), "preserved");
+  for (const [badSeed, expected] of [
+    [
+      { ...seed161, schema: "browser-sandbox.profile/v2" },
+      /browser_profile_restore_incompatible/,
+    ],
+    [{ ...seed161, browserVersion: "" }, /browser_profile_restore_incompatible/],
+    [
+      { ...seed161, browserVersion: "Chromium 146.0.7680.177" },
+      /browser_profile_restore_failed/,
+    ],
+  ]) {
+    await assert.rejects(cloak.restore(e5, { seed: badSeed }), expected);
+    assert.equal(
+      await fs.readFile(path.join(e5.profileDir, "keep"), "utf8"),
+      "preserved",
+    );
+  }
+});
+
+test("restore handles unknown engine fallback and rejects directory cookies.json entries", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "archive-custom-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const unknown = await packEncrypted(
+    [
+      ["profile", null],
+      ["profile/foreign-db", "incompatible"],
+      ["cookies.json", "[]"],
+    ],
+    "OtherBrowser 99.0.0.1",
+  );
+  const entry = {
+    profileId: "tenant/custom",
+    uid: process.getuid(),
+    gid: process.getgid(),
+    journalDir: root,
+    profileDir: path.join(root, "profile"),
+  };
+  const archive = createProfileArchive({
+    browserVersion: async () => "Chromium 146.0.7680.177",
+    fetchImpl: async () => new Response(unknown.encrypted),
+  });
+  assert.deepEqual(await archive.restore(entry, { seed: unknown.seed }), {
+    mode: "cookies_only_fallback",
+    savedVersion: "OtherBrowser 99.0.0.1",
+    currentVersion: "Chromium 146.0.7680.177",
+    cookiesExtracted: true,
+  });
+  assert.deepEqual(await fs.readdir(entry.profileDir), []);
+  assert.equal(await fs.readFile(path.join(root, "cookies.json"), "utf8"), "[]");
+
+  const badCookies = await packEncrypted(
+    [
+      ["profile", null],
+      ["cookies.json", null],
+    ],
+    "Google Chrome for Testing 161.0.8219.4",
+  );
+  const badArchive = createProfileArchive({
+    browserVersion: async () => "Chromium 146.0.7680.177",
+    fetchImpl: async () => new Response(badCookies.encrypted),
+  });
+  await assert.rejects(
+    badArchive.restore(entry, { seed: badCookies.seed }),
+    /browser_profile_restore_failed/,
+  );
+});

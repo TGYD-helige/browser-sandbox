@@ -21,7 +21,7 @@ import { normalizeAllowedDomains } from "./network-policy.js";
 import { Observation } from "./observation.js";
 import { validExecutorUid } from "./peer-identity.js";
 import { createProfileWork } from "./profile-work.js";
-import { createProfileArchive } from "./profiles.js";
+import { createProfileArchive, type ProfileRestoreMode } from "./profiles.js";
 import { BrowserSession } from "./session.js";
 import { Takeover } from "./takeover.js";
 import { BrowserViewport } from "./viewport.js";
@@ -609,6 +609,7 @@ export async function createExecutions({
       const managed = entry.executionId === workerExecutionId;
       const preparationStarted = performance.now();
       let launchStarted: number;
+      let profileRestoreMode: ProfileRestoreMode | undefined;
       const phases = {
         profileAcquireMs: 0,
         profileRestoreMs: 0,
@@ -638,9 +639,34 @@ export async function createExecutions({
               if (entry.storageRequired && !entry.profileRestored) {
                 const start = performance.now();
                 const archive = await requestArchive(entry, "load", abort.signal);
-                await profileArchive.restore(entry, archive, abort.signal);
+                const restored = await profileArchive.restore(
+                  entry,
+                  archive,
+                  abort.signal,
+                );
                 phases.profileRestoreMs = performance.now() - start;
                 entry.profileRestored = true;
+                profileRestoreMode = restored?.mode;
+                if (
+                  restored?.mode === "migrated" ||
+                  restored?.mode === "cookies_only_fallback" ||
+                  (managed && restored?.mode === "full")
+                ) {
+                  const missingCookies =
+                    restored.mode === "cookies_only_fallback" &&
+                    !restored.cookiesExtracted;
+                  logWorkerLifecycle(
+                    "browser_profile_restored",
+                    {
+                      mode: restored.mode,
+                      savedVersion: restored.savedVersion,
+                      currentVersion: restored.currentVersion,
+                      cookiesExtracted: restored.cookiesExtracted,
+                      ...(missingCookies ? { warning: "cookies_missing" } : {}),
+                    },
+                    missingCookies,
+                  );
+                }
               }
               entry.profileUsed = true;
               if (abort.signal.aborted || entry.revoked)
@@ -686,6 +712,7 @@ export async function createExecutions({
               logWorkerLifecycle("browser_launch_succeeded", {
                 launchMode: browser.launchMode ?? launchMode ?? "headless",
                 displayReady: browser.displayReady?.() === true,
+                ...(profileRestoreMode ? { profileRestoreMode } : {}),
                 preparationMs: launchStarted - preparationStarted,
                 ...phases,
                 ...browser.launchTimings,
@@ -694,6 +721,7 @@ export async function createExecutions({
               preparationTiming.publish({
                 executionId: entry.executionId,
                 ...phases,
+                ...(profileRestoreMode ? { profileRestoreMode } : {}),
               });
           }
           // Watch Browserless/Chrome even while no MCP client is attached.
