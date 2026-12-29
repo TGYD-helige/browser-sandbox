@@ -273,6 +273,26 @@ async function pack(
   }
 }
 
+async function cancelBody(response: Response, signal: AbortSignal) {
+  const body = response.body;
+  if (!body?.cancel) return;
+  let cancelling: Promise<unknown>;
+  try {
+    cancelling = Promise.resolve(body.cancel()).catch(() => {});
+  } catch {
+    return;
+  }
+  if (signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    void cancelling.finally(done);
+  });
+}
+
 /** Browser-owned archive lifecycle. Host only grants HTTP access and records the confirmed reference. */
 export function createProfileArchive({
   browserVersion = version,
@@ -320,15 +340,17 @@ export function createProfileArchive({
           );
           decipher.setAAD(Buffer.from(entry.profileId + "\n" + seed.browserVersion));
           decipher.setAuthTag(Buffer.from(seed.tag, "hex"));
+          const downloadSignal = AbortSignal.any([
+            AbortSignal.timeout(120000),
+            ...(signal ? [signal] : []),
+          ]);
           const response = await fetchImpl(seed.url, {
             redirect: "error",
-            signal: AbortSignal.any([
-              AbortSignal.timeout(120000),
-              ...(signal ? [signal] : []),
-            ]),
+            signal: downloadSignal,
           });
           if (!response.ok || !response.body) {
-            await response.body?.cancel?.().catch(() => {});
+            await cancelBody(response, downloadSignal);
+            signal?.throwIfAborted();
             throw Error("browser_profile_download_failed");
           }
           // GCM emits plaintext before it verifies the tag. Keep it private until
@@ -408,7 +430,7 @@ export function createProfileArchive({
           redirect: "error",
           signal: uploadSignal,
         });
-        await response.body?.cancel?.().catch(() => {});
+        await cancelBody(response, uploadSignal);
         signal?.throwIfAborted();
         if (!response.ok) throw Error("browser_profile_upload_failed");
         return {

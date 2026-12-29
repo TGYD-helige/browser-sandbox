@@ -2578,3 +2578,91 @@ test("createKubernetesClient retries once with refreshed tokenFile after cached-
   );
   assert.equal(seenAuth.length, 5);
 });
+
+test("createProfileArchive bounds stalled response.body.cancel() by caller abort signal", async (t) => {
+  const defer = lifoCleanup(t);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bs-cancel-body-"));
+  defer(() => fs.rm(root, { recursive: true, force: true }));
+  const profileDir = path.join(root, "profile");
+  await fs.mkdir(profileDir, { recursive: true });
+  await fs.writeFile(path.join(profileDir, "data.txt"), "hello");
+
+  // Cloned Response whose cancel() remains pending until the caller aborts.
+  let cancelCount = 0;
+  let onCancelCalled = () => {};
+  const hangingCancel = () => {
+    cancelCount += 1;
+    onCancelCalled();
+    return new Promise(() => {});
+  };
+  const archive = createProfileArchive({
+    browserVersion: async () => "Google Chrome 146.0.7680.177",
+    fetchImpl: async (_url, init) => {
+      if (init?.method === "PUT") {
+        // Consume upload stream before returning a response with a hanging body.cancel().
+        for await (const _chunk of init.body) {
+          // drain
+        }
+        return { ok: true, status: 200, body: { cancel: hangingCancel } };
+      }
+      return { ok: false, status: 500, body: { cancel: hangingCancel } };
+    },
+  });
+
+  // 1. Failed download bounds body.cancel() on caller abort instead of hanging indefinitely.
+  const dlAbort = new AbortController();
+  onCancelCalled = () => queueMicrotask(() => dlAbort.abort());
+  await assert.rejects(
+    archive.restore(
+      {
+        profileId: "acct-cancel",
+        journalDir: root,
+        profileDir,
+        uid: process.getuid(),
+        gid: process.getgid(),
+      },
+      {
+        seed: {
+          schema: "browser-sandbox.profile/v1",
+          browserVersion: "Google Chrome 146.0.7680.177",
+          url: "http://127.0.0.1:1/archive",
+          key: "a".repeat(64),
+          iv: "1".repeat(24),
+          tag: "2".repeat(32),
+          sha256: "3".repeat(64),
+          byteSize: 64,
+        },
+      },
+      dlAbort.signal,
+    ),
+    /browser_profile_restore_failed/,
+  );
+  assert.equal(cancelCount, 1);
+  assert.equal(dlAbort.signal.aborted, true);
+
+  // 2. Upload bounds body.cancel() on caller abort instead of hanging indefinitely.
+  const ulAbort = new AbortController();
+  onCancelCalled = () => queueMicrotask(() => ulAbort.abort());
+  await assert.rejects(
+    archive.save(
+      {
+        profileId: "acct-cancel",
+        profileVersion: "Google Chrome 146.0.7680.177",
+        previousSha256: null,
+        journalDir: root,
+        profileDir,
+      },
+      {
+        target: {
+          url: "http://127.0.0.1:1/archive",
+          key: "a".repeat(64),
+          objectKey: "b".repeat(64),
+        },
+      },
+      ulAbort.signal,
+    ),
+    (err) => err?.name === "AbortError",
+  );
+  assert.equal(cancelCount, 2);
+  assert.equal(ulAbort.signal.aborted, true);
+});
