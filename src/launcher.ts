@@ -405,12 +405,15 @@ export function createBrowserLauncher({
               displayCloseError = error;
             }
           }
+          const nativeFlushUnconfirmed = Boolean(
+            sessionBoundary &&
+              (entry.forcedStop ||
+                child?.signalCode ||
+                (child && child.exitCode !== 0)),
+          );
           try {
             await entry.stopping;
-            if (
-              sessionBoundary &&
-              (entry.forcedStop || child?.signalCode || (child && child.exitCode !== 0))
-            )
+            if (nativeFlushUnconfirmed)
               throw new VerifiedBrowserCheckpointFailure(
                 Error(
                   "browser_profile_flush_unconfirmed_" +
@@ -429,7 +432,9 @@ export function createBrowserLauncher({
               child &&
               (child.exitCode !== null || child.signalCode !== null)
             ) {
-              throw new VerifiedBrowserCheckpointFailure(error);
+              throw new VerifiedBrowserCheckpointFailure(error, {
+                nativeFlushUnconfirmed,
+              });
             }
             throw error;
           }

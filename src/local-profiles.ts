@@ -5,7 +5,6 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { isRootSingletonEntry, MAX_TREE_DEPTH } from "./profile-tree.js";
 
-export { MAX_TREE_DEPTH };
 export const validProfileId = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(value);
 export const noFollowFlags =

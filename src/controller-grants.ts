@@ -58,6 +58,12 @@ export function createGrantRegistry<TBinding extends { executionId: string }>({
     get size() {
       return byToken.size;
     },
+    canIssue(binding: TBinding, count = 1) {
+      return (
+        byToken.size + count <= maxGlobal &&
+        (byExecution.get(binding.executionId)?.size ?? 0) + count <= maxPerExecution
+      );
+    },
     get(token: string) {
       return byToken.get(token);
     },

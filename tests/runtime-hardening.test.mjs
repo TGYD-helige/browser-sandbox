@@ -116,6 +116,9 @@ test("BrowserSession stays live when retention expires with active clients or ta
   );
   session.control("retain", 15);
   await new Promise((resolve) => setTimeout(resolve, 40));
+  // Calling control("retain") directly after expiry while onExpire()=false settles to live and re-retains cleanly.
+  session.control("retain", 15);
+  await new Promise((resolve) => setTimeout(resolve, 40));
   // Even with 0 CDP clients (e.g. active human takeover), onExpire()=false keeps session live.
   assert.equal(session.status(0).state, "live");
   assert.equal(session.status(1).state, "live");
@@ -1101,7 +1104,7 @@ test("controller shares concurrent stop() and restoreOrphan persists binding bef
         events.push(`persist:${id}`);
         const rec = { executionId: id, revision: 1, data: structuredClone(data) };
         records.set(id, rec);
-        return 1;
+        return rec;
       },
       async update(id, revision, data) {
         events.push(`persist:${id}`);
@@ -1111,7 +1114,7 @@ test("controller shares concurrent stop() and restoreOrphan persists binding bef
           data: structuredClone(data),
         };
         records.set(id, rec);
-        return rec.revision;
+        return rec;
       },
       async remove(id) {
         records.delete(id);
@@ -1362,4 +1365,226 @@ test("executions skips unlocked save on finalize during launch and resets profil
     (err) => err instanceof VerifiedBrowserCheckpointFailure,
   );
   assert.equal(entry3.profileRestored, false);
+});
+
+test("controller access_create rejects durationMs: null and avoids leaking CDP grant at per-execution cap", async (t) => {
+  const controller = await createController({
+    port: 0,
+    backend: {
+      create: async () => {
+        throw Error("unused");
+      },
+      remove: async () => {},
+    },
+  });
+  t.after(() => controller.stop({ finalize: true }));
+  const executionId = randomUUID();
+  await controller.command({ op: "register", executionId });
+  await assert.rejects(
+    controller.command({ op: "access_create", executionId, durationMs: null }),
+    /browser_access_request_invalid/,
+  );
+  // Register created 1 durable CDP grant; 127 access_create calls add 254 grants = 255 total.
+  for (let i = 0; i < 127; i++)
+    await controller.command({ op: "access_create", executionId });
+  // 128th access_create needs 2 grants (255+2 > 256): must reject without leaking slot 256.
+  await assert.rejects(
+    controller.command({ op: "access_create", executionId }),
+    /browser_access_capacity_exceeded/,
+  );
+  // Slot 256 is still free for a single CDP grant.
+  const lastCdp = await controller.command({
+    op: "access_create_cdp",
+    executionId,
+  });
+  assert.ok(lastCdp.cdpUrl);
+  await assert.rejects(
+    controller.command({ op: "access_create_cdp", executionId }),
+    /browser_access_capacity_exceeded/,
+  );
+});
+
+test("direct CDP client disconnect during async authorizeAccess does not leak capacity", async (t) => {
+  let authCalls = 0;
+  const authStarted = Promise.withResolvers();
+  const authRelease = Promise.withResolvers();
+  const controller = await createController({
+    port: 0,
+    maxWorkers: 1,
+    maxQueued: 0,
+    backend: {
+      create: async () => {
+        throw Error("browser_worker_start_failed");
+      },
+      remove: async () => {},
+    },
+    authorizeAccess: async () => {
+      authCalls++;
+      if (authCalls === 1) {
+        authStarted.resolve();
+        await authRelease.promise;
+      }
+    },
+  });
+  t.after(() => controller.stop({ finalize: true }));
+
+  const port = new URL(controller.origin).port;
+  const raw = connect(Number(port), "127.0.0.1");
+  await once(raw, "connect");
+  raw.write(
+    "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+  );
+  await authStarted.promise;
+  raw.destroy();
+  await once(raw, "close");
+  // Let server observe socket close, then finish authorizeAccess.
+  await new Promise((r) => setTimeout(r, 20));
+  authRelease.resolve();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Second upgrade must NOT hit 503 browser_worker_capacity_exceeded (limit is 1+0=1).
+  const ws2 = new WebSocket(`${controller.origin.replace(/^http/, "ws")}/`);
+  const body = await new Promise((resolve) => {
+    ws2.once("unexpected-response", (_req, res) => {
+      let data = "";
+      res.on("data", (chunk) => (data += chunk));
+      res.on("end", () => resolve({ status: res.statusCode, body: data }));
+    });
+    ws2.once("error", () => {});
+  });
+  assert.doesNotMatch(body.body, /browser_worker_capacity_exceeded/);
+  assert.equal(authCalls, 2);
+});
+
+test("restoreOrphan retries transient acquireProfile failure on finalize instead of stranding live profile", async (t) => {
+  const execId = randomUUID();
+  const incId = randomUUID();
+  const records = new Map();
+  let acquireAttempts = 0;
+  let storageAttached = 0;
+  let workerFinalized = 0;
+  const ownership = {
+    journal: {
+      async list() {
+        return [...records.values()];
+      },
+      async read(id) {
+        return records.get(id);
+      },
+      async create(id, data) {
+        const rec = { executionId: id, revision: 1, data: structuredClone(data) };
+        records.set(id, rec);
+        return rec;
+      },
+      async update(id, revision, data) {
+        const rec = {
+          executionId: id,
+          revision: revision + 1,
+          data: structuredClone(data),
+        };
+        records.set(id, rec);
+        return rec;
+      },
+      async remove(id) {
+        records.delete(id);
+      },
+    },
+    active: () => [execId],
+    needsRelist: () => false,
+    epoch: () => 1,
+    owns: (id) => id === execId,
+    onLost() {},
+    findCapability: () => undefined,
+    async indexLegacy() {},
+    async assertOwned() {
+      return { epoch: 1, uid: "u1" };
+    },
+    async discardRegistration() {},
+    lookup: (id) =>
+      id === execId
+        ? { replica: "replica-a", origin: "http://127.0.0.1:8084", epoch: 1, uid: "u1" }
+        : undefined,
+    async resolve(id) {
+      return id === execId
+        ? { replica: "replica-a", origin: "http://127.0.0.1:8084", epoch: 1, uid: "u1" }
+        : undefined;
+    },
+    async acquireProfile() {
+      acquireAttempts++;
+      if (acquireAttempts === 1) throw Error("browser_kubernetes_request_failed");
+    },
+    async withUnleasedProfile(_profileId, work) {
+      return work();
+    },
+    async complete() {
+      return true;
+    },
+    async release() {},
+    async refresh() {
+      return [execId];
+    },
+    async watch() {},
+    async close() {},
+  };
+  const profileRoot = await fs.mkdtemp(path.join(os.tmpdir(), "bs-orphan-retry-"));
+  t.after(() => fs.rm(profileRoot, { recursive: true, force: true }));
+  const profileStore = await createProfileStore({
+    root: profileRoot,
+    baseUrl: "http://127.0.0.1:8083",
+  });
+  t.after(() => profileStore.close());
+
+  const worker = {
+    id: "pod/live-orphan",
+    executionId: execId,
+    incarnation: incId,
+    profileId: "acct-retry",
+    origin: "http://127.0.0.1:9999",
+    closeChannel() {},
+    runtime: {
+      async request(req) {
+        if (req.op === "worker_status")
+          return {
+            protocol: "browser-sandbox.worker/v3",
+            session: { state: "live", generation: "g1" },
+          };
+        if (req.op === "finalize") {
+          workerFinalized++;
+          return { stopped: true, used: false };
+        }
+        return {};
+      },
+      async attachStorage() {
+        storageAttached++;
+        return { close() {} };
+      },
+      close() {},
+      setEpoch() {},
+      setAutomation() {},
+    },
+  };
+  const controller = await createController({
+    port: 0,
+    ownership,
+    profileStore,
+    backend: {
+      preserveWorkersOnShutdown: false,
+      create: async () => {
+        throw Error("unused");
+      },
+      list: async () => [worker],
+      fence: async () => {},
+      remove: async () => {},
+    },
+  });
+  t.after(() => controller.stop({ finalize: true }));
+  assert.equal(acquireAttempts, 1);
+  assert.equal(records.get(execId)?.data?.profileAcquired, false);
+
+  // Subsequent finalize retries acquireProfile + volume bindStorage + attachWorkerStorage.
+  const fin = await controller.command({ op: "finalize", executionId: execId });
+  assert.equal(fin.stopped, true);
+  assert.equal(acquireAttempts, 2);
+  assert.equal(storageAttached, 1);
+  assert.equal(workerFinalized, 1);
 });

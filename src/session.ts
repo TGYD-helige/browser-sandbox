@@ -80,6 +80,7 @@ export class BrowserSession {
     }
     if (action !== "retain" && action !== "renew")
       throw Error("browser_session_action_invalid");
+    if (this.state === "retained" && !this.retained) this.settleExpiry();
     if (this.state !== "live" && !this.retained)
       throw Error("browser_session_not_live");
     if (action === "renew" && !this.retained)

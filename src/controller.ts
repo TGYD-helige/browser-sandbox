@@ -403,7 +403,10 @@ export async function createController(options: ControllerOptions) {
           if (error?.code === "ENOENT") return undefined;
           throw error;
         });
-        if (!record) return 0;
+        if (!record) {
+          if (binding.revision === 0) binding.pendingRecordData = undefined;
+          return 0;
+        }
         if (
           [recordData, binding.pendingRecordData].some(
             (data) =>
@@ -1550,6 +1553,7 @@ export async function createController(options: ControllerOptions) {
           createdBinding &&
           !persisted &&
           binding.revision === 0 &&
+          !binding.pendingRecordData &&
           !ownership &&
           bindings.get(id) === binding
         ) {
@@ -1596,13 +1600,16 @@ export async function createController(options: ControllerOptions) {
         !binding.cleanupUnconfirmed &&
         (binding.phase === "recovery-blocked" ||
           binding.fencePending ||
-          binding.protocolUnverified)
+          binding.protocolUnverified ||
+          binding.profileAcquired === false ||
+          (binding.storageMode === "volume" && !binding.storage))
       ) {
         if (binding.fencePending)
           await fenceRecoveredWorker(binding, binding.worker, true, signal);
         if (binding.protocolUnverified || binding.phase === "recovery-blocked")
           await verifyRecoveredWorkerProtocol(binding, binding.worker, true, signal);
         binding.worker.runtime.setAutomation?.(automationCallbacks(binding));
+        await ensureRecoveredProfileStorage(binding);
         if (!binding.storageConnection) await attachWorkerStorage(binding, signal);
       }
       if (request.ifIdle && binding.worker && !binding.stopConfirmed) {
@@ -1738,7 +1745,7 @@ export async function createController(options: ControllerOptions) {
     }
     if (request.op === "access_create" || request.op === "access_create_cdp") {
       const viewerRequested = request.op === "access_create";
-      const durationMs = request.durationMs ?? 600000;
+      const durationMs = request.durationMs === undefined ? 600000 : request.durationMs;
       if (
         !Number.isInteger(durationMs) ||
         durationMs < 1 ||
@@ -1751,7 +1758,7 @@ export async function createController(options: ControllerOptions) {
       if (binding.worker && binding.generation) await checkGeneration(binding, signal);
       if (viewerRequested && binding.viewerReleasePending)
         await finishViewerRelease(binding, signal);
-      if (grants.size + (viewerRequested ? 2 : 1) > 2000)
+      if (!grants.canIssue(binding, viewerRequested ? 2 : 1))
         throw Error("browser_access_capacity_exceeded");
       const agent = issue(binding, "cdp", durationMs);
       const cdp = {
@@ -2308,6 +2315,8 @@ export async function createController(options: ControllerOptions) {
         } catch {
           throw Error("browser_access_denied");
         }
+        if (socket.destroyed || life.signal.aborted)
+          throw Error("browser_execution_revoked");
         directCdpExecutions.add(executionId);
         // A WebSocket client waits for the upgrade response. Read EOF during startup.
         socket.once("end", () => socket.destroy());
@@ -2717,6 +2726,40 @@ export async function createController(options: ControllerOptions) {
         );
     }
   }
+  async function ensureRecoveredProfileStorage(binding: ExecutionBinding) {
+    if (!binding.profileId || binding.infrastructureOnly) return;
+    const needsLease = Boolean(ownership && binding.profileAcquired === false);
+    const needsVolume = binding.storageMode === "volume" && !binding.storage;
+    const needsLocalLease = profileLeases.get(binding.profileId) !== binding;
+    if (!needsLease && !needsVolume && !needsLocalLease) return;
+    if (
+      profileLeases.has(binding.profileId) &&
+      profileLeases.get(binding.profileId) !== binding
+    )
+      throw Error("browser_profile_lease_recovery_failed");
+    profileLeases.set(binding.profileId, binding);
+    try {
+      if (needsLease) {
+        // Persist the binding first so Kubernetes ownership can verify record.data.profileId.
+        if (!binding.revision) await persist(binding);
+        await ownership.acquireProfile(binding.executionId, binding.profileId);
+        if (bindings.get(binding.executionId) !== binding) return;
+        binding.profileAcquired = true;
+      }
+      if (needsVolume) {
+        await closeRetiredVolume(binding.profileId);
+        if (bindings.get(binding.executionId) !== binding) return;
+        bindStorage(binding);
+      }
+    } catch (error) {
+      if (
+        binding.profileAcquired === false &&
+        profileLeases.get(binding.profileId) === binding
+      )
+        profileLeases.delete(binding.profileId);
+      throw error;
+    }
+  }
   async function restoreOrphan(worker: ManagedWorker, revision: number) {
     if (bindings.has(worker.executionId))
       throw Error("browser_worker_ownership_mismatch");
@@ -2752,26 +2795,10 @@ export async function createController(options: ControllerOptions) {
     if (binding.profileId && !binding.infrastructureOnly) {
       if (profileLeases.has(binding.profileId))
         throw Error("browser_profile_lease_recovery_failed");
-      profileLeases.set(binding.profileId, binding);
       try {
-        if (ownership) {
-          // Persist the binding first so Kubernetes ownership can verify record.data.profileId.
-          await persist(binding);
-          await ownership.acquireProfile(binding.executionId, binding.profileId);
-          if (bindings.get(binding.executionId) !== binding) return;
-          binding.profileAcquired = true;
-        }
-        if (binding.storageMode === "volume") {
-          await closeRetiredVolume(binding.profileId);
-          if (bindings.get(binding.executionId) !== binding) return;
-          bindStorage(binding);
-        }
+        await ensureRecoveredProfileStorage(binding);
+        if (bindings.get(binding.executionId) !== binding) return;
       } catch (error) {
-        if (
-          binding.profileAcquired === false &&
-          profileLeases.get(binding.profileId) === binding
-        )
-          profileLeases.delete(binding.profileId);
         binding.recoveryError = errorCode(error);
       }
     }
@@ -3245,6 +3272,7 @@ export async function createController(options: ControllerOptions) {
                           currentWorker,
                           retryingSave || blockedProfile,
                         );
+                      await ensureRecoveredProfileStorage(binding);
                       if (!binding.storageConnection)
                         await attachWorkerStorage(binding, AbortSignal.timeout(10000));
                       await dispatch(

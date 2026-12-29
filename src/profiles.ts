@@ -321,8 +321,10 @@ export function createProfileArchive({
               ...(signal ? [signal] : []),
             ]),
           });
-          if (!response.ok || !response.body)
+          if (!response.ok || !response.body) {
+            await response.body?.cancel?.().catch(() => {});
             throw Error("browser_profile_download_failed");
+          }
           // GCM emits plaintext before it verifies the tag. Keep it private until
           // the pipeline authenticates it and the ciphertext matches the seed.
           await pipeline(
@@ -400,6 +402,7 @@ export function createProfileArchive({
           redirect: "error",
           signal: uploadSignal,
         });
+        await response.body?.cancel?.().catch(() => {});
         signal?.throwIfAborted();
         if (!response.ok) throw Error("browser_profile_upload_failed");
         return {
