@@ -144,10 +144,7 @@ export function attachCdpProxy({
         })
         .catch((error) => {
           const code =
-            error instanceof Error &&
-            (/^browser_profile_[a-z_]+$/.test(error.message) ||
-              EXTENSION_STARTUP_ERRORS.has(error.message) ||
-              DISPLAY_STARTUP_ERRORS.has(error.message))
+            error instanceof Error && isSanitizedStartupError(error.message)
               ? error.message
               : null;
           if (code && client.readyState === WebSocket.OPEN) client.close(1011, code);
@@ -158,8 +155,4 @@ export function attachCdpProxy({
   return ws;
 }
 
-import {
-  BROWSER_CDP_LOST,
-  DISPLAY_STARTUP_ERRORS,
-  EXTENSION_STARTUP_ERRORS,
-} from "./lifecycle-errors.js";
+import { BROWSER_CDP_LOST, isSanitizedStartupError } from "./lifecycle-errors.js";

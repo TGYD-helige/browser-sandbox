@@ -44,6 +44,9 @@ jobs:
       - name: Verify the Playwright Chromium runtime
         if: matrix.suite == 'lifecycle'
         run: BROWSER_ENGINE=chromium bash .github/scripts/verify-image.sh browser-sandbox:local
+      - name: Verify cross-engine profile migration and rollback
+        if: matrix.suite == 'lifecycle'
+        run: bash .github/scripts/verify-cross-engine-profiles.sh browser-sandbox:local
       - uses: actions/setup-node@v4
         with:
           node-version: 24

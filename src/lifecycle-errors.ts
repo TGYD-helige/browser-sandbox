@@ -36,6 +36,16 @@ export const DISPLAY_STARTUP_ERRORS = new Set([
   "browser_display_crashed",
 ]);
 
+export function isSanitizedStartupError(message: unknown): message is string {
+  return (
+    typeof message === "string" &&
+    message.length <= 123 &&
+    (/^browser_profile_[a-z_]+$/.test(message) ||
+      EXTENSION_STARTUP_ERRORS.has(message) ||
+      DISPLAY_STARTUP_ERRORS.has(message))
+  );
+}
+
 /** Keep original causes internally; only bounded lifecycle codes cross transport boundaries. */
 export class WorkerCleanupFailure extends AggregateError {
   constructor(operation: unknown, ...cleanup: unknown[]) {

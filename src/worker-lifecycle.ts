@@ -1,6 +1,6 @@
 export function logWorkerLifecycle(
   event: string,
-  fields: Record<string, string | number | null> = {},
+  fields: Record<string, string | number | boolean | null> = {},
   failed = false,
 ) {
   console[failed ? "error" : "log"](JSON.stringify({ event, ...fields }));
@@ -8,7 +8,7 @@ export function logWorkerLifecycle(
 
 export function exitWorkerWithFailure(
   event: string,
-  fields: Record<string, string | number | null> = {},
+  fields: Record<string, string | number | boolean | null> = {},
 ): Promise<never> {
   return new Promise(() => {
     const exit = () => process.exit(1);

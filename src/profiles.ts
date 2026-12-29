@@ -53,16 +53,30 @@ const version = async (signal?: AbortSignal) => {
     maxBuffer: 4096,
   }).then((r) => r.stdout.trim());
 };
-function compatibleVersion(saved, current) {
-  if (typeof saved !== "string" || typeof current !== "string") return false;
-  const before = parseVersion(saved),
-    after = parseVersion(current);
-  if (!before || !after || before[1] !== after[1]) return false;
+export type ProfileRestoreMode =
+  "fresh" | "full" | "migrated" | "cookies_only_fallback";
+
+function restoreMode(
+  saved: unknown,
+  current: unknown,
+): Exclude<ProfileRestoreMode, "fresh"> | null {
+  if (
+    typeof saved !== "string" ||
+    !saved ||
+    saved.length >= 256 ||
+    typeof current !== "string"
+  )
+    return null;
+  const after = parseVersion(current);
+  if (!after) return null;
+  const before = parseVersion(saved);
+  if (!before) return "cookies_only_fallback";
   for (let index = 2; index < 6; index++) {
-    if (before[index] !== after[index])
-      return Number(after[index]) > Number(before[index]);
+    const prev = Number(before[index]),
+      next = Number(after[index]);
+    if (prev !== next) return next > prev ? "migrated" : "cookies_only_fallback";
   }
-  return true;
+  return before[1] === after[1] ? "full" : "migrated";
 }
 const transient = (name) =>
   /^(profile\/)?(Singleton(?:Socket|Lock|Cookie)|DevToolsActivePort)$/.test(name) ||
@@ -94,10 +108,18 @@ function safeName(name) {
     (name === "profile" || name.startsWith("profile/") || name === "cookies.json")
   );
 }
-async function extract(plain, root, uid, gid = uid, signal?: AbortSignal) {
+async function extract(
+  plain: string,
+  root: string,
+  uid: number,
+  gid = uid,
+  signal?: AbortSignal,
+  cookiesOnly = false,
+) {
   const unpack = tar().extract();
   let bytes = 0,
-    count = 0;
+    count = 0,
+    cookiesExtracted = false;
   let pending: Promise<void>;
   unpack.on("entry", (header, stream, next) => {
     pending = (async () => {
@@ -105,15 +127,16 @@ async function extract(plain, root, uid, gid = uid, signal?: AbortSignal) {
       if (
         !safeName(header.name) ||
         !["file", "directory"].includes(header.type) ||
+        (header.name === "cookies.json" && header.type !== "file") ||
         ++count > MAX_FILES ||
         !Number.isSafeInteger(header.size) ||
         header.size < 0 ||
         (bytes += header.size) > MAX_PROFILE_BYTES
       )
         throw Error("browser_profile_archive_invalid");
-      if (transient(header.name)) {
-        stream.resume();
+      if (transient(header.name) || (cookiesOnly && header.name !== "cookies.json")) {
         stream.once("end", next);
+        stream.resume();
         return;
       }
       const target = path.join(root, header.name);
@@ -127,6 +150,7 @@ async function extract(plain, root, uid, gid = uid, signal?: AbortSignal) {
           createWriteStream(target, { flags: "wx", mode: 0o600 }),
           { signal },
         );
+        if (header.name === "cookies.json") cookiesExtracted = true;
       }
       signal?.throwIfAborted();
       next();
@@ -137,6 +161,13 @@ async function extract(plain, root, uid, gid = uid, signal?: AbortSignal) {
   } finally {
     // Drain an in-flight filesystem operation before releasing Profile ownership.
     await pending;
+  }
+  const profileDir = path.join(root, "profile");
+  if (cookiesOnly) {
+    await fs.mkdir(profileDir, { mode: 0o700 });
+    signal?.throwIfAborted();
+    await fs.chown(profileDir, uid, gid);
+    return { cookiesExtracted };
   }
   // Keep the new Profile root private until all descendants have been processed.
   async function own(dir) {
@@ -154,9 +185,10 @@ async function extract(plain, root, uid, gid = uid, signal?: AbortSignal) {
       await fs.chown(file, uid, gid);
     }
   }
-  await own(path.join(root, "profile"));
+  await own(profileDir);
   signal?.throwIfAborted();
-  await fs.chown(path.join(root, "profile"), uid, gid);
+  await fs.chown(profileDir, uid, gid);
+  return { cookiesExtracted };
 }
 async function pack(
   root: string,
@@ -253,10 +285,13 @@ export function createProfileArchive({
         root = entry.journalDir;
       signal?.throwIfAborted();
       entry.previousSha256 = seed?.sha256 ?? null;
+      const mode: ProfileRestoreMode | null = seed
+        ? restoreMode(seed.browserVersion, currentVersion)
+        : "fresh";
       if (
         seed &&
         (seed.schema !== "browser-sandbox.profile/v1" ||
-          !compatibleVersion(seed.browserVersion, currentVersion) ||
+          !mode ||
           !/^[a-f0-9]{64}$/.test(seed.key ?? "") ||
           !/^[a-f0-9]{64}$/.test(seed.sha256 ?? "") ||
           !/^[a-f0-9]{24}$/.test(seed.iv ?? "") ||
@@ -307,13 +342,28 @@ export function createProfileArchive({
         signal?.throwIfAborted();
         await removeTree(entry.profileDir, signal);
         await fs.rm(path.join(root, "cookies.json"), { force: true });
-        if (seed) await extract(plain, root, entry.uid, entry.gid, signal);
-        else {
+        let cookiesExtracted = false;
+        if (seed) {
+          ({ cookiesExtracted } = await extract(
+            plain,
+            root,
+            entry.uid,
+            entry.gid ?? entry.uid,
+            signal,
+            mode === "cookies_only_fallback",
+          ));
+        } else {
           await fs.mkdir(entry.profileDir, { mode: 0o700 });
           await fs.chown(entry.profileDir, entry.uid, entry.gid ?? entry.uid);
         }
         signal?.throwIfAborted();
         entry.profileVersion = currentVersion;
+        return {
+          mode,
+          savedVersion: seed?.browserVersion ?? null,
+          currentVersion,
+          cookiesExtracted,
+        };
       } catch {
         throw Error("browser_profile_restore_failed");
       } finally {

@@ -22,7 +22,7 @@ import {
 import { createExecutionJournal } from "./execution-journal.js";
 import { MAX_FILE_BYTES } from "./files.js";
 import type { StorageAdapter } from "./host-client.js";
-import { WorkerCleanupFailure } from "./lifecycle-errors.js";
+import { isSanitizedStartupError, WorkerCleanupFailure } from "./lifecycle-errors.js";
 import { validProfileId } from "./local-profiles.js";
 import type {
   ExecutionOwner,
@@ -149,11 +149,12 @@ export interface ControllerOptions {
   idleRegistrationMs?: number;
   reconciliationMs?: number;
   onConnectionEvent?: (event: {
-    type: "registration" | "cdp-connection";
+    type: "registration" | "cdp-connection" | "cdp-close";
     executionId?: string;
     elapsedMs: number;
     error?: string;
     httpStatus?: number;
+    closeCode?: number;
   }) => void;
   onWorkerEvent?: (event: {
     type: "creating" | "ready" | "failed" | "removed" | "recovery-blocked" | "fenced";
@@ -1975,8 +1976,9 @@ export async function createController(options: ControllerOptions) {
     target: string,
     grant: Access,
     auth?: any,
-    onCdpConnect?: (error?: string, httpStatus?: number) => void,
+    onCdpConnect?: (error?: string, httpStatus?: number, closeCode?: number) => void,
   ) {
+    const tunnelStarted = performance.now();
     const upstream = new WebSocket(target, {
       maxPayload: 32 * 1024 * 1024,
       handshakeTimeout: 30000,
@@ -1999,6 +2001,20 @@ export async function createController(options: ControllerOptions) {
       decodeStrings: false,
       highWaterMark: 1,
     });
+    // Write CDP frames directly so late burst writes during upstream CLOSING never trigger ws stream destroy/terminate before upstream's close frame arrives.
+    const cdpUpstream = !auth
+      ? new Writable({
+          objectMode: true,
+          highWaterMark: 1,
+          write(message, _encoding, done) {
+            if (upstream.readyState !== WebSocket.OPEN) return done();
+            upstream.send(message, (error) => {
+              if (!error || upstream.readyState !== WebSocket.OPEN) return done();
+              done(error);
+            });
+          },
+        })
+      : undefined;
     const viewerRequests = auth
       ? new Transform({
           objectMode: true,
@@ -2105,16 +2121,26 @@ export async function createController(options: ControllerOptions) {
       }
     }, 30000);
     heartbeat.unref();
-    const reportCdp = (error?: string, httpStatus?: number) => {
+    const reportCdp = (error?: string, httpStatus?: number, closeCode?: number) => {
       const report = onCdpConnect;
       onCdpConnect = undefined;
-      report?.(error, httpStatus);
+      report?.(error, httpStatus, closeCode);
     };
     let closed = false;
-    const close = () => {
+    const close = (forwardedReason?: string) => {
       if (closed) return;
       closed = true;
-      if (onCdpConnect) {
+      if (forwardedReason) {
+        if (onCdpConnect) reportCdp(forwardedReason, undefined, 1011);
+        else
+          connectionEvent({
+            type: "cdp-close",
+            executionId: grant.binding.executionId,
+            elapsedMs: performance.now() - tunnelStarted,
+            closeCode: 1011,
+            error: forwardedReason,
+          });
+      } else if (onCdpConnect) {
         const error =
           grant.binding.recoveryError === "browser_session_lost"
             ? "browser_session_lost"
@@ -2127,35 +2153,77 @@ export async function createController(options: ControllerOptions) {
       upstream.off("pong", upstreamPong);
       alive.clear();
       grant.connections.delete(connection);
-      downstream.destroy();
+      downstream.unpipe();
+      incoming.unpipe();
+      viewerRequests?.unpipe();
       incoming.destroy();
+      cdpUpstream?.destroy();
       viewerRequests?.destroy();
       workerReplies?.destroy();
+      upstream.terminate();
+      if (
+        forwardedReason &&
+        !grant.life.signal.aborted &&
+        client.readyState === WebSocket.OPEN
+      ) {
+        let grace: ReturnType<typeof setTimeout>;
+        const finishClient = () => {
+          clearTimeout(grace);
+          grant.life.signal.removeEventListener("abort", finishClient);
+          downstream.destroy();
+          client.terminate();
+        };
+        grant.life.signal.addEventListener("abort", finishClient, { once: true });
+        client.once("close", finishClient);
+        grace = setTimeout(finishClient, 1000);
+        grace.unref();
+        // Resume a backpressured client stream so ws can read the peer's Close reply immediately.
+        downstream.resume();
+        client.resume();
+        client.close(1011, forwardedReason);
+        return;
+      }
+      downstream.destroy();
       connection.destroy();
     };
-    downstream.on("error", close);
-    incoming.on("error", close);
-    viewerRequests?.on("error", close);
-    workerReplies?.on("error", close);
-    client.once("close", close);
-    upstream.once("close", close);
+    const abort = () => close();
+    downstream.on("error", abort);
+    incoming.on("error", abort);
+    cdpUpstream?.on("error", abort);
+    viewerRequests?.on("error", abort);
+    workerReplies?.on("error", abort);
+    client.once("close", abort);
+    upstream.once("close", (code, rawReason) => {
+      const reason = String(rawReason ?? "");
+      close(
+        !auth && code === 1011 && isSanitizedStartupError(reason) ? reason : undefined,
+      );
+    });
     upstream.on("open", async () => {
       try {
-        if (grant.life.signal.aborted) return close();
+        if (closed || grant.life.signal.aborted) return close();
         if (!auth) await checkGeneration(grant.binding, grant.life.signal);
-        if (accessEnded(grant.binding, grant)) return close();
+        if (closed || accessEnded(grant.binding, grant)) return close();
         if (auth) {
           if (grant.binding.viewerReleasePending) return close();
           // Wait for worker authentication before forwarding any viewer traffic.
           upstream.once("message", () => {
-            if (accessEnded(grant.binding, grant) || grant.binding.viewerReleasePending)
+            if (
+              closed ||
+              accessEnded(grant.binding, grant) ||
+              grant.binding.viewerReleasePending
+            )
               return close();
             connection.viewerReady = true;
-            downstream.pipe(viewerRequests).pipe(incoming).pipe(workerReplies);
+            downstream
+              .pipe(viewerRequests, { end: false })
+              .pipe(incoming, { end: false });
+            incoming.pipe(workerReplies, { end: false });
           });
           upstream.send(JSON.stringify(auth));
         } else {
-          downstream.pipe(incoming).pipe(downstream);
+          downstream.pipe(cdpUpstream, { end: false });
+          incoming.pipe(downstream, { end: false });
           reportCdp();
         }
       } catch (error) {
@@ -2185,13 +2253,19 @@ export async function createController(options: ControllerOptions) {
     const direct =
       !forwarded && /^\/(?:\?token=([A-Za-z0-9_-]{32,256}))?$/.exec(req.url ?? "");
     let requestedExecutionId = cdpPath?.groups?.executionId;
-    const reportCdp = (executionId?: string, error?: string, httpStatus?: number) =>
+    const reportCdp = (
+      executionId?: string,
+      error?: string,
+      httpStatus?: number,
+      closeCode?: number,
+    ) =>
       connectionEvent({
         type: "cdp-connection",
         executionId,
         elapsedMs: performance.now() - started,
         ...(error ? { error } : {}),
         ...(httpStatus === undefined ? {} : { httpStatus }),
+        ...(closeCode === undefined ? {} : { closeCode }),
       });
     let grant: Access;
     try {
@@ -2364,8 +2438,8 @@ export async function createController(options: ControllerOptions) {
           grant.binding.endpoint.cdpUrl,
           grant,
           undefined,
-          (error, httpStatus) =>
-            reportCdp(grant.binding.executionId, error, httpStatus),
+          (error, httpStatus, closeCode) =>
+            reportCdp(grant.binding.executionId, error, httpStatus, closeCode),
         );
       });
       // With no verifyClient hook, ws rejects malformed upgrades synchronously.
