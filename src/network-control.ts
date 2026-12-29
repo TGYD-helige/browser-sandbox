@@ -38,7 +38,23 @@ export function connectPeer(
       throw Error("browser_control_overloaded");
     socket.send(body);
   };
+  let alive = true;
+  socket.on("pong", () => {
+    alive = true;
+  });
+  const heartbeat = setInterval(() => {
+    if (life.signal.aborted || socket.readyState !== WebSocket.OPEN) return;
+    if (!alive) return socket.terminate();
+    alive = false;
+    try {
+      socket.ping();
+    } catch {
+      socket.terminate();
+    }
+  }, 30_000);
+  heartbeat.unref?.();
   const close = () => {
+    clearInterval(heartbeat);
     life.abort();
     for (const entry of pending.values())
       entry.reject(Error("browser_control_disconnected"));
@@ -69,7 +85,15 @@ export function connectPeer(
         }
       } else if (frame.type === "cancel") incoming.get(frame.id)?.abort();
       else if (frame.type === "request") {
-        if (incoming.size >= 64 || incoming.has(frame.id)) throw Error();
+        if (incoming.has(frame.id)) throw Error();
+        if (incoming.size >= 64) {
+          send({
+            type: "result",
+            id: frame.id,
+            error: "browser_control_overloaded",
+          });
+          return;
+        }
         const controller = new AbortController();
         incoming.set(frame.id, controller);
         const signal = AbortSignal.any([

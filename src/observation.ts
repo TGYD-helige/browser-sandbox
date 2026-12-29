@@ -132,6 +132,13 @@ export class Observation {
               .catch(() => cdp.close());
           });
           await cdp.call("Page.enable", {}, sessionId);
+          const frameUrl = (await cdp.call("Page.getFrameTree", {}, sessionId))
+            ?.frameTree?.frame?.url;
+          if (
+            typeof frameUrl === "string" &&
+            !viewablePage({ type: "page", url: frameUrl })
+          )
+            throw Error("browser_page_unavailable");
           await cdp.call(
             "Page.startScreencast",
             {

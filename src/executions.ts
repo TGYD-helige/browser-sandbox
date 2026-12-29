@@ -39,7 +39,7 @@ interface BrowserHandle {
 export interface ExecutionPeer {
   client: WebSocket;
   upstream: WebSocket | null;
-  inflight: Set<number>;
+  inflight: Map<number, number> | Set<number>;
   starting?: Promise<BrowserHandle>;
   cleanup(): void;
 }
@@ -227,8 +227,11 @@ export async function createExecutions({
               !entry.peers.size &&
               !controlPending(entry) &&
               (!entry.takeover || entry.takeover.state === "automation")
-            )
+            ) {
               retire(entry);
+              return true;
+            }
+            return false;
           }, maxSessionMs),
           lifetime: new AbortController(),
           fileTransfers: new Set(),
@@ -281,6 +284,9 @@ export async function createExecutions({
     // of the proof needed by a new launch or capacity reclamation.
     entry.reusable = entry.closing.catch((error) => {
       if (!(error instanceof VerifiedBrowserCheckpointFailure)) throw error;
+      // An unclean Chrome exit may have consumed cookies.json before SQLite flushed;
+      // force a clean remote restore before any replacement generation can run.
+      if (entry.profileId && entry.storageRequired) entry.profileRestored = false;
     });
     entry.reusable.catch(() => {});
     for (const pair of entry.peers) if (pair.starting === starting) pair.cleanup();
@@ -528,6 +534,7 @@ export async function createExecutions({
       entry.finalizing = true;
       await close(entry, false);
       if (signal?.aborted) fail("browser_request_cancelled");
+      if (!entry.profileLease || !entry.profileUsed) return { used: false };
       if (!entry.finalized) {
         entry.finalized = await profileWork.run(
           async () =>
@@ -630,6 +637,7 @@ export async function createExecutions({
                   entry.executionId,
                   entry.uid,
                   abort.signal,
+                  { skipOwnTree: entry.storageRequired && !entry.profileRestored },
                 );
                 phases.profileAcquireMs = performance.now() - start;
                 acquiredLease = entry.profileLease;
@@ -668,7 +676,6 @@ export async function createExecutions({
                   );
                 }
               }
-              entry.profileUsed = true;
               if (abort.signal.aborted || entry.revoked)
                 fail("browser_launch_cancelled");
               await clearWindowState(entry.profileDir, abort.signal);
@@ -705,6 +712,7 @@ export async function createExecutions({
           return browser;
         })
         .then((browser) => {
+          if (entry.profileId) entry.profileUsed = true;
           if (entry.starting === starting && !entry.revoked && !abort.signal.aborted) {
             entry.activeBrowser = browser;
             entry.session.ready(hardExpiresAt);
@@ -740,6 +748,7 @@ export async function createExecutions({
             );
           if (
             acquiredLease &&
+            !entry.finalizing &&
             !(error instanceof BrowserCleanupUnconfirmed) &&
             !(error instanceof VerifiedBrowserCheckpointFailure)
           ) {

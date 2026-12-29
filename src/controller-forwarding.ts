@@ -2,6 +2,7 @@ import { type IncomingMessage, request, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { pipeline } from "node:stream";
 import WebSocket, { createWebSocketStream } from "ws";
+import { waitForControl } from "./automation-control.js";
 import { type ControlPeer, connectPeer } from "./network-control.js";
 
 /** Direct and forwarded execution requests share one deadline; /auth waits for a human. */
@@ -145,7 +146,7 @@ export function createHostForwarding() {
         connection = { rpc, ready };
         owners.set(origin, connection);
       }
-      await connection.ready;
+      await (signal ? waitForControl(connection.ready, signal) : connection.ready);
       return connection.rpc.call(request, { signal });
     },
     close() {

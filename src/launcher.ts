@@ -376,8 +376,17 @@ export function createBrowserLauncher({
           const child = entry.child;
           if (child && child.exitCode === null && child.signalCode === null) {
             const exited = entry.exited.promise;
-            // Browserless owns normal shutdown; retain the existing bounded process-exit fallback.
-            await waitForExit(exited, sessionBoundary ? 15000 : 5000);
+            // Let graceful cookie checkpoint + native Browser.close complete before firing SIGKILL.
+            if (entry.stopping) {
+              await Promise.race([
+                entry.stopping.catch(() => {}),
+                waitForExit(exited, sessionBoundary ? 25000 : 10000),
+              ]);
+            }
+            if (child.exitCode === null && child.signalCode === null) {
+              // Browserless owns normal shutdown; retain the existing bounded process-exit fallback.
+              await waitForExit(exited, sessionBoundary ? 15000 : 5000);
+            }
             if (child.exitCode === null && child.signalCode === null) {
               entry.forcedStop = true;
               child.kill("SIGKILL");

@@ -138,12 +138,12 @@ export async function createExecutionJournal({
     const temporary = join(directory, `.pending-${randomUUID()}`);
     const file = await open(temporary, "wx", 0o600);
     try {
-      await file.writeFile(body);
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    try {
+      try {
+        await file.writeFile(body);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       if (create) await link(temporary, target);
       else await rename(temporary, target);
       await syncDirectory();

@@ -108,7 +108,7 @@ const env = {
   PATH: process.env.PATH,
   HOME: join(root, "home"),
   TMPDIR: join(root, "tmp"),
-  LANG: "C.UTF-8",
+  LANG: process.env.LANG || "C.UTF-8",
   TZ: process.env.TZ ?? "UTC",
   ...(displayEnv ?? {}),
 };

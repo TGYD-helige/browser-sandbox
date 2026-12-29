@@ -20,8 +20,8 @@ export class BrowserSession {
   private expiresAt?: number;
   private timer?: ReturnType<typeof setTimeout>;
   constructor(
-    private expire: () => void,
-    private maxRetentionMs = 1_800_000,
+    private expire: () => boolean | undefined,
+    public readonly maxRetentionMs = 1_800_000,
   ) {}
 
   starting() {
@@ -50,7 +50,14 @@ export class BrowserSession {
     return this.state === "retained" && Date.now() < (this.expiresAt ?? 0);
   }
   status(connectedClients: number): SessionStatus {
-    if (this.state === "retained" && !this.retained) this.state = "expired";
+    if (this.state === "retained" && !this.retained) {
+      if (connectedClients > 0) {
+        this.state = "live";
+        this.expiresAt = undefined;
+      } else {
+        this.state = "expired";
+      }
+    }
     return {
       state: this.state,
       generation: this.generation,
@@ -74,7 +81,7 @@ export class BrowserSession {
       throw Error("browser_session_not_live");
     if (action === "renew" && !this.retained)
       throw Error("browser_session_not_retained");
-    const duration = durationMs ?? this.maxRetentionMs;
+    const duration = durationMs === undefined ? this.maxRetentionMs : durationMs;
     if (!Number.isInteger(duration) || duration < 1 || duration > this.maxRetentionMs)
       throw Error("browser_session_duration_invalid");
     const expiresAt = Math.min(Date.now() + duration, this.hardExpiresAt ?? 0);
@@ -86,8 +93,13 @@ export class BrowserSession {
     this.expiresAt = expiresAt;
     this.timer = setTimeout(
       () => {
-        this.state = "expired";
-        this.expire();
+        const retired = this.expire();
+        if (retired === false) {
+          this.state = "live";
+          this.expiresAt = undefined;
+        } else {
+          this.state = "expired";
+        }
       },
       Math.max(1, expiresAt - Date.now()),
     );
@@ -106,7 +118,14 @@ export async function sessionRequest(
   durationMs?: number,
   signal?: AbortSignal,
 ): Promise<SessionStatus> {
-  const url = new URL(endpoint);
+  if (durationMs !== undefined && (!Number.isInteger(durationMs) || durationMs < 1))
+    throw Error("browser_session_duration_invalid");
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw Error("browser_session_endpoint_invalid");
+  }
   if (
     !["ws:", "wss:"].includes(url.protocol) ||
     !/^\/execution\/(?:[a-f0-9-]{36}\/)?[a-f0-9]{64}$/.test(url.pathname) ||
@@ -125,21 +144,25 @@ export async function sessionRequest(
     redirect: "error",
     signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]),
   });
-  let input = "";
+  const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of response.body ?? []) {
-    input += new TextDecoder().decode(chunk);
-    if (Buffer.byteLength(input) > 8192)
-      throw Error("browser_session_response_invalid");
+    const buffer = Buffer.from(chunk);
+    size += buffer.length;
+    if (size > 8192) throw Error("browser_session_response_invalid");
+    chunks.push(buffer);
   }
   let value: any;
   try {
-    value = JSON.parse(input);
+    value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
     throw Error("browser_session_failed");
   }
   if (!response.ok)
     throw Error(
-      /^browser_[a-z_]+$/.test(value.error) ? value.error : "browser_session_failed",
+      typeof value?.error === "string" && /^browser_[a-z_]+$/.test(value.error)
+        ? value.error
+        : "browser_session_failed",
     );
   return value;
 }

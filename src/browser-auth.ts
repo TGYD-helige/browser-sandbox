@@ -170,6 +170,39 @@ export function validateAuthRequest(
 }
 
 /** A private isolated world keeps credential values out of request results and diagnostics. */
+export function validateAuthSubmitResponse(
+  prompt: {
+    fields: Pick<BrowserAuthField, "id" | "required">[];
+    options?: Pick<BrowserAuthOption, "id">[];
+  },
+  response: BrowserAuthResponse,
+) {
+  if (prompt.options) {
+    if (
+      response.values !== undefined ||
+      !prompt.options.some((option) => option.id === response.selectedOption)
+    )
+      throw Error("browser_auth_response_invalid");
+    return;
+  }
+  const values = response.values;
+  if (
+    response.selectedOption !== undefined ||
+    !values ||
+    typeof values !== "object" ||
+    Array.isArray(values) ||
+    Object.keys(values).some((id) => !prompt.fields.some((field) => field.id === id)) ||
+    prompt.fields.some(
+      (field) =>
+        (field.required && (!Object.hasOwn(values, field.id) || !values[field.id])) ||
+        (Object.hasOwn(values, field.id) &&
+          (typeof values[field.id] !== "string" || values[field.id].length > 2000)),
+    ) ||
+    Buffer.byteLength(JSON.stringify(values)) > 8192
+  )
+    throw Error("browser_auth_response_invalid");
+}
+
 export async function prepareBrowserAuth(
   endpoint: string,
   request: BrowserAuthRequest,
@@ -268,30 +301,14 @@ export async function prepareBrowserAuth(
           return "origin_changed" as const;
         if (current.loaderId !== frame.loaderId) return "page_changed" as const;
         if (request.options) {
+          validateAuthSubmitResponse(request, response);
           const selected = request.options.find(
             (option) => option.id === response.selectedOption,
           );
           if (!selected) throw Error("browser_auth_response_invalid");
         } else {
+          validateAuthSubmitResponse(request, response);
           const values = response.values;
-          if (
-            !values ||
-            typeof values !== "object" ||
-            Array.isArray(values) ||
-            Object.keys(values).some(
-              (id) => !request.fields.some((field) => field.id === id),
-            ) ||
-            request.fields.some(
-              (field) =>
-                (field.required &&
-                  (!Object.hasOwn(values, field.id) || !values[field.id])) ||
-                (Object.hasOwn(values, field.id) &&
-                  (typeof values[field.id] !== "string" ||
-                    values[field.id].length > 2000)),
-            ) ||
-            Buffer.byteLength(JSON.stringify(values)) > 8192
-          )
-            throw Error("browser_auth_response_invalid");
           const filled = await call(
             `function(spec, values, expectedOrigin) {
             if (location.origin !== expectedOrigin) return false;

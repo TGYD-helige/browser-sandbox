@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, request as httpRequest, STATUS_CODES } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -13,12 +13,18 @@ import {
   viewerIdentity,
 } from "./access-server.js";
 import { waitForControl } from "./automation-control.js";
+import { mapBounded } from "./concurrency.js";
 import {
   createHostForwarding,
   executionRequestTimeout,
   forwardControllerRequest,
   forwardControllerViewer,
 } from "./controller-forwarding.js";
+import {
+  type ControllerGrant,
+  createGrantRegistry,
+  type GrantConnection,
+} from "./controller-grants.js";
 import { createExecutionJournal } from "./execution-journal.js";
 import { MAX_FILE_BYTES } from "./files.js";
 import type { StorageAdapter } from "./host-client.js";
@@ -106,22 +112,8 @@ export interface ExecutionBinding {
   statusError?: string;
   reclaimReason?: "idle" | "maximum-lifetime" | "orphan" | "host-finish";
 }
-interface AccessConnection {
-  destroy(): void;
-  viewerReady?: true;
-}
-interface Access {
-  token: string;
-  binding: ExecutionBinding;
-  kind: "cdp" | "view";
-  control: boolean;
-  resize: boolean;
-  actorId?: string;
-  expiresAt?: number;
-  life: AbortController;
-  timer?: ReturnType<typeof setTimeout>;
-  connections: Set<AccessConnection>;
-}
+type AccessConnection = GrantConnection;
+type Access = ControllerGrant<ExecutionBinding>;
 export interface ControllerOptions {
   backend: ManagedBackend;
   /** Retained, private storage; exactly one controller may own this directory. */
@@ -188,7 +180,7 @@ export async function createController(options: ControllerOptions) {
     } catch {}
   };
   const bindings = new Map<string, ExecutionBinding>();
-  const grants = new Map<string, Access>();
+  const grants = createGrantRegistry<ExecutionBinding>();
   const storageAttachments = new Set<ExecutionBinding>();
   const finished = new Set<string>();
   const rememberFinished = (id: string) => {
@@ -299,12 +291,17 @@ export async function createController(options: ControllerOptions) {
             worker.executionId === binding.executionId &&
             worker.incarnation === binding.incarnation,
         );
-        adoptRecoveredWorker(binding, remainder);
-        confirmTerminatedWorker(binding);
-        binding.phase = "cleanup-pending";
         const finish = { op: "finalize", executionId: binding.executionId };
-        if (binding.executionId === owningExecutionId) await dispatch(finish);
-        else await command(finish);
+        const cleanup = async () => {
+          const current = bindings.get(binding.executionId);
+          if (current !== binding) return;
+          adoptRecoveredWorker(binding, remainder);
+          confirmTerminatedWorker(binding);
+          binding.phase = "cleanup-pending";
+          await dispatch(finish);
+        };
+        if (binding.executionId === owningExecutionId) await cleanup();
+        else await serializeExecution(binding.executionId, cleanup);
       }
     }
     // Only a successful authoritative read can release recovered occupancy.
@@ -319,6 +316,7 @@ export async function createController(options: ControllerOptions) {
   };
   let closing = false;
   let stopped = false;
+  let stopping: Promise<void> | undefined;
   let origin = options.publicOrigin;
   if (
     origin &&
@@ -343,8 +341,8 @@ export async function createController(options: ControllerOptions) {
     mode: "lifecycle" | "recovery-attempt" | "read-endpoint" = "lifecycle",
   ) {
     if (!journal) return Promise.resolve();
-    const savedGrants = [...grants.values()]
-      .filter((grant) => grant.binding === binding)
+    const savedGrants = grants
+      .listForBinding(binding)
       .map(({ token, kind, control, resize, actorId, expiresAt }) => ({
         token,
         kind,
@@ -400,7 +398,11 @@ export async function createController(options: ControllerOptions) {
             }
           : data;
       const reread = async () => {
-        const record = await journal.read(binding.executionId);
+        const record = await journal.read(binding.executionId).catch((error) => {
+          if (error?.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (!record) return 0;
         if (
           [recordData, binding.pendingRecordData].some(
             (data) =>
@@ -610,17 +612,12 @@ export async function createController(options: ControllerOptions) {
     req.headers.origin === origin ||
     (options.viewerOrigins ?? []).includes(req.headers.origin);
   function revoke(grant: Access) {
-    grants.delete(grant.token);
-    clearTimeout(grant.timer);
-    grant.life.abort();
-    for (const connection of grant.connections) connection.destroy();
-    grant.connections.clear();
+    grants.revoke(grant);
   }
   function revokeExecution(binding: ExecutionBinding) {
     binding.revoked = true;
     binding.life.abort();
-    for (const grant of [...grants.values()])
-      if (grant.binding === binding) revoke(grant);
+    grants.revokeBinding(binding);
   }
   function issue(
     binding: ExecutionBinding,
@@ -632,30 +629,13 @@ export async function createController(options: ControllerOptions) {
     restored?: { token: string; expiresAt?: number },
   ) {
     if (!restored && expired(binding)) throw Error("browser_execution_revoked");
-    if (grants.size >= 2000) throw Error("browser_access_capacity_exceeded");
-    const token = restored?.token ?? randomBytes(32).toString("hex");
-    const grant: Access = {
-      token,
-      binding,
-      kind,
+    return grants.issue(binding, kind, deadline(binding), {
+      durationMs,
       control,
       resize,
       actorId,
-      life: new AbortController(),
-      connections: new Set(),
-      expiresAt:
-        restored?.expiresAt ?? (durationMs ? Date.now() + durationMs : undefined),
-    };
-    grants.set(token, grant);
-    // Keep the durable endpoint distinguishable from temporary grants in the journal.
-    const until = Math.min(grant.expiresAt ?? Infinity, deadline(binding));
-    if (durationMs) grant.expiresAt = until;
-    grant.timer = setTimeout(
-      () => revoke(grant),
-      Math.max(1, Math.min(2147483647, until - Date.now())),
-    );
-    grant.timer.unref();
-    return grant;
+      restored,
+    });
   }
   async function access(
     grant: Access | undefined,
@@ -684,9 +664,9 @@ export async function createController(options: ControllerOptions) {
     return grant;
   }
   const endpoint = (binding: ExecutionBinding) => {
-    let grant = [...grants.values()].find(
-      (grant) => grant.binding === binding && grant.kind === "cdp" && !grant.expiresAt,
-    );
+    let grant = grants
+      .listForBinding(binding)
+      .find((grant) => grant.kind === "cdp" && !grant.expiresAt);
     grant ??= issue(binding, "cdp");
     return {
       protocol: "browser-sandbox.host/v1",
@@ -917,10 +897,15 @@ export async function createController(options: ControllerOptions) {
     }
   }
   function closeWorkerChannel(worker?: ManagedWorker) {
-    if (worker?.stopped || worker?.infrastructureOnly) return;
+    if (!worker || worker.stopped || worker.infrastructureOnly) return;
+    if (worker.closeChannel) {
+      worker.closeChannel();
+      return;
+    }
+    if (worker.hasRuntime && !worker.hasRuntime()) return;
     let runtime: ManagedWorker["runtime"];
     try {
-      runtime = worker?.runtime;
+      runtime = worker.runtime;
     } catch (error) {
       if (error.message !== "browser_worker_not_ready") throw error;
       return;
@@ -1193,8 +1178,8 @@ export async function createController(options: ControllerOptions) {
   }
   function revokeViewerGrants(binding: ExecutionBinding) {
     binding.viewerRevision = undefined;
-    for (const grant of grants.values())
-      if (grant.binding === binding && grant.kind === "view") revoke(grant);
+    for (const grant of grants.listForBinding(binding))
+      if (grant.kind === "view") revoke(grant);
   }
   async function finishViewerRelease(binding: ExecutionBinding, signal: AbortSignal) {
     const { starting } = binding;
@@ -1469,6 +1454,7 @@ export async function createController(options: ControllerOptions) {
           (hostStorage && binding.storageMode !== "host" && binding.profileId))
       )
         throw Error("browser_profile_binding_changed");
+      let createdBinding = false;
       if (!binding) {
         if (bindings.size >= 65536) throw Error("browser_execution_capacity_exceeded");
         if (request.profileId && profileLeases.has(request.profileId))
@@ -1492,6 +1478,7 @@ export async function createController(options: ControllerOptions) {
         if (request.profileId && !ownership)
           profileLeases.set(request.profileId, binding);
         bindings.set(id, binding);
+        createdBinding = true;
       }
       if (ownership && binding.profileId && !binding.profileAcquired) {
         await persist(binding);
@@ -1557,6 +1544,13 @@ export async function createController(options: ControllerOptions) {
         if (previousPeer !== peer && binding.storagePeer === peer)
           binding.storageDisconnect?.();
         if (request.automation && binding.host === peer) binding.host = previousHost;
+        if (createdBinding && !ownership && bindings.get(id) === binding) {
+          grants.revokeBinding(binding);
+          bindings.delete(id);
+          if (profileLeases.get(binding.profileId) === binding)
+            profileLeases.delete(binding.profileId);
+          await binding.volumeAdapter?.close().catch(() => {});
+        }
         throw error;
       }
     }
@@ -1568,6 +1562,7 @@ export async function createController(options: ControllerOptions) {
           await journal.create(id, { phase: "finished" });
           rememberFinished(id);
         }
+        if (ownership?.owns(id)) await ownership.complete(id);
         return { status: "absent" };
       }
       if (
@@ -1813,8 +1808,8 @@ export async function createController(options: ControllerOptions) {
             binding.endpoint.cdpUrl,
           ),
         };
-        for (const grant of grants.values()) {
-          if (grant.binding !== binding || grant.kind !== "view") continue;
+        for (const grant of grants.listForBinding(binding)) {
+          if (grant.kind !== "view") continue;
           for (const connection of grant.connections)
             if (!connection.viewerReady) connection.destroy();
         }
@@ -1824,8 +1819,7 @@ export async function createController(options: ControllerOptions) {
     }
     if (request.op === "access_revoke") {
       binding.viewerRevision = undefined;
-      for (const grant of [...grants.values()])
-        if (grant.binding === binding) revoke(grant);
+      grants.revokeBinding(binding);
       await persist(binding);
       return { revoked: true };
     }
@@ -1840,8 +1834,10 @@ export async function createController(options: ControllerOptions) {
       ["renew", "retain"].includes(request.action) &&
       binding.worker &&
       binding.generation
-    )
+    ) {
+      binding.lastActivityAt = Date.now();
       await checkGeneration(binding, signal);
+    }
     const worker = await waitForControl(binding.starting, signal);
     requireLiveAccess(binding);
     const result = await worker.runtime.request<any>(request, { signal });
@@ -2302,6 +2298,11 @@ export async function createController(options: ControllerOptions) {
 
         const executionId = randomUUID();
         requestedExecutionId = executionId;
+        try {
+          await options.authorizeAccess?.(executionId, req);
+        } catch {
+          throw Error("browser_access_denied");
+        }
         directCdpExecutions.add(executionId);
         // A WebSocket client waits for the upgrade response. Read EOF during startup.
         socket.once("end", () => socket.destroy());
@@ -2427,6 +2428,7 @@ export async function createController(options: ControllerOptions) {
         requestedExecutionId ??= candidate.binding.executionId;
       grant = await access(candidate, "cdp", req);
       if (!grant) throw Error("browser_access_denied");
+      grant.binding.lastActivityAt = Date.now();
       await ensureWorker(grant, AbortSignal.any([life.signal, grant.life.signal]));
       if (socket.destroyed || grant.life.signal.aborted)
         throw Error("browser_execution_revoked");
@@ -2716,7 +2718,13 @@ export async function createController(options: ControllerOptions) {
       executionId: worker.executionId,
       incarnation: worker.incarnation,
       profileId: worker.profileId,
-      storageMode: worker.profileId ? "volume" : undefined,
+      profileAcquired:
+        ownership && worker.profileId && !worker.infrastructureOnly ? false : undefined,
+      storageMode: worker.profileId
+        ? options.profileStore
+          ? "volume"
+          : "host"
+        : undefined,
       infrastructureOnly: worker.infrastructureOnly,
       allowedDomains: [],
       worker,
@@ -2738,11 +2746,18 @@ export async function createController(options: ControllerOptions) {
     if (binding.profileId && !binding.infrastructureOnly) {
       if (profileLeases.has(binding.profileId))
         throw Error("browser_profile_lease_recovery_failed");
-      profileLeases.set(binding.profileId, binding);
       try {
-        await closeRetiredVolume(binding.profileId);
-        if (bindings.get(binding.executionId) !== binding) return;
-        bindStorage(binding);
+        if (ownership) {
+          await ownership.acquireProfile(binding.executionId, binding.profileId);
+          if (bindings.get(binding.executionId) !== binding) return;
+          binding.profileAcquired = true;
+        }
+        profileLeases.set(binding.profileId, binding);
+        if (binding.storageMode === "volume") {
+          await closeRetiredVolume(binding.profileId);
+          if (bindings.get(binding.executionId) !== binding) return;
+          bindStorage(binding);
+        }
       } catch (error) {
         binding.recoveryError = errorCode(error);
       }
@@ -2836,6 +2851,9 @@ export async function createController(options: ControllerOptions) {
           if (!record) await journal.create(id, { phase: "finished" });
           if (await ownership.complete(id)) rememberFinished(id);
         }
+      } catch (error) {
+        if (bindings.has(id)) await dropOwned(id, false);
+        throw error;
       } finally {
         restoring.delete(id);
         if (!workers) closeUnusedDiscovery(discovered);
@@ -2866,7 +2884,7 @@ export async function createController(options: ControllerOptions) {
       // A restarted replica can see its old Lease before it is safe to claim again.
       if (!isOwnershipChange(errorCode(error))) failure ??= error;
     };
-    for (const id of ids) {
+    await mapBounded(ids, 8, async (id) => {
       const held = ownership.owns(id);
       try {
         await ownership.resolve(id);
@@ -2874,7 +2892,7 @@ export async function createController(options: ControllerOptions) {
       } catch (error) {
         recordFailure(error);
       }
-    }
+    });
     for (const id of takenOver) if (!ownership.owns(id)) takenOver.delete(id);
     if (!relist && !takenOver.size) return failure;
     const load = async (
@@ -2894,8 +2912,10 @@ export async function createController(options: ControllerOptions) {
     const discovered = await options.backend.list(AbortSignal.timeout(30000));
     const candidates = new Set<string>();
     try {
-      for (const id of relist ? ids : [...takenOver])
-        if (ownership.owns(id)) await load(id, discovered);
+      const loadIds = (relist ? ids : [...takenOver]).filter((id) =>
+        ownership.owns(id),
+      );
+      await mapBounded(loadIds, 8, (id) => load(id, discovered));
       if (!relist) return failure;
       for (const worker of discovered) {
         try {
@@ -2994,7 +3014,7 @@ export async function createController(options: ControllerOptions) {
     forwarding.close();
     peerControl?.close();
     control.close();
-    for (const grant of [...grants.values()]) revoke(grant);
+    grants.revokeAll();
     for (const client of [...viewers.clients, ...cdp.clients]) client.terminate();
     viewers.close();
     cdp.close();
@@ -3443,70 +3463,81 @@ export async function createController(options: ControllerOptions) {
           (Boolean(journal) || options.backend.preserveWorkersOnShutdown === true)
         );
       if (stopped) return;
-      stopped = true;
-      closing = true;
-      clearTimeout(reconciliationTimer);
-      clearInterval(ownershipTimer);
-      const drained = await Promise.allSettled([reconciliation, ownershipScan]);
-      let failure: unknown = drained.find(
-        (result) => result.status === "rejected",
-      )?.reason;
-      if (!finalize) for (const binding of bindings.values()) binding.life.abort();
-      for (const binding of bindings.values()) {
-        const preserve = !finalize && !directCdpExecutions.has(binding.executionId);
-        try {
-          if (preserve) {
-            if (
-              binding.creationFailure instanceof WorkerCleanupFailure ||
-              binding.cleanupUnconfirmed
-            )
-              throw (
-                binding.creationFailure ?? Error("browser_worker_cleanup_unconfirmed")
-              );
-            binding.life.abort();
-            if (binding.creation)
-              await binding.starting?.catch((error) => {
-                if (
-                  error?.name !== "AbortError" &&
-                  error?.message !== "browser_worker_creation_cancelled"
-                )
-                  throw error;
-              });
-            await binding.persisted;
-          } else await command({ op: "finalize", executionId: binding.executionId });
-        } catch (error) {
-          failure ??= error;
-        } finally {
-          if (preserve) {
-            binding.storageDisconnect?.();
-            binding.storageConnection?.close();
-            closeWorkerChannel(binding.worker);
-            try {
-              await binding.volumeAdapter?.close();
-            } catch (error) {
-              failure ??= error;
+      if (stopping) return stopping;
+      stopping = (async () => {
+        closing = true;
+        clearTimeout(reconciliationTimer);
+        clearInterval(ownershipTimer);
+        const drained = await Promise.allSettled([reconciliation, ownershipScan]);
+        let failure: unknown = drained.find(
+          (result) => result.status === "rejected",
+        )?.reason;
+        if (!finalize) for (const binding of bindings.values()) binding.life.abort();
+        for (const binding of bindings.values()) {
+          const preserve = !finalize && !directCdpExecutions.has(binding.executionId);
+          try {
+            if (preserve) {
+              if (
+                binding.creationFailure instanceof WorkerCleanupFailure ||
+                binding.cleanupUnconfirmed
+              )
+                throw (
+                  binding.creationFailure ?? Error("browser_worker_cleanup_unconfirmed")
+                );
+              binding.life.abort();
+              if (binding.creation)
+                await binding.starting?.catch((error) => {
+                  if (
+                    error?.name !== "AbortError" &&
+                    ![
+                      "browser_worker_creation_cancelled",
+                      "browser_execution_revoked",
+                      "browser_control_timeout",
+                      "browser_storage_disconnected",
+                    ].includes(error?.message)
+                  )
+                    throw error;
+                });
+              await binding.persisted;
+            } else await command({ op: "finalize", executionId: binding.executionId });
+          } catch (error) {
+            failure ??= error;
+          } finally {
+            if (preserve) {
+              binding.storageDisconnect?.();
+              binding.storageConnection?.close();
+              closeWorkerChannel(binding.worker);
+              try {
+                await binding.volumeAdapter?.close();
+              } catch (error) {
+                failure ??= error;
+              }
             }
           }
         }
-      }
-      if (ownership) {
-        try {
-          await ownership.release();
-        } catch (error) {
-          failure ??= error;
-        } finally {
-          await ownership.close();
+        if (ownership) {
+          try {
+            await ownership.release();
+          } catch (error) {
+            failure ??= error;
+          } finally {
+            await ownership.close();
+          }
         }
-      }
-      for (const profileId of retiredVolumes.keys()) {
-        try {
-          await closeRetiredVolume(profileId);
-        } catch (error) {
-          failure ??= error;
+        for (const profileId of retiredVolumes.keys()) {
+          try {
+            await closeRetiredVolume(profileId);
+          } catch (error) {
+            failure ??= error;
+          }
         }
-      }
-      await closeListeners();
-      if (failure) throw failure;
+        await closeListeners();
+        if (failure) throw failure;
+      })().finally(() => {
+        stopped = true;
+        stopping = undefined;
+      });
+      return stopping;
     },
   };
 }
@@ -3531,7 +3562,7 @@ function isOwnershipChange(code: string) {
 }
 
 function retryableProfileRecovery(code?: string) {
-  return /^browser_(?:control_(?:disconnected|unavailable|timeout)|worker_(?:not_ready|discovery_failed)|storage_already_attached|(?:kubernetes|docker)_unavailable)$/.test(
+  return /^browser_(?:control_(?:disconnected|unavailable|timeout)|worker_(?:not_ready|discovery_failed)|storage_already_attached|profile_upload_failed|(?:kubernetes|docker)_unavailable)$/.test(
     code ?? "",
   );
 }

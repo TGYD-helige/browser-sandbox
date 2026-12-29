@@ -46,6 +46,7 @@ function validArchive(archive) {
   return (
     archive?.schema === "browser-sandbox.profile/v1" &&
     typeof archive.browserVersion === "string" &&
+    archive.browserVersion.length > 0 &&
     archive.browserVersion.length < 256 &&
     hex(archive.iv, 24) &&
     hex(archive.tag, 32) &&
@@ -161,7 +162,12 @@ export async function createProfileStore({
     if (!/^[a-f0-9]{64}\.(archive|upload|index)$/.test(entry.name)) continue;
     const filename = path.join(root, entry.name);
     const item = await fs.lstat(filename);
-    if (!initialized || !item.isFile() || item.nlink !== 1) throw invalid();
+    if (!item.isFile() || item.nlink !== 1) throw invalid();
+    if (!initialized) {
+      if (!entry.name.endsWith(".index")) throw invalid();
+      await fs.unlink(filename);
+      continue;
+    }
     if (referenced.has(entry.name)) diskBytes += item.size;
     // Unconfirmed upload keys existed only in the old process. Keep every indexed object.
     else await fs.unlink(filename);
@@ -361,6 +367,8 @@ export async function createProfileStore({
             )
               throw Error("browser_profile_capacity_exceeded");
             await publish(next, signal);
+            if (current && current.archive.objectKey !== archive.objectKey)
+              objects.add(current.archive.objectKey);
             return { confirmedSha: archive.sha256 };
           });
         },
@@ -546,40 +554,71 @@ export async function createProfileStore({
       ) => Promise<void>,
     ) {
       if (!idleTtlMs) return 0;
-      let count = 0;
-      for (const record of Object.values(profiles)) {
-        if (
+      const candidates = Object.values(profiles).filter(
+        (record) =>
           !sessions.has(record.profileId) &&
           !isLeased(record.profileId) &&
-          record.lastUsed + idleTtlMs <= now()
-        ) {
-          // Recheck activity under the same metadata queue as commit/delete.
-          const expire = () =>
-            serial(async () => {
-              check(signal);
-              const id = profileKey(record.profileId),
-                current = profiles[id];
-              if (
-                !current ||
-                sessions.has(record.profileId) ||
-                isLeased(record.profileId) ||
-                current.lastUsed + idleTtlMs > now()
-              )
-                return;
-              deleting.add(record.profileId);
-              try {
-                const next = { ...profiles };
-                delete next[id];
-                await publish(next, signal);
-                await removeObject(current.archive.objectKey);
-                count++;
-              } finally {
-                deleting.delete(record.profileId);
-              }
-            });
-          if (whenUnleased) await whenUnleased(record.profileId, expire, signal);
-          else await expire();
-        }
+          record.lastUsed + idleTtlMs <= now(),
+      );
+      if (!candidates.length) return 0;
+      if (!whenUnleased) {
+        const expiredKeys: string[] = [];
+        await serial(async () => {
+          check(signal);
+          const next = { ...profiles };
+          const marked: string[] = [];
+          for (const record of candidates) {
+            const id = profileKey(record.profileId),
+              current = next[id];
+            if (
+              !current ||
+              sessions.has(record.profileId) ||
+              isLeased(record.profileId) ||
+              current.lastUsed + idleTtlMs > now()
+            )
+              continue;
+            deleting.add(record.profileId);
+            marked.push(record.profileId);
+            delete next[id];
+            expiredKeys.push(current.archive.objectKey);
+          }
+          if (!expiredKeys.length) return;
+          try {
+            await publish(next, signal);
+            for (const objectKey of expiredKeys) await removeObject(objectKey);
+          } finally {
+            for (const profileId of marked) deleting.delete(profileId);
+          }
+        });
+        return expiredKeys.length;
+      }
+      let count = 0;
+      for (const record of candidates) {
+        // Recheck activity under the same metadata queue as commit/delete.
+        const expire = () =>
+          serial(async () => {
+            check(signal);
+            const id = profileKey(record.profileId),
+              current = profiles[id];
+            if (
+              !current ||
+              sessions.has(record.profileId) ||
+              isLeased(record.profileId) ||
+              current.lastUsed + idleTtlMs > now()
+            )
+              return;
+            deleting.add(record.profileId);
+            try {
+              const next = { ...profiles };
+              delete next[id];
+              await publish(next, signal);
+              await removeObject(current.archive.objectKey);
+              count++;
+            } finally {
+              deleting.delete(record.profileId);
+            }
+          });
+        await whenUnleased(record.profileId, expire, signal);
       }
       return count;
     },

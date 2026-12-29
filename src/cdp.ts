@@ -2,6 +2,7 @@ import WebSocket from "ws";
 
 /** A bounded private CDP connection, independent of any harness package. */
 export async function connectCdp(endpoint: string, signal?: AbortSignal) {
+  if (signal?.aborted) throw Error("browser_cdp_closed");
   const socket = new WebSocket(endpoint, {
     maxPayload: 32 * 1024 * 1024,
     handshakeTimeout: 30_000,
@@ -36,6 +37,7 @@ export async function connectCdp(endpoint: string, signal?: AbortSignal) {
     } catch {
       return close();
     }
+    if (!response || typeof response !== "object") return;
     const call = pending.get(response.id);
     if (!call) {
       if (response.method) for (const listener of listeners) listener(response);

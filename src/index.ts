@@ -8,6 +8,12 @@ export type {
   BrowserAuthStatus,
 } from "./browser-auth.js";
 export { browserAuthRequest } from "./browser-auth.js";
+export type {
+  BrowserDriver,
+  BrowserHandle,
+  BrowserLaunchSpec,
+} from "./browser-driver.js";
+export { createBrowserDriver } from "./browser-driver.js";
 export type { ControllerOptions, ExecutionBinding } from "./controller.js";
 export { createController } from "./controller.js";
 export type { DockerBackendOptions } from "./docker-backend.js";
@@ -32,7 +38,11 @@ export {
   WorkerCleanupFailure,
 } from "./lifecycle-errors.js";
 export { createLocalProfiles, validProfileId } from "./local-profiles.js";
-export type { ManagedBackend, ManagedWorker } from "./managed-backend.js";
+export type {
+  ManagedBackend,
+  ManagedWorker,
+  WorkerState,
+} from "./managed-backend.js";
 export type { ControllerRuntime, ControlPeer } from "./network-control.js";
 export {
   createControllerRuntime,
@@ -55,3 +65,12 @@ export {
 } from "./runtime-provider.js";
 export type { SessionAction, SessionState, SessionStatus } from "./session.js";
 export { sessionRequest } from "./session.js";
+export type {
+  ControlStateStore,
+  ExecutionSnapshot,
+  GrantRecord,
+  ProfileBlobStore,
+  ProfileHead,
+  TransferGrant,
+} from "./storage-seams.js";
+export { createSqliteStateStore } from "./storage-seams.js";

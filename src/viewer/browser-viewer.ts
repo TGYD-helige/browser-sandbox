@@ -587,6 +587,9 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
     });
     socket.addEventListener("close", () => {
       if (socket !== this.#socket) return;
+      clearTimeout(this.#refreshTimer);
+      this.#elements.image.onload = null;
+      this.#elements.image.onerror = null;
       this.#renderAuth(undefined);
       this.#connected = false;
       this.#human = false;
@@ -621,7 +624,10 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
   }
   disconnect() {
     clearTimeout(this.#refreshTimer);
-    if (this.#elements) this.#elements.image.onload = null;
+    if (this.#elements) {
+      this.#elements.image.onload = null;
+      this.#elements.image.onerror = null;
+    }
     this.#socket?.close();
     this.#socket = undefined;
     clearTimeout(this.#pending?.timer);
@@ -688,13 +694,15 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
       this.#desiredViewport = undefined;
       return;
     }
-    this.#desiredViewport =
-      this.#viewportPolicy === "follow"
-        ? {
-            width: Math.max(1, Math.min(3840, Math.floor(width))),
-            height: Math.max(1, Math.min(2160, Math.floor(height))),
-          }
-        : this.#viewportPolicy;
+    if (this.#viewportPolicy === "follow") {
+      if (width < 1 || height < 1) return;
+      this.#desiredViewport = {
+        width: Math.max(1, Math.min(3840, Math.floor(width))),
+        height: Math.max(1, Math.min(2160, Math.floor(height))),
+      };
+      return;
+    }
+    this.#desiredViewport = this.#viewportPolicy;
   }
   #viewportMode(): "fit" | "follow" | "fixed" {
     if (this.#viewportPolicy === "fit" || !this.#canResize) return "fit";
@@ -988,6 +996,9 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
             ? "Waiting for the agent to use its browser. This view does not start it."
             : "Preparing the browser. This can take a moment.";
       if (["lost", "stopped", "expired"].includes(message.browser.state)) {
+        clearTimeout(this.#refreshTimer);
+        this.#elements.image.onload = null;
+        this.#elements.image.onerror = null;
         this.#frame = undefined;
         this.#elements.image.hidden = true;
         this.#elements.empty.hidden = false;
@@ -1035,6 +1046,12 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
         return;
       }
       const image = this.#elements.image;
+      image.onerror = () => {
+        if (message.sequence && this.#socket?.readyState === WebSocket.OPEN)
+          this.#socket.send(
+            JSON.stringify({ type: "ack", sequence: message.sequence }),
+          );
+      };
       image.onload = () => {
         if (
           message.interactive &&
@@ -1094,7 +1111,11 @@ export class BrowserViewer extends (globalThis.HTMLElement ??
           this.#sentViewport.rejected = true;
       }
       if (message.type === "error") {
-        if (pending?.type === "authRespond") this.#authSubmitted = false;
+        if (pending?.type === "authRespond" && message.id === pending.id)
+          this.#authSubmitted = false;
+        clearTimeout(this.#refreshTimer);
+        this.#elements.image.onload = null;
+        this.#elements.image.onerror = null;
         this.#frame = undefined;
         this.#queue = [];
         this.#inputBlocked = true;

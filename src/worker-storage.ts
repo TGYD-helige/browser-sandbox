@@ -38,7 +38,7 @@ export function createWorkerStorage(socketPath: string) {
         entry.channel?.close();
         peer.signal.removeEventListener("abort", entry.close);
         signal?.removeEventListener("abort", entry.close);
-        if (!entry.pending && current === entry) current = undefined;
+        if (current === entry) current = undefined;
       },
     };
     current = entry;

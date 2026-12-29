@@ -11,6 +11,7 @@ import {
   savedViewerReleaseIntent,
   validViewerReleaseIntent,
 } from "./worker-protocol.js";
+import { closeWithTeardown, onProtectedUpgrade } from "./ws-upgrade.js";
 
 export type { AutomationCoordinator } from "./automation-control.js";
 export interface AccessOptions {
@@ -428,7 +429,7 @@ export async function createAccessServer({
 
   const viewers = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   let waiting = 0;
-  server.on("upgrade", (req, socket, head) => {
+  onProtectedUpgrade(server, (req, socket, head) => {
     if (httpSockets.has(socket) || (worker && req.url === "/host")) return;
     if (/^\/execution\/[a-f0-9]{64}$/.test(req.url ?? "")) return;
     if (
@@ -510,7 +511,7 @@ export async function createAccessServer({
             viewportOwners.set(grant.entry, grant);
           }
         } catch {
-          client.close(1008, "browser_access_denied");
+          closeWithTeardown(client, 1008, "browser_access_denied");
           return;
         }
         track(grant, client);
@@ -545,7 +546,7 @@ export async function createAccessServer({
       if (signal.aborted || client.readyState !== WebSocket.OPEN) return;
       const value = JSON.stringify(message);
       if (value.length > 12 * 1024 * 1024 || client.bufferedAmount > 1024 * 1024)
-        return client.close(1013, "browser_view_slow");
+        return closeWithTeardown(client, 1013, "browser_view_slow");
       client.send(value);
     };
     const identity = () => ({
@@ -562,8 +563,8 @@ export async function createAccessServer({
         },
         opSignal,
       );
-      opSignal.throwIfAborted();
       if (result.epoch) grant.epoch = result.epoch;
+      opSignal.throwIfAborted();
       return result;
     };
     const human = () =>
@@ -653,12 +654,12 @@ export async function createAccessServer({
           await observation.watch(
             selected,
             (value: any) => {
-              if (human() || busy) return;
               if (value.error) {
                 activeObservation = undefined;
-                send({ type: "error", error: value.error });
+                if (!human() && !busy) send({ type: "error", error: value.error });
                 return;
               }
+              if (human() || busy) return;
               if (outstanding) return;
               outstanding = ++sequence;
               send({
@@ -997,7 +998,8 @@ export async function createAccessServer({
         const viewerRequested = request.op === "access_create";
         if (viewerRequested && releasingViewers.has(entry))
           throw Error("browser_control_busy");
-        const durationMs = request.durationMs ?? 600_000;
+        const durationMs =
+          request.durationMs === undefined ? 600_000 : request.durationMs;
         if (
           !Number.isInteger(durationMs) ||
           durationMs < 1 ||

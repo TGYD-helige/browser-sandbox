@@ -186,6 +186,7 @@ export async function createGateway({
         failure = error;
       }
       ws.close();
+      server.closeAllConnections();
       await Promise.all([
         new Promise<void>((resolve) => server.close(() => resolve())),
         control.stop(),

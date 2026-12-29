@@ -8,7 +8,12 @@ export default {
       )
     )
       return new Response(null, { status: 404 });
-    const origin = new URL(env.BROWSER_ORIGIN);
+    let origin;
+    try {
+      origin = new URL(env.BROWSER_ORIGIN);
+    } catch {
+      return new Response("Invalid browser origin", { status: 503 });
+    }
     if (
       origin.protocol !== "https:" ||
       origin.username ||

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { mapBounded } from "./concurrency.js";
 import { type ExecutionRecord, isExecutionRecord } from "./execution-journal.js";
 import {
   createKubernetesClient,
@@ -168,11 +169,24 @@ export async function createKubernetesOwnership(
       lease.spec.leaseDurationSeconds < 1
     )
       throw Error("browser_controller_state_corrupt");
-    if (
-      previous?.lease.metadata.uid === lease.metadata.uid &&
-      epoch < ownerOf(previous.lease).epoch
-    )
-      return ownerOf(previous.lease);
+    if (previous?.lease.metadata.uid === lease.metadata.uid) {
+      const prevEpoch = ownerOf(previous.lease).epoch;
+      if (epoch < prevEpoch) return ownerOf(previous.lease);
+      if (epoch === prevEpoch) {
+        if (isFinished(previous.lease) && !isFinished(lease))
+          return ownerOf(previous.lease);
+        const prevRv = previous.lease.metadata.resourceVersion;
+        const nextRv = lease.metadata.resourceVersion;
+        if (
+          typeof prevRv === "string" &&
+          typeof nextRv === "string" &&
+          /^\d+$/.test(prevRv) &&
+          /^\d+$/.test(nextRv) &&
+          BigInt(nextRv) <= BigInt(prevRv)
+        )
+          return ownerOf(previous.lease);
+      }
+    }
     if (previous?.lease.metadata.resourceVersion === lease.metadata.resourceVersion)
       return ownerOf(previous.lease);
     const legacy = lease.metadata.annotations[prefix + "legacy-capabilities"];
@@ -239,12 +253,16 @@ export async function createKubernetesOwnership(
         throw Error("browser_controller_fenced", { cause: error });
       throw error;
     };
-  const readOwnedLease = async (id: string, local = owned.get(id)) => {
+  const readOwnedLease = async (
+    id: string,
+    local = owned.get(id),
+    caller?: AbortSignal,
+  ) => {
     const lease =
       local &&
       owned.get(id) === local &&
       now() < local.deadline &&
-      (await get(`${leases}/${name(id)}`));
+      (await get(`${leases}/${name(id)}`, caller));
     if (
       !lease ||
       lease.spec?.holderIdentity !== options.replica ||
@@ -290,6 +308,7 @@ export async function createKubernetesOwnership(
     metadata: any,
     fields: object,
     owner = parent,
+    caller?: AbortSignal,
   ) => {
     const collection = kind === "Secret" ? secrets : leases;
     return api(
@@ -302,7 +321,7 @@ export async function createKubernetesOwnership(
         ...fields,
         metadata: { ...metadata, ownerReferences: [owner] },
       },
-      signal(),
+      signal(caller),
     );
   };
   const saveRecord = (
@@ -329,6 +348,7 @@ export async function createKubernetesOwnership(
     previous: any,
     annotations: Record<string, string>,
     spec: object,
+    caller?: AbortSignal,
   ) => {
     const updated = await save(
       "Lease",
@@ -337,6 +357,8 @@ export async function createKubernetesOwnership(
         annotations: { ...previous.metadata.annotations, ...annotations },
       },
       { spec: { ...previous.spec, ...spec } },
+      parent,
+      caller,
     );
     if (updated.metadata.labels[prefix + "state"] === "execution") observe(updated);
     return updated;
@@ -385,7 +407,7 @@ export async function createKubernetesOwnership(
         if (profileId !== undefined) await profile(id, profileId, "fence");
         return;
       } catch (error) {
-        if (!conflict(error)) throw error;
+        if (!conflict(error) && !absent(error)) throw error;
       }
     }
     throw Error("browser_controller_owner_moved");
@@ -403,8 +425,11 @@ export async function createKubernetesOwnership(
       lease &&
       now() - (observed.get(id)?.changedAt ?? now()) >=
         lease.spec.leaseDurationSeconds * 1000
-    )
+    ) {
+      const staleUid = lease.metadata.uid;
       lease = await get(`${leases}/${name(id)}`, callerSignal);
+      if (!lease) evict(id, staleUid);
+    }
     let current = lease && observe(lease);
     if (!lease && !create) return;
     const observation = observed.get(id);
@@ -797,7 +822,11 @@ export async function createKubernetesOwnership(
   const active = () =>
     [...observed].filter(([, entry]) => !isFinished(entry.lease)).map(([id]) => id);
   let renewing: Promise<void>;
-  const renewLease = async (id: string, local: LocalOwner) => {
+  const renewLease = async (
+    id: string,
+    local: LocalOwner,
+    renewSignal?: AbortSignal,
+  ) => {
     if (owned.get(id) !== local) throw Error("browser_controller_fenced");
     const cached = observed.get(id)?.lease;
     if (
@@ -806,33 +835,36 @@ export async function createKubernetesOwnership(
       ownerOf(cached).epoch === local.epoch
     )
       try {
-        return await saveLease(cached, {}, { renewTime: renewTime() });
+        return await saveLease(cached, {}, { renewTime: renewTime() }, renewSignal);
       } catch (error) {
         if (!conflict(error)) throw error;
       }
     // A stale cache costs one read; a real takeover still fails the conditional write.
-    return saveLease(await readOwnedLease(id, local), {}, { renewTime: renewTime() });
+    return saveLease(
+      await readOwnedLease(id, local, renewSignal),
+      {},
+      { renewTime: renewTime() },
+      renewSignal,
+    );
   };
   const renew = () =>
     (renewing ??= (async () => {
       const entries = [...owned];
-      for (let start = 0; start < entries.length; start += 32)
-        await Promise.all(
-          entries.slice(start, start + 32).map(async ([id, local]) => {
-            try {
-              if (!local.ready) return;
-              const started = now();
-              await renewLease(id, local);
-              if (owned.get(id) === local) local.deadline = started + leaseMs;
-            } catch (error) {
-              if (
-                now() >= local.deadline ||
-                (error as Error).message === "browser_controller_fenced"
-              )
-                forget(id, local);
-            }
-          }),
-        );
+      const renewTimeoutMs = Math.max(1000, Math.floor(leaseMs / 3));
+      await mapBounded(entries, 32, async ([id, local]) => {
+        try {
+          if (!local.ready) return;
+          const started = now();
+          await renewLease(id, local, AbortSignal.timeout(renewTimeoutMs));
+          if (owned.get(id) === local) local.deadline = started + leaseMs;
+        } catch (error) {
+          if (
+            now() >= local.deadline ||
+            (error as Error).message === "browser_controller_fenced"
+          )
+            forget(id, local);
+        }
+      });
     })().finally(() => {
       renewing = undefined;
     }));
@@ -1018,7 +1050,8 @@ export async function createKubernetesOwnership(
     async release() {
       clearInterval(renewal);
       await renewing;
-      for (const id of [...owned.keys()]) {
+      let firstError: unknown;
+      await mapBounded([...owned.keys()], 16, async (id) => {
         try {
           const lease = await readOwnedLease(id);
           await saveLease(lease, {}, { holderIdentity: "" });
@@ -1027,11 +1060,12 @@ export async function createKubernetesOwnership(
             (error as Error).message !== "browser_controller_fenced" &&
             !conflict(error)
           )
-            throw error;
+            firstError ??= error;
         } finally {
           forget(id);
         }
-      }
+      });
+      if (firstError) throw firstError;
     },
   };
 }

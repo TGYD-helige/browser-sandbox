@@ -41,6 +41,9 @@ export class KubernetesError extends Error {
 const kubernetesUnavailable = () =>
   Object.assign(Error("browser_kubernetes_unavailable"), { retryable: true });
 
+const MAX_KUBERNETES_RESPONSE_BYTES = 8 * 1024 * 1024;
+const TOKEN_CACHE_MS = 30_000;
+
 export function createKubernetesClient(options: KubernetesAccess) {
   const server = new URL(options.apiServer ?? defaultApiServer());
   if (
@@ -52,6 +55,7 @@ export function createKubernetesClient(options: KubernetesAccess) {
       ))
   )
     throw Error("browser_kubernetes_configuration_invalid");
+  let cachedToken: { value: string; expiresAt: number } | undefined;
   return async (
     path: string,
     method: string,
@@ -61,9 +65,17 @@ export function createKubernetesClient(options: KubernetesAccess) {
   ): Promise<any> => {
     const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(15000)]);
     signal.throwIfAborted();
-    const token = options.tokenFile
-      ? (await readFile(options.tokenFile, "utf8")).trim()
-      : undefined;
+    let token: string | undefined;
+    if (options.tokenFile) {
+      const now = Date.now();
+      if (!cachedToken || now >= cachedToken.expiresAt) {
+        cachedToken = {
+          value: (await readFile(options.tokenFile, "utf8")).trim(),
+          expiresAt: now + TOKEN_CACHE_MS,
+        };
+      }
+      token = cachedToken.value;
+    }
     signal.throwIfAborted();
     const payload = body === undefined ? undefined : JSON.stringify(body);
     if (payload && Buffer.byteLength(payload) > 1048576)
@@ -95,7 +107,7 @@ export function createKubernetesClient(options: KubernetesAccess) {
             };
             response.on("data", (chunk) => {
               input += chunk;
-              if (Buffer.byteLength(input) > 1048576)
+              if (Buffer.byteLength(input) > MAX_KUBERNETES_RESPONSE_BYTES)
                 return fail("browser_kubernetes_response_too_large");
               let end: number;
               while ((end = input.indexOf("\n")) >= 0) {
@@ -121,7 +133,7 @@ export function createKubernetesClient(options: KubernetesAccess) {
           let size = 0;
           response.on("data", (chunk) => {
             size += chunk.length;
-            if (size <= 1048576) return chunks.push(chunk);
+            if (size <= MAX_KUBERNETES_RESPONSE_BYTES) return chunks.push(chunk);
             reject(Error("browser_kubernetes_response_too_large"));
             request.destroy();
           });

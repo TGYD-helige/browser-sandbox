@@ -161,11 +161,15 @@ export function installWorkerNetworkPolicy(
       "169.254.0.0/16",
       "100.64.0.0/10",
       "0.0.0.0/8",
+      "192.0.0.0/24",
+      "198.18.0.0/15",
+      "224.0.0.0/4",
+      "240.0.0.0/4",
     ],
-    ip6tables: ["fc00::/7", "fe80::/10", "::ffff:0:0/96"],
+    ip6tables: ["fc00::/7", "fe80::/10", "::ffff:0:0/96", "ff00::/8", "64:ff9b::/96"],
   };
   for (const binary of firewallFamilies) {
-    for (const uid of [20001, WORKER_UID])
+    for (const uid of [20001, WORKER_UID]) {
       rules[binary].push([
         "-d",
         loopback[binary],
@@ -180,6 +184,23 @@ export function installWorkerNetworkPolicy(
         "-j",
         "REJECT",
       ]);
+      rules[binary].push([
+        "-m",
+        "addrtype",
+        "--dst-type",
+        "LOCAL",
+        "-p",
+        "tcp",
+        "--dport",
+        "8081",
+        "-m",
+        "owner",
+        "--uid-owner",
+        String(uid),
+        "-j",
+        "REJECT",
+      ]);
+    }
     for (const destination of privateDestinations[binary])
       rules[binary].push([
         "-d",
@@ -188,6 +209,34 @@ export function installWorkerNetworkPolicy(
         "conntrack",
         "--ctstate",
         "NEW",
+        "-j",
+        "REJECT",
+      ]);
+  }
+  const validatedStorage: Array<{
+    binary: "iptables" | "ip6tables";
+    address: string;
+    port: number;
+  }> = [];
+  for (const { address, port } of storage) {
+    const family = isIP(address);
+    if (!family || !Number.isInteger(port) || port < 1 || port > 65535)
+      throw Error("browser_storage_egress_invalid");
+    const binary = family === 6 ? "ip6tables" : "iptables";
+    validatedStorage.push({ binary, address, port });
+    // Explicitly deny browser UIDs even when storage endpoints live outside private CIDRs.
+    for (const uid of [20001, WORKER_UID])
+      rules[binary].push([
+        "-d",
+        address,
+        "-p",
+        "tcp",
+        "--dport",
+        String(port),
+        "-m",
+        "owner",
+        "--uid-owner",
+        String(uid),
         "-j",
         "REJECT",
       ]);
@@ -209,11 +258,8 @@ export function installWorkerNetworkPolicy(
       ]);
   }
   // Archive access is limited to exact destinations and the current runtime identity.
-  for (const { address, port } of storage) {
-    const family = isIP(address);
-    if (!family || !Number.isInteger(port) || port < 1 || port > 65535)
-      throw Error("browser_storage_egress_invalid");
-    rules[family === 6 ? "ip6tables" : "iptables"].push([
+  for (const { binary, address, port } of validatedStorage) {
+    rules[binary].push([
       "-d",
       address,
       "-p",
