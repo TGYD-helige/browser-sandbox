@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -165,6 +165,10 @@ try {
     {
       args: ["worker"],
       env: [
+        {
+          name: "BROWSER_WORKER_CONTROL_TOKEN",
+          value: randomBytes(32).toString("hex"),
+        },
         { name: "BROWSER_EXECUTION_ID", value: randomUUID() },
         {
           name: "BROWSER_POD_IP",

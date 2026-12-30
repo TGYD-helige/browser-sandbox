@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import type { Server } from "node:http";
 import WebSocket, { WebSocketServer } from "ws";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
@@ -178,16 +179,29 @@ export function connectPeer(
 export function createNetworkHostControl({
   server,
   dispatch,
+  controlToken,
   authenticateHost = async () => {},
 }: {
   server: Server;
   dispatch(request: any, peer: ControlPeer, signal: AbortSignal): Promise<any>;
+  controlToken?: string;
   authenticateHost?: (request: import("node:http").IncomingMessage) => Promise<void>;
 }) {
+  if (controlToken !== undefined && !/^[a-f0-9]{64}$/.test(controlToken))
+    throw Error("browser_worker_control_invalid");
+  const credential = controlToken && Buffer.from("Bearer " + controlToken);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   const offUpgrade = onProtectedUpgrade(server, async (request, socket, head) => {
     if (request.url !== "/host") return;
     try {
+      if (credential) {
+        const supplied = Buffer.from(request.headers.authorization ?? "");
+        if (
+          supplied.length !== credential.length ||
+          !timingSafeEqual(supplied, credential)
+        )
+          throw Error("browser_worker_control_invalid");
+      }
       await authenticateHost(request);
       if (socket.destroyed) return;
       sockets.handleUpgrade(request, socket, head, (client) => {
@@ -219,14 +233,20 @@ export interface ControllerRuntime extends BrowserRuntime {
   setEpoch(epoch: number, ownerUid?: string): void;
 }
 
-/** Internal trusted networks only; host authentication is reserved at /host. */
+/** Internal trusted networks only; managed workers authenticate the per-incarnation credential at /host. */
 export function createControllerRuntime(
   origin: string,
   {
+    controlToken,
     automation: initialAutomation,
     epoch: initialEpoch,
     ownerUid: initialOwnerUid,
-  }: { automation?: AutomationCoordinator; epoch?: number; ownerUid?: string } = {},
+  }: {
+    controlToken?: string;
+    automation?: AutomationCoordinator;
+    epoch?: number;
+    ownerUid?: string;
+  } = {},
 ): ControllerRuntime {
   let automation = initialAutomation;
   let epoch = initialEpoch;
@@ -236,6 +256,7 @@ export function createControllerRuntime(
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(url, {
     maxPayload: 32 * 1024 * 1024,
+    headers: controlToken ? { Authorization: "Bearer " + controlToken } : undefined,
     handshakeTimeout: 30000,
   });
   const rpc = connectPeer(socket, async (request, signal) => {

@@ -1288,6 +1288,7 @@ test("executions skips unlocked save on finalize during launch and resets profil
         return {
           root,
           profileDir,
+          journalDir: root,
           async release() {},
           async destroy() {},
           async abandon() {},
@@ -1299,7 +1300,6 @@ test("executions skips unlocked save on finalize during launch and resets profil
     profileArchive: {
       async restore(entry) {
         await fs.mkdir(entry.profileDir, { recursive: true });
-        entry.profileRestored = true;
         entry.profileVersion = "Google Chrome 146.0.7680.177";
         return { mode: "fresh" };
       },
@@ -1395,7 +1395,7 @@ test("executions skips unlocked save on finalize during launch and resets profil
     executions.ensureStarted(entry2),
     (err) => err instanceof VerifiedBrowserCheckpointFailure,
   );
-  assert.equal(entry2.profileRestored, true);
+  assert.equal(entry2.profile.restored, true);
 
   // 3. Unconfirmed native flush resets profileRestored=false to force clean remote restore.
   checkpointMode = "native-dirty";
@@ -1424,7 +1424,7 @@ test("executions skips unlocked save on finalize during launch and resets profil
     executions.ensureStarted(entry3),
     (err) => err instanceof VerifiedBrowserCheckpointFailure,
   );
-  assert.equal(entry3.profileRestored, false);
+  assert.equal(entry3.profile.restored, false);
 });
 
 test("controller access_create rejects durationMs: null and avoids leaking CDP grant at per-execution cap", async (t) => {
@@ -2047,6 +2047,7 @@ test("executions finalize, finish, and stop settle pending startup before evalua
           return {
             root,
             profileDir,
+            journalDir: root,
             async release() {
               releaseCalls++;
             },
@@ -2062,7 +2063,6 @@ test("executions finalize, finish, and stop settle pending startup before evalua
       profileArchive: {
         async restore(entry) {
           await fs.mkdir(entry.profileDir, { recursive: true });
-          entry.profileRestored = true;
           entry.profileVersion = "Google Chrome 146.0.7680.177";
           return { mode: "fresh" };
         },
@@ -2237,6 +2237,7 @@ test("executions finalize, finish, and stop settle pending startup before evalua
         return {
           root,
           profileDir,
+          journalDir: root,
           async release() {
             failReleases++;
           },
@@ -2250,7 +2251,6 @@ test("executions finalize, finish, and stop settle pending startup before evalua
     profileArchive: {
       async restore(entry) {
         await fs.mkdir(entry.profileDir, { recursive: true });
-        entry.profileRestored = true;
         entry.profileVersion = "Google Chrome 146.0.7680.177";
         return { mode: "fresh" };
       },

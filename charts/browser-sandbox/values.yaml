@@ -7,6 +7,7 @@ image:
 imagePullSecrets: []
 controller:
   replicas: 1
+  metadata: json
   # Enable once at one replica to import the retained v1 journal before scaling.
   sharedState: false
   publicOrigin: ""
@@ -41,6 +42,7 @@ runtime:
   TIMEOUT: "1800000"
   BROWSER_LAUNCH_MODE: "headed"
   BROWSER_ENGINE: "cloakbrowser"
+  BROWSER_PROFILE_COMPRESSION: "zstd"
 worker:
   resources:
     requests:

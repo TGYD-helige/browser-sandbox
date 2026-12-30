@@ -270,7 +270,11 @@ try {
       const workerOrigin = details.Config.Env.find((value) =>
         value.startsWith("BROWSER_WORKER_ORIGIN="),
       ).slice("BROWSER_WORKER_ORIGIN=".length);
-      const workerRuntime = createControllerRuntime(workerOrigin);
+      const workerRuntime = createControllerRuntime(workerOrigin, {
+        controlToken: details.Config.Env.find((value) =>
+          value.startsWith("BROWSER_WORKER_CONTROL_TOKEN="),
+        )?.split("=")[1],
+      });
       let direct;
       try {
         const workerEndpoint = await workerRuntime.request({

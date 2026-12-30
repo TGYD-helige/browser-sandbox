@@ -1069,7 +1069,34 @@ const runSuite = async () => {
     ]);
   }
   stage = "rollout and drain";
-  const held = await client("hold");
+  // The retained worker must span a restart, an incompatible rollout, rollback and drain.
+  // Keep the short expiry settings confined to the recovery and deadline scenarios.
+  const rolloutValues = join(directory, "rollout.json");
+  await writeFile(
+    rolloutValues,
+    JSON.stringify({
+      ...recoveryValues,
+      capacity: {
+        ...recoveryValues.capacity,
+        idleRegistrationMs: 30000,
+        maxExecutionMs: 600000,
+      },
+      runtime: { ...recoveryValues.runtime, TIMEOUT: "600000" },
+    }),
+  );
+  await run("helm", [
+    "upgrade",
+    release,
+    "charts/browser-sandbox",
+    "-n",
+    namespace,
+    "-f",
+    rolloutValues,
+    "--wait",
+    "--timeout",
+    "120s",
+  ]);
+  const held = await client("hold-rollout");
   const original = (await pods())[0];
   assert(original?.metadata.uid);
   await kubectl("rollout", "restart", `deployment/${deployment}`);
@@ -1081,6 +1108,7 @@ const runSuite = async () => {
     ),
     "Controller rollout deleted the live worker",
   );
+  stage = "resume after controller restart";
   await client("resume", held.executionId);
   const rule = [
     "INPUT",
@@ -1107,7 +1135,7 @@ const runSuite = async () => {
     "-n",
     namespace,
     "-f",
-    values,
+    rolloutValues,
     "--set",
     `image.repository=${nextRepository}`,
     "--set",
@@ -1116,6 +1144,7 @@ const runSuite = async () => {
     "--timeout",
     "120s",
   ]);
+  stage = "incompatible controller and rollback";
   await client("incompatible", held.executionId);
   assert((await pods()).some((pod) => pod.metadata.uid === original.metadata.uid));
   await run("helm", [
@@ -1125,12 +1154,13 @@ const runSuite = async () => {
     "-n",
     namespace,
     "-f",
-    values,
+    rolloutValues,
     "--wait",
     "--timeout",
     "120s",
   ]);
   await client("resume", held.executionId);
+  stage = "worker disruption budget and drain";
   // Optional PDB must make ordinary drain wait without deleting workers.
   await run("helm", [
     "upgrade",
@@ -1139,7 +1169,7 @@ const runSuite = async () => {
     "-n",
     namespace,
     "-f",
-    values,
+    rolloutValues,
     "--set",
     "worker.disruptionBudget.enabled=true",
     "--wait",
@@ -1184,7 +1214,7 @@ const runSuite = async () => {
     "-n",
     namespace,
     "-f",
-    values,
+    rolloutValues,
     "--wait",
   ]);
   const losing = await client("hold");

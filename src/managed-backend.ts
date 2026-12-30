@@ -9,6 +9,7 @@ export const WORKER_ENVIRONMENT = [
   "LANG",
   "BROWSER_STORAGE_EGRESS",
   "BROWSER_PROFILE_STORE_ORIGIN",
+  "BROWSER_PROFILE_COMPRESSION",
 ] as const;
 export const WORKER_UID = 100001;
 
@@ -27,11 +28,21 @@ export interface ManagedWorker {
   stopped?: true;
   /** Closes an already-instantiated control channel without opening a new one. */
   closeChannel?(): void;
-  runtime: BrowserRuntime & {
-    close?(): void;
-    setEpoch?(epoch: number, ownerUid?: string): void;
-    setAutomation?(automation: AutomationCoordinator): void;
-  };
+  /** Discovery is passive. Explicit connection reuses this incarnation's channel. */
+  connect?(): WorkerChannel;
+  runtime?: WorkerChannel;
+}
+export interface WorkerChannel extends BrowserRuntime {
+  close?(): void;
+  setEpoch?(epoch: number, ownerUid?: string): void;
+  setAutomation?(automation: AutomationCoordinator): void;
+}
+export function connectWorker(worker: ManagedWorker): WorkerChannel {
+  if (worker.stopped || worker.infrastructureOnly)
+    throw Error("browser_worker_unavailable");
+  const channel = worker.connect?.() ?? worker.runtime;
+  if (!channel) throw Error("browser_worker_unavailable");
+  return channel;
 }
 
 /** Optional platform adapter; create cleans partial resources or throws WorkerCleanupFailure when cleanup is unconfirmed. */

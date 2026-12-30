@@ -30,6 +30,7 @@ import type {
   ManagedBackend,
   ManagedWorker,
 } from "./managed-backend.js";
+import { connectWorker } from "./managed-backend.js";
 import {
   CONTROL_TIMEOUT_MS,
   type ControlPeer,
@@ -394,7 +395,7 @@ export async function createController(options: ControllerOptions) {
   async function attachWorkerStorage(binding: ExecutionBinding, signal?: AbortSignal) {
     if (!binding.storage) return;
     binding.storageConnection?.close();
-    binding.storageConnection = await binding.worker.runtime.attachStorage(
+    binding.storageConnection = await connectWorker(binding.worker).attachStorage(
       {
         executionId: binding.executionId,
         profileId: binding.profileId,
@@ -538,16 +539,17 @@ export async function createController(options: ControllerOptions) {
           );
           backendReadyAt = performance.now();
           binding.worker = worker;
-          worker.runtime.setEpoch?.(
+          connectWorker(worker).setEpoch?.(
             ownership?.epoch(binding.executionId),
             ownership?.lookup(binding.executionId)?.uid,
           );
           checkCreation();
           const registerStartedAt = performance.now();
-          const result = await worker.runtime.request<{
+          const result = await connectWorker(worker).request<{
             cdpUrl: string;
             viewerToken: string;
             viewerReplacementSupported?: boolean;
+            directViewerRelease?: boolean;
           }>(
             {
               op: "register",
@@ -563,7 +565,9 @@ export async function createController(options: ControllerOptions) {
           await attachWorkerStorage(binding, creationSignal);
           checkCreation();
           binding.slot.ready();
-          const { viewerReplacementSupported, ...endpoint } = result;
+          const { viewerReplacementSupported, directViewerRelease, ...endpoint } =
+            result;
+          binding.directViewerRelease = directViewerRelease === true;
           binding.endpoint = endpoint;
           binding.viewerReplacementSupported = viewerReplacementSupported === true;
         } catch (operation) {
@@ -661,7 +665,7 @@ export async function createController(options: ControllerOptions) {
         binding.viewerReleasePreviousToken ?? binding.endpoint.viewerToken;
       let prepared: { viewerToken: string };
       try {
-        prepared = await worker.runtime.request<{ viewerToken: string }>(
+        prepared = await connectWorker(worker).request<{ viewerToken: string }>(
           {
             op: "takeover_prepare_release",
             executionId: binding.executionId,
@@ -705,13 +709,14 @@ export async function createController(options: ControllerOptions) {
     const { viewerReleasePreviousToken } = binding;
     // The worker closes active tunnels when it acts, even if this controller loses the reply.
     try {
-      const result = await worker.runtime
+      const result = await connectWorker(worker)
         .request<WorkerViewerReleaseResult>(
           {
             op: "takeover_release",
             executionId: binding.executionId,
             viewerToken: binding.endpoint.viewerToken,
             reportRejectedViewerToken: true,
+            ...(binding.directViewerRelease ? { directViewerRelease: true } : {}),
           },
           { signal },
         )
@@ -1079,13 +1084,13 @@ export async function createController(options: ControllerOptions) {
             true,
             signal,
           );
-        binding.worker.runtime.setAutomation?.(automationCallbacks(binding));
+        connectWorker(binding.worker).setAutomation?.(automationCallbacks(binding));
         await recovery.ensureRecoveredProfileStorage(binding);
         if (!binding.storageConnection) await attachWorkerStorage(binding, signal);
       }
       if (request.ifIdle && binding.worker && !binding.stopConfirmed) {
         try {
-          const result = await binding.worker.runtime.request(
+          const result = await connectWorker(binding.worker).request(
             {
               op: "finalize",
               executionId: id,
@@ -1143,7 +1148,7 @@ export async function createController(options: ControllerOptions) {
           if (binding.storage && !binding.storageConnection)
             await attachWorkerStorage(binding, signal);
           try {
-            const result = await binding.worker.runtime.request(
+            const result = await connectWorker(binding.worker).request(
               { op: "finalize", executionId: id },
               { signal },
             );
@@ -1264,7 +1269,7 @@ export async function createController(options: ControllerOptions) {
           throw Error("browser_takeover_release_unsupported");
         // Store the intent before contacting the worker, so an uncertain prepare can be retried.
         binding.viewerReleasePending = true;
-        binding.viewerReleasePreparing = true;
+        binding.viewerReleasePreparing = binding.directViewerRelease ? undefined : true;
         binding.viewerReleasePreviousToken = binding.endpoint.viewerToken;
         binding.endpoint = {
           ...binding.endpoint,
@@ -1305,7 +1310,7 @@ export async function createController(options: ControllerOptions) {
     }
     const worker = await waitForControl(binding.starting, signal);
     requireLiveAccess(binding);
-    const result = await worker.runtime.request<any>(request, { signal });
+    const result = await connectWorker(worker).request<any>(request, { signal });
     if (request.op === "session" && result.generation && !binding.generation) {
       binding.generation = result.generation;
       await persist(binding);

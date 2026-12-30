@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type WebSocket from "ws";
 import { requestArchive } from "./archive-channel.js";
 import { waitForControl } from "./automation-control.js";
+import type { BrowserHandle } from "./browser-driver.js";
 import type { BrowserLaunchMode } from "./launch-mode.js";
 import {
   BrowserCleanupUnconfirmed,
@@ -20,6 +21,7 @@ import {
 import { normalizeAllowedDomains } from "./network-policy.js";
 import { Observation } from "./observation.js";
 import { validExecutorUid } from "./peer-identity.js";
+import { ProfileSession } from "./profile-session.js";
 import { createProfileWork } from "./profile-work.js";
 import { createProfileArchive, type ProfileRestoreMode } from "./profiles.js";
 import { BrowserSession } from "./session.js";
@@ -29,14 +31,6 @@ import { logWorkerLifecycle } from "./worker-lifecycle.js";
 import { WORKER_PROTOCOL, type WorkerStatus, workerIdle } from "./worker-protocol.js";
 import { closeWithTeardown } from "./ws-upgrade.js";
 
-interface BrowserHandle {
-  endpoint: string;
-  launchMode?: BrowserLaunchMode;
-  displayReady?(): boolean;
-  close(): Promise<void>;
-  closed?: Promise<unknown>;
-  launchTimings?: Record<string, number>;
-}
 export interface ExecutionPeer {
   client: WebSocket;
   upstream: WebSocket | null;
@@ -71,17 +65,18 @@ export interface Execution {
   idle?: ReturnType<typeof setTimeout>;
   idleAt?: number;
   journalDir?: string;
-  profileLease?: Awaited<ReturnType<ReturnType<typeof createLocalProfiles>["acquire"]>>;
-  profileUsed?: boolean;
-  profileRestored?: boolean;
-  finalizing?: boolean;
-  finalized?: any;
+  profile: ProfileSession;
   takeover?: Takeover;
   observation?: Observation;
   viewport?: BrowserViewport;
   viewportOwner?: string;
 }
 
+function archiveEntry(entry: Execution) {
+  if (!entry.profileId || !entry.journalDir)
+    throw Error("browser_profile_binding_invalid");
+  return entry as Execution & { profileId: string; journalDir: string };
+}
 const preparationTiming = channel("browser-sandbox.preparation");
 
 const MAX_REVOKED_EXECUTIONS = 65536;
@@ -158,7 +153,7 @@ export async function createExecutions({
     if (entry && JSON.stringify(entry.allowedDomains) !== JSON.stringify(domains))
       fail("browser_domains_changed");
     if (entry && entry.uid !== uid) fail("browser_identity_mismatch");
-    if (entry?.finalizing) fail("browser_profile_finalizing");
+    if (entry?.profile.finalizing) fail("browser_profile_finalizing");
     if (entry?.revoked) {
       // Explicit registration can resume a failed quiesce only after retirement.
       // A finish or shutdown arriving during this wait remains authoritative.
@@ -170,7 +165,7 @@ export async function createExecutions({
         executions.get(executionId) !== entry
       )
         fail("browser_execution_revoked");
-      if (entry.finalizing) fail("browser_profile_finalizing");
+      if (entry.profile.finalizing) fail("browser_profile_finalizing");
       entry.revoked = false;
       entry.lifetime = new AbortController();
     }
@@ -221,6 +216,7 @@ export async function createExecutions({
           filesDir: join(root, "files"),
           debugPort,
           profileId,
+          profile: new ProfileSession(),
           storageRequired: storage === true,
           capability: randomBytes(32).toString("hex"),
           peers: new Set(),
@@ -289,7 +285,7 @@ export async function createExecutions({
       // An unclean Chrome exit may have left native Profile databases unflushed;
       // force a clean remote restore only when native shutdown was not confirmed.
       if (error.nativeFlushUnconfirmed && entry.profileId && entry.storageRequired)
-        entry.profileRestored = false;
+        entry.profile.invalidate();
     });
     entry.reusable.catch(() => {});
     for (const pair of entry.peers) if (pair.starting === starting) pair.cleanup();
@@ -329,9 +325,11 @@ export async function createExecutions({
     await Promise.allSettled(entry.fileTransfers);
     entry.lifetime?.abort();
     if (removeProfile) {
-      if (entry.profileLease)
-        await profileWork.cleanup(() => entry.profileLease.release(signal), signal);
-      entry.profileLease = null;
+      const lease = entry.profile.lease;
+      if (lease) {
+        await profileWork.cleanup(() => lease.release(signal), signal);
+        entry.profile.released(lease);
+      }
       await removeTree(entry.root);
     }
   }
@@ -516,13 +514,13 @@ export async function createExecutions({
       if (
         entry.profileId &&
         entry.storageRequired &&
-        (entry.profileUsed || entry.starting || entry.closing)
+        (entry.profile.used || entry.starting || entry.closing)
       ) {
-        entry.finalizing = true;
+        entry.profile.beginFinalize();
         await close(entry, false);
         if (signal?.aborted) fail("browser_request_cancelled");
       }
-      if (entry.profileId && entry.profileUsed && entry.storageRequired) {
+      if (entry.profileId && entry.profile.used && entry.storageRequired) {
         result = await command(
           { ...request, op: "profile_finalize" },
           host,
@@ -544,25 +542,24 @@ export async function createExecutions({
       if (!entry) return { status: "absent" };
       if (
         !entry.storageRequired ||
-        (!entry.profileUsed && !entry.starting && !entry.closing)
+        (!entry.profile.used && !entry.starting && !entry.closing)
       )
         return { used: false };
-      entry.finalizing = true;
+      entry.profile.beginFinalize();
       await close(entry, false);
       if (signal?.aborted) fail("browser_request_cancelled");
-      if (!entry.profileLease || !entry.profileUsed) return { used: false };
-      if (!entry.finalized) {
-        entry.finalized = await profileWork.run(
+      if (!entry.profile.lease || !entry.profile.used) return { used: false };
+      return entry.profile.checkpoint(() =>
+        profileWork.run(
           async () =>
             profileArchive.save(
-              entry,
+              archiveEntry(entry),
               await requestArchive(entry, "save", signal),
               signal,
             ),
           signal,
-        );
-      }
-      return entry.finalized;
+        ),
+      );
     }
     if (request.op === "endpoint") {
       if (!host) fail("browser_host_authority_required");
@@ -598,23 +595,23 @@ export async function createExecutions({
       request.op === "finish" &&
       entry?.storageRequired &&
       (entry.starting || entry.closing) &&
-      !entry.profileUsed
+      !entry.profile.used
     ) {
-      entry.finalizing = true;
+      entry.profile.beginFinalize();
       await close(entry, false, signal);
     }
     if (
       request.op === "finish" &&
       entry?.storageRequired &&
-      entry.profileUsed &&
-      (!entry.finalized ||
+      entry.profile.used &&
+      (!entry.profile.finalized ||
         typeof request.confirmedSha !== "string" ||
-        request.confirmedSha !== entry.finalized.archive.sha256)
+        request.confirmedSha !== entry.profile.finalized.archive.sha256)
     )
       fail("browser_profile_save_unconfirmed");
     if (request.op === "quiesce" && entry?.finishRequested)
       fail("browser_execution_revoked");
-    if (request.op === "quiesce" && entry?.finalizing)
+    if (request.op === "quiesce" && entry?.profile.finalizing)
       fail("browser_profile_finalizing");
     if (request.op === "finish") {
       if (revoked.size < MAX_REVOKED_EXECUTIONS) revoked.add(request.executionId);
@@ -626,7 +623,7 @@ export async function createExecutions({
       if (request.op === "finish") executions.delete(request.executionId);
       else {
         if (entry.finishRequested) fail("browser_execution_revoked");
-        if (entry.finalizing) fail("browser_profile_finalizing");
+        if (entry.profile.finalizing) fail("browser_profile_finalizing");
         entry.starting = null;
         entry.revoked = false;
         entry.lifetime = new AbortController();
@@ -658,30 +655,30 @@ export async function createExecutions({
           if (abort.signal.aborted) fail("browser_launch_cancelled");
           if (entry.profileId) {
             await profileWork.run(async () => {
-              if (!entry.profileLease) {
+              if (!entry.profile.lease) {
                 const start = performance.now();
-                entry.profileLease = await profileStore.acquire(
+                acquiredLease = await profileStore.acquire(
                   entry.profileId,
                   entry.executionId,
                   entry.uid,
                   abort.signal,
-                  { skipOwnTree: entry.storageRequired && !entry.profileRestored },
+                  { skipOwnTree: entry.storageRequired && !entry.profile.restored },
                 );
                 phases.profileAcquireMs = performance.now() - start;
-                acquiredLease = entry.profileLease;
+                entry.profile.acquire(acquiredLease);
               }
-              entry.profileDir = entry.profileLease.profileDir;
-              entry.journalDir = entry.profileLease.journalDir;
-              if (entry.storageRequired && !entry.profileRestored) {
+              entry.profileDir = entry.profile.lease.profileDir;
+              entry.journalDir = entry.profile.lease.journalDir;
+              if (entry.storageRequired && !entry.profile.restored) {
                 const start = performance.now();
                 const archive = await requestArchive(entry, "load", abort.signal);
                 const restored = await profileArchive.restore(
-                  entry,
+                  archiveEntry(entry),
                   archive,
                   abort.signal,
                 );
                 phases.profileRestoreMs = performance.now() - start;
-                entry.profileRestored = true;
+                entry.profile.restore();
                 profileRestoreMode = restored?.mode;
                 if (
                   restored?.mode === "migrated" ||
@@ -740,7 +737,7 @@ export async function createExecutions({
           return browser;
         })
         .then((browser) => {
-          if (entry.profileId) entry.profileUsed = true;
+          if (entry.profileId) entry.profile.started();
           if (entry.starting === starting && !entry.revoked && !abort.signal.aborted) {
             entry.activeBrowser = browser;
             entry.session.ready(hardExpiresAt);
@@ -776,17 +773,13 @@ export async function createExecutions({
             );
           if (
             acquiredLease &&
-            !entry.finalizing &&
+            !entry.profile.finalizing &&
             !(error instanceof BrowserCleanupUnconfirmed) &&
             !(error instanceof VerifiedBrowserCheckpointFailure)
           ) {
             try {
               await profileWork.cleanup(() => acquiredLease.release());
-              if (entry.profileLease === acquiredLease) {
-                entry.profileLease = null;
-                entry.profileUsed = false;
-                entry.profileRestored = false;
-              }
+              entry.profile.released(acquiredLease);
             } catch (cleanupError) {
               error = new BrowserCleanupUnconfirmed(cleanupError);
             }
@@ -805,7 +798,7 @@ export async function createExecutions({
                 entry.profileId &&
                 entry.storageRequired
               )
-                entry.profileRestored = false;
+                entry.profile.invalidate();
               // The initial handshake can fail before a browser handle/watch is
               // installed. Preserve its checkpoint failure just like retirement.
               entry.closing = Promise.reject(error);
@@ -913,15 +906,15 @@ export async function createExecutions({
           try {
             if (
               entry.storageRequired &&
-              (entry.profileUsed || entry.starting || entry.closing)
+              (entry.profile.used || entry.starting || entry.closing)
             ) {
-              entry.finalizing = true;
+              entry.profile.beginFinalize();
               await close(entry, false);
-              if (entry.profileUsed) fail("browser_profile_save_unconfirmed");
+              if (entry.profile.used) fail("browser_profile_save_unconfirmed");
             }
             await close(entry, true);
           } catch (error) {
-            await entry.profileLease?.abandon();
+            await entry.profile.lease?.abandon();
             throw error;
           }
         }),

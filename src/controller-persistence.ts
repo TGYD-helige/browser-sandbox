@@ -54,6 +54,7 @@ export interface ExecutionBinding extends Readonly<ExecutionState> {
   generation?: string;
   workerProtocol?: string;
   viewerReplacementSupported?: boolean;
+  directViewerRelease?: boolean;
   viewerRevision?: string;
   viewerReleasePending?: true;
   viewerReleasePreparing?: true;

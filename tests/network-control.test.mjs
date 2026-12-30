@@ -447,3 +447,35 @@ test("reconciliation cannot replace a worker channel while host finalization is 
     await pass.catch(() => {});
   }
 });
+
+test("managed control rejects missing and foreign credentials before dispatch", async (t) => {
+  const server = createServer();
+  const controlToken = "1".repeat(64);
+  let calls = 0;
+  const control = createNetworkHostControl({
+    server,
+    controlToken,
+    dispatch: async () => ({ calls: ++calls }),
+  });
+  t.after(async () => {
+    control.close();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  for (const token of [undefined, "2".repeat(64), controlToken]) {
+    const client = createControllerRuntime(
+      "http://127.0.0.1:" + server.address().port,
+      { controlToken: token },
+    );
+    try {
+      const result = client.request(
+        { op: "register", executionId: "example" },
+        { signal: AbortSignal.timeout(2000) },
+      );
+      if (token === controlToken) assert.deepEqual(await result, { calls: 1 });
+      else await assert.rejects(result, /browser_control_/);
+    } finally {
+      client.close();
+    }
+  }
+});

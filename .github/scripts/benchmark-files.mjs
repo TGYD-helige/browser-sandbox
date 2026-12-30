@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, rm } from "node:fs/promises";
+import { lstat, readdir, rm } from "node:fs/promises";
 import { request } from "node:http";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { execution, resources, until, workload } from "./benchmark-fixture.mjs";
 import { runBatch } from "./benchmark-load.mjs";
@@ -107,6 +108,8 @@ export async function fillTransfers({ base, method, directory }) {
   const deadline = performance.now() + 10000;
   while (performance.now() < deadline) {
     const names = Array.from({ length: 16 }, () => randomUUID() + ".bin");
+    const existing =
+      method === "PUT" ? new Set(await readdir(dirname(directory))) : undefined;
     const held = names.map((name) =>
       holdTransfer(method === "GET" ? base + "held.bin" : base + name, method),
     );
@@ -129,10 +132,19 @@ export async function fillTransfers({ base, method, directory }) {
                   throw Error(`Unexpected held upload status ${entry.status()}`);
               }
               if (held.some((entry) => entry.status() === 429)) return "retry";
+              // Atomic writers stage beside files/. Earlier runtimes write directly to the target.
+              const parent = dirname(directory);
+              const staged = (await readdir(parent)).filter(
+                (name) => name.startsWith(".upload-") && !existing.has(name),
+              );
+              const paths = staged.length
+                ? staged.map((name) => join(parent, name))
+                : names.map((name) => join(directory, name));
+              if (paths.length !== held.length) return null;
               const sizes = await Promise.all(
-                names.map(async (name) => {
+                paths.map(async (path) => {
                   try {
-                    return (await lstat(`${directory}/${name}`)).size;
+                    return (await lstat(path)).size;
                   } catch (error) {
                     if (error.code === "ENOENT") return 0;
                     throw error;

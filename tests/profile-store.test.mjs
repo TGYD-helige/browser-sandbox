@@ -550,3 +550,49 @@ test("archive directory entries are durable before publishing the referencing in
     "Index rename must also be durable before confirmation",
   );
 });
+
+test("SQLite profile heads survive restart, reject stale writes and expire atomically", async (t) => {
+  let now = 1;
+  const f = await fixture(t, { metadata: "sqlite", idleTtlMs: 5, now: () => now });
+  for (const name of ["a", "b"]) {
+    const a = f.store.open(name);
+    const saved = await upload(a, Buffer.from(name));
+    await a.commit(saved, signal());
+    const stale = await upload(a, Buffer.from("stale"));
+    await assert.rejects(a.commit(stale, signal()), /commit_conflict/);
+    await a.close();
+  }
+  await f.restart();
+  await assert.rejects(fs.stat(path.join(f.root, "index.json")), { code: "ENOENT" });
+  const b = f.store.open("b");
+  assert.equal(await (await fetch((await b.load(signal())).seed.url)).text(), "b");
+  await b.close();
+  now = 10;
+  assert.equal(await f.store.expire(signal()), 2);
+  await f.restart();
+  assert.deepEqual(await f.store.open("a").load(signal()), { seed: null });
+});
+
+for (const metadata of ["json", "sqlite"])
+  test(`opening ${metadata} metadata with the other adapter leaves the saved Profile intact`, async (t) => {
+    const f = await fixture(t, { metadata });
+    const a = f.store.open("account");
+    await a.commit(await upload(a, Buffer.from("original")), signal());
+    await a.close();
+    await f.store.close();
+    await assert.rejects(
+      createProfileStore({
+        root: f.root,
+        baseUrl: "http://127.0.0.1:8080",
+        metadata: metadata === "json" ? "sqlite" : "json",
+      }),
+      /store_invalid|journal_corrupt/,
+    );
+    await f.restart();
+    const b = f.store.open("account");
+    assert.equal(
+      await (await fetch((await b.load(signal())).seed.url)).text(),
+      "original",
+    );
+    await b.close();
+  });

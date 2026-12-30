@@ -532,7 +532,7 @@ test("Kubernetes discovery retains Profile ownership from labels and annotations
   podIP = undefined;
   const [pending] = await backend.list(AbortSignal.timeout(5000));
   assert.equal(pending.profileId, "account/a");
-  assert.throws(() => pending.runtime, /browser_worker_not_ready/);
+  assert.throws(() => pending.connect(), /browser_worker_not_ready/);
   profileId = undefined;
   await assert.rejects(
     backend.list(AbortSignal.timeout(5000)),
@@ -548,8 +548,10 @@ test("Kubernetes discovery recovers exact UID and rejects foreign release owners
   t.after(() => original.runtime.close());
   const workers = await backend.list(AbortSignal.timeout(5000));
   t.after(() => {
-    for (const worker of workers) worker.runtime.close();
+    for (const worker of workers) worker.closeChannel();
   });
+  assert.equal(workers[0].runtime, undefined);
+  assert.equal(workers[0].connect(), workers[0].connect());
   assert.equal(workers[0].id, original.id);
   assert.equal(workers[0].incarnation, incarnation);
   state.listOwner = "foreign-release";
@@ -598,6 +600,7 @@ test("Kubernetes discovery only confirms exit for a terminal non-restarting work
     const [worker] = await backend.list(signal);
     assert.equal(worker.id, original.id);
     assert.equal(worker.stopped, true);
+    assert.throws(() => worker.connect(), /browser_worker_unavailable/);
   }
   state.listFailure = 410;
   await assert.rejects(
@@ -806,7 +809,7 @@ test("shared fencing adopts a compatible release-owned worker into its execution
   ];
   delete state.pod.metadata.annotations["browser-sandbox.io/epoch"];
   const [discovered] = await backend.list(AbortSignal.timeout(5000));
-  t.after(() => discovered.runtime.close());
+  t.after(() => discovered.closeChannel());
   await backend.fence(discovered, 1, AbortSignal.timeout(5000), true);
   assert.deepEqual(state.pod.metadata.ownerReferences, [
     {

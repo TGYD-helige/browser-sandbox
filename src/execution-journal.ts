@@ -160,6 +160,7 @@ export async function createExecutionJournal({
       let removed = 0;
       while (ids.size + reserve > maxRecords && finished.size) {
         const id = finished.keys().next().value;
+        if (id === undefined) break;
         await serialize(id, async () => {
           if (!finished.has(id)) return;
           await unlink(filename(id));

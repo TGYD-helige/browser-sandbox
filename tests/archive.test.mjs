@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { zstdDecompressSync } from "node:zlib";
 import tar from "tar-stream";
 import { createProfileArchive } from "../dist/profiles.js";
 
@@ -163,6 +164,7 @@ test("runtime stages at most one archive copy and cold restores only the same Pr
     assert.equal(result.previousSha256, null);
     const encrypted = objects.get("object-a");
     assert.equal(result.archive.byteSize, encrypted.length);
+    assert(encrypted.length < 1024, "small Profile should compress below tar padding");
     assert.equal(
       result.archive.sha256,
       createHash("sha256").update(encrypted).digest("hex"),
@@ -219,11 +221,27 @@ test("runtime stages at most one archive copy and cold restores only the same Pr
     await fs.writeFile(journal, "existing journal");
     const wrongDigest = "0".repeat(64);
     const wrongTag = (seed.tag[0] === "0" ? "1" : "0") + seed.tag.slice(1);
+    const cipher = createCipheriv(
+      "aes-256-gcm",
+      Buffer.from(target.key, "hex"),
+      Buffer.alloc(12, 3),
+    );
+    cipher.setAAD(Buffer.from(b.profileId + "\n" + seed.browserVersion));
+    const unknown = Buffer.concat([cipher.update("unknown format"), cipher.final()]);
+    objects.set("future", unknown);
     for (const alteredSeed of [
       { ...seed, byteSize: seed.byteSize - 1 },
       { ...seed, byteSize: seed.byteSize + 1 },
       { ...seed, sha256: wrongDigest },
       { ...seed, tag: wrongTag },
+      {
+        ...seed,
+        url: "future",
+        iv: Buffer.alloc(12, 3).toString("hex"),
+        tag: cipher.getAuthTag().toString("hex"),
+        sha256: createHash("sha256").update(unknown).digest("hex"),
+        byteSize: unknown.length,
+      },
     ]) {
       await assert.rejects(archive.restore(b, { seed: alteredSeed }), /restore_failed/);
       assert.equal(
@@ -359,7 +377,9 @@ test("save never follows a Profile entry the execution swaps for a link after in
     );
     decipher.setAAD(Buffer.from(entry.profileId + "\n" + entry.profileVersion));
     decipher.setAuthTag(Buffer.from(result.archive.tag, "hex"));
-    const plain = Buffer.concat([decipher.update(uploaded), decipher.final()]);
+    const plain = zstdDecompressSync(
+      Buffer.concat([decipher.update(uploaded), decipher.final()]),
+    );
     assert(
       !plain.includes(Buffer.from("SECRET!!")),
       "archived a file outside the Profile",
@@ -718,4 +738,60 @@ test("restore handles unknown engine fallback and rejects directory cookies.json
     badArchive.restore(entry, { seed: badCookies.seed }),
     /browser_profile_restore_failed/,
   );
+});
+
+test("checkpoint packs small files without a stream per file and streams large files", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "checkpoint-files-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const entry = {
+    journalDir: root,
+    profileDir: path.join(root, "profile"),
+    profileId: "mixed",
+    uid: process.getuid(),
+    gid: process.getgid(),
+  };
+  const target = { key: "a".repeat(64), url: "archive", objectKey: "mixed" };
+  let saved;
+  const archive = createProfileArchive({
+    browserVersion: async () => "Chromium 146.0.7680.177",
+    fetchImpl: async (_, opts) => {
+      if (opts.method === "PUT") {
+        saved = await new Response(opts.body).arrayBuffer();
+        return new Response(null);
+      }
+      return new Response(saved);
+    },
+  });
+  await archive.restore(entry, { seed: null });
+  const sizes = [0, 4096, 65536, 65537, 262144];
+  for (const size of sizes)
+    await fs.writeFile(
+      path.join(entry.profileDir, String(size)),
+      Buffer.alloc(size, 42),
+    );
+  const streams = [];
+  const open = fs.open.bind(fs);
+  t.mock.method(fs, "open", async (name, ...args) => {
+    const file = await open(name, ...args);
+    const size = Number(path.basename(name));
+    if (sizes.includes(size)) {
+      const stream = file.createReadStream.bind(file);
+      t.mock.method(file, "createReadStream", (opts) => {
+        streams.push(size);
+        return stream(opts);
+      });
+    }
+    return file;
+  });
+  const result = await archive.save(entry, { target });
+  assert.deepEqual(
+    streams.sort((a, b) => a - b),
+    [65537, 262144],
+  );
+  await archive.restore(entry, { seed: { ...result.archive, ...target } });
+  for (const size of sizes)
+    assert.deepEqual(
+      await fs.readFile(path.join(entry.profileDir, String(size))),
+      Buffer.alloc(size, 42),
+    );
 });

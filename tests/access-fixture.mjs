@@ -35,6 +35,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
       }
     }
   });
+  let prepares = 0;
   let worker, releaseError, lostPrepareReply, lostReleaseReply, legacyWorker;
   upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await once(upstream, "listening");
@@ -179,6 +180,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
             runtime: {
               request: async (request, { signal } = {}) => {
                 if (request.op === "finalize") finalizeRequests++;
+                if (request.op === "takeover_prepare_release") prepares++;
                 if (
                   legacyWorker &&
                   ["takeover_prepare_release", "takeover_release"].includes(request.op)
@@ -302,6 +304,7 @@ async function fixture(t, access = {}, gatewayOptions = {}, managed = false) {
     ) {
       return viewer(`${workerOrigin}/view#${token}`, auth, workerOrigin);
     },
+    viewerPrepares: () => prepares,
     failNextViewerRelease() {
       releaseError = Error("browser_control_disconnected");
     },

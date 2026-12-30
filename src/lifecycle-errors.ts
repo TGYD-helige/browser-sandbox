@@ -19,7 +19,7 @@ export class VerifiedBrowserCheckpointFailure extends Error {
 }
 
 export class BrowserCleanupUnconfirmed extends Error {
-  constructor(cause) {
+  constructor(cause: unknown) {
     super("browser_cleanup_unconfirmed", { cause });
     this.name = "BrowserCleanupUnconfirmed";
   }

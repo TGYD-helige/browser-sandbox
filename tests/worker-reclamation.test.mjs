@@ -54,7 +54,15 @@ test("worker atomically rechecks retention after a controller's idle preflight",
   assert.equal(connected.session.connectedClients, 1);
   client.close();
   await once(client, "close");
-  const before = await f.command({ op: "worker_status" });
+  // The client close event can precede the worker releasing its peer.
+  const deadline = AbortSignal.timeout(2000);
+  let before;
+  do {
+    deadline.throwIfAborted();
+    await new Promise((resolve) => setImmediate(resolve));
+    before = await f.command({ op: "worker_status" });
+  } while (before.session.connectedClients !== 0);
+  assert.equal(before.session.generation, connected.session.generation);
   await f.command({ op: "session", action: "retain", durationMs: 10000 });
   await assert.rejects(
     f.command({

@@ -183,3 +183,32 @@ test("startup streams validated records to recovery without a retained body cach
     { executionId: id, revision: 1, data: { phase: "active", profileId: "original" } },
   ]);
 });
+
+test("SQLite state fences stale writers, retains active records and checks installation identity", async (t) => {
+  const { createSqliteStateStore } = await import("../dist/index.js");
+  const directory = await mkdtemp(join(tmpdir(), "state-sqlite-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const options = { directory, installationId: "fixture", maxRecords: 2 };
+  const store = await createSqliteStateStore(options);
+  t.after(() => store.close());
+  const id = randomUUID(),
+    done = randomUUID(),
+    next = randomUUID();
+  await store.create(id, { phase: "registered" });
+  await store.create(done, { phase: "finished" });
+  await store.create(next, { phase: "registered" });
+  await assert.rejects(store.create(randomUUID(), {}), /capacity_exceeded/);
+  const active = await store.update(id, 1, { phase: "active" });
+  await assert.rejects(store.update(id, 1, { phase: "finished" }), /record_changed/);
+  await store.close();
+  await assert.rejects(
+    createSqliteStateStore({ ...options, installationId: "other" }),
+    /corrupt/,
+  );
+  const restored = await createSqliteStateStore(options);
+  t.after(() => restored.close());
+  assert.deepEqual(await restored.read(id), active);
+  assert.equal(await restored.read(done), undefined);
+  assert.equal((await restored.list()).length, 2);
+  await assert.rejects(restored.create(id, {}), /revoked/);
+});

@@ -21,6 +21,17 @@ def render(*arguments, release="trial", chart=ROOT / "charts/browser-sandbox"):
 
 
 class ChartTest(unittest.TestCase):
+    def test_private_metadata_and_archive_format(self):
+        args = ("--set", "controller.metadata=sqlite", "--set", "runtime.BROWSER_PROFILE_COMPRESSION=tar")
+        deployment = next(item for item in render(*args) if item["kind"] == "Deployment")
+        env = {item["name"]: item.get("value") for item in deployment["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["BROWSER_CONTROLLER_METADATA"], "sqlite")
+        self.assertEqual(env["BROWSER_PROFILE_COMPRESSION"], "tar")
+        for value in ["controller.sharedState=true", "controller.replicas=2", "controller.metadata=other", "runtime.BROWSER_PROFILE_COMPRESSION=other"]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                render(*args, "--set", value)
+
+
     def test_direct_cdp_token_is_read_from_an_optional_controller_secret(self):
         deployment = next(item for item in render() if item["kind"] == "Deployment")
         env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]

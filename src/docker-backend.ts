@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -101,6 +102,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
   return {
     async create(placement, signal) {
       signal.throwIfAborted();
+      const controlToken = randomBytes(32).toString("hex");
       const name = `bs-${placement.incarnation}`;
       const expected = labels(
         placement.executionId,
@@ -149,6 +151,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             Cmd: ["worker"],
             Env: [
               ...environment,
+              `BROWSER_WORKER_CONTROL_TOKEN=${controlToken}`,
               `BROWSER_LAUNCH_MODE=${launchMode}`,
               `BROWSER_ENGINE=${engine}`,
               "CONCURRENT=1",
@@ -222,6 +225,7 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
         }
         networks.set(id, network);
         const runtime = createControllerRuntime(origin, {
+          controlToken,
           automation: placement.automation,
         });
         return {
@@ -333,8 +337,13 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             profileId,
             ...(stopped ? { stopped: true as const } : {}),
             closeChannel: () => runtime?.close?.(),
-            get runtime() {
-              return (runtime ??= createControllerRuntime(origin));
+            connect() {
+              if (stopped) throw Error("browser_worker_unavailable");
+              return (runtime ??= createControllerRuntime(origin, {
+                controlToken: state.Config.Env?.find((v: string) =>
+                  v.startsWith("BROWSER_WORKER_CONTROL_TOKEN="),
+                )?.split("=")[1],
+              }));
             },
           });
         }
@@ -366,22 +375,13 @@ export function createDockerBackend(options: DockerBackendOptions): ManagedBacke
             origin: "",
             infrastructureOnly: true,
             closeChannel: () => {},
-            runtime: {
-              request: async () => {
-                throw Error("browser_worker_unavailable");
-              },
-              attachStorage: async () => {
-                throw Error("browser_worker_unavailable");
-              },
-              close() {},
-            },
           });
         }
         return workers;
       } catch (error) {
         for (const worker of workers)
           if (worker.closeChannel) worker.closeChannel();
-          else worker.runtime.close?.();
+          else worker.runtime?.close?.();
         const status = error?.statusCode;
         if (
           error?.message === "browser_docker_operation_failed" &&

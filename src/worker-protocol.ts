@@ -51,6 +51,7 @@ export interface WorkerStatus {
   launchMode?: BrowserLaunchMode;
   displayReady?: boolean;
   viewerReplacementSupported?: true;
+  directViewerRelease?: true;
   viewerReleasePending?: true;
   viewerReleasePreparing?: true;
   viewerReleaseCurrentToken?: string;

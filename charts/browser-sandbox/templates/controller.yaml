@@ -20,8 +20,17 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if not (has (default "json" .Values.controller.metadata) (list "json" "sqlite")) }}
+{{- fail "controller.metadata must be json or sqlite" }}
+{{- end }}
+{{- if and (eq (default "json" .Values.controller.metadata) "sqlite") (or (gt $replicas 1) .Values.controller.sharedState) }}
+{{- fail "SQLite metadata requires a single controller with a private journal" }}
+{{- end }}
 {{- range $name, $value := .Values.runtime }}
-{{- if not (has $name (list "TIMEOUT" "TZ" "BROWSER_STARTUP_TIMEOUT" "BROWSER_LAUNCH_MODE" "BROWSER_ENGINE" "LANG")) }}
+{{- if and (eq $name "BROWSER_PROFILE_COMPRESSION") (not (has (toString $value) (list "tar" "zstd"))) }}
+{{- fail "runtime.BROWSER_PROFILE_COMPRESSION must be tar or zstd" }}
+{{- end }}
+{{- if not (has $name (list "TIMEOUT" "TZ" "BROWSER_STARTUP_TIMEOUT" "BROWSER_LAUNCH_MODE" "BROWSER_ENGINE" "LANG" "BROWSER_PROFILE_COMPRESSION")) }}
 {{- fail (printf "runtime.%s is not a shared worker setting; controller environment is managed by the chart" $name) }}
 {{- end }}
 {{- if and (eq $name "BROWSER_ENGINE") (not (has (toString $value) (list "cloakbrowser" "chromium"))) }}
@@ -137,6 +146,8 @@ spec:
               value: "http://$(BROWSER_POD_IP):8084"
             {{- end }}
             {{- if $mountJournal }}
+            - name: BROWSER_CONTROLLER_METADATA
+              value: {{ (default "json" .Values.controller.metadata) | quote }}
             - name: BROWSER_CONTROLLER_STATE
               value: /controller-data/executions
             {{- end }}

@@ -2218,7 +2218,7 @@ test("takeover persists cleanup intent before reclaiming an unreachable temporar
       async list(...args) {
         const workers = await successor.list(...args);
         for (const worker of workers) {
-          worker.runtime.request = async () => {
+          worker.connect().request = async () => {
             throw Error("browser_control_unavailable");
           };
         }

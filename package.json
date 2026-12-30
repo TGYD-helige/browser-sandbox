@@ -30,7 +30,7 @@
   ],
   "scripts": {
     "build": "tsc && node scripts/copy-assets.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.strict.json",
     "test": "pnpm build && node --test tests/*.test.mjs",
     "format": "biome check --write . && prettier --write .github/workflows",
     "lint": "biome check . --diagnostic-level=warn && prettier --check .github/workflows",

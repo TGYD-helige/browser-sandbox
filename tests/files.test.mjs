@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
-import { createServer, get } from "node:http";
+import { createServer, get, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -149,4 +149,41 @@ test("file transfer round-trips bytes and refuses traversal, overwrite, and link
     await new Promise((resolve) => server.close(resolve));
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("PUT keeps in-flight bytes private and publishes only one competing upload", {
+  timeout: 5000,
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "atomic-upload-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const received = Promise.withResolvers();
+  const server = createServer((req, res) => {
+    const transfer = transferFile(root, process.getuid(), "file", req, res);
+    if (req.method === "PUT") {
+      req.pause();
+      req.once("data", received.resolve);
+    }
+    return transfer;
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const url = "http://127.0.0.1:" + server.address().port + "/file";
+  const first = request(url, { method: "PUT" });
+  first.on("error", () => {});
+  t.after(() => first.destroy());
+  const response = once(first, "response");
+  response.catch(() => {});
+  first.write("partial");
+  await received.promise;
+  assert.equal((await fetch(url)).status, 404);
+  assert.equal((await fetch(url, { method: "PUT", body: "complete" })).status, 201);
+  first.end(" bytes");
+  const [reply] = await response;
+  reply.resume();
+  assert.equal(reply.statusCode, 409);
+  assert.equal(await (await fetch(url)).text(), "complete");
 });

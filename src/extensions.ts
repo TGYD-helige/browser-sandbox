@@ -73,7 +73,8 @@ export function createExtensionReader(root: string) {
         signal.removeEventListener("abort", cancel);
         if (error !== undefined) reject(error);
         else if (signal.aborted) reject(signal.reason);
-        else resolve(paths);
+        else if (paths) resolve(paths);
+        else reject(Error("browser_extensions_directory_unreadable_or_invalid"));
         if (scan.waiters.size === 0) scan.abort.abort();
       };
       const cancel = () => finish(signal.reason);
