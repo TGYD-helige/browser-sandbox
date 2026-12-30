@@ -1,9 +1,9 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, request as httpRequest, STATUS_CODES } from "node:http";
-import { pipeline, Transform, Writable } from "node:stream";
+import { addAbortSignal, pipeline, Transform, Writable } from "node:stream";
 import WebSocket, { createWebSocketStream, WebSocketServer } from "ws";
-import { viewerIdentity } from "./access-server.js";
+import { readSessionRequest, viewerIdentity } from "./access-protocol.js";
 import {
   executionRequestTimeout,
   forwardControllerRequest,
@@ -196,29 +196,9 @@ export function createControllerIngress(deps: ControllerIngressDeps) {
         AbortSignal.timeout(executionRequestTimeout(match[2] === "/auth")),
       ]);
       if (match[2] === "/session") {
-        if (!["GET", "POST"].includes(req.method)) {
-          res.writeHead(405).end();
-          return;
-        }
-        let input = "";
-        for await (const chunk of req) {
-          input += chunk;
-          if (Buffer.byteLength(input) > 8192) {
-            res.writeHead(413).end();
-            return;
-          }
-        }
-        let action: { action?: string; durationMs?: number };
-        try {
-          action = req.method === "POST" ? JSON.parse(input) : { action: "status" };
-        } catch {
-          res.writeHead(400).end(JSON.stringify({ error: "browser_request_invalid" }));
-          return;
-        }
-        if (!action || typeof action !== "object" || Array.isArray(action)) {
-          res.writeHead(400).end(JSON.stringify({ error: "browser_request_invalid" }));
-          return;
-        }
+        addAbortSignal(signal, req);
+        const action = await readSessionRequest(req, res);
+        if (!action) return;
         const result = await command(
           {
             op: "session",

@@ -3,8 +3,13 @@ import {
   validViewerActor,
   validViewerRevision,
   validWorkerViewerToken,
-} from "./access-server.js";
+} from "./access-protocol.js";
 import type { ControllerGrant, createGrantRegistry } from "./controller-grants.js";
+import {
+  type ExecutionState,
+  permitsStoppedWorker,
+  validPhase,
+} from "./controller-lifecycle.js";
 import type { StorageAdapter } from "./host-client.js";
 import { validProfileId } from "./local-profiles.js";
 import type { ExecutionOwnership, ManagedWorker } from "./managed-backend.js";
@@ -15,7 +20,7 @@ import type { ExecutionStateStore } from "./storage.js";
 import type { WorkerSlot } from "./worker-admission.js";
 import { savedViewerReleaseIntent, WORKER_PROTOCOL } from "./worker-protocol.js";
 
-export interface ExecutionBinding {
+export interface ExecutionBinding extends Readonly<ExecutionState> {
   executionId: string;
   incarnation: string;
   allowedDomains: string[];
@@ -36,15 +41,12 @@ export interface ExecutionBinding {
   host?: ControlPeer;
   registeredAt: number;
   lastActivityAt: number;
-  phase: string;
   revision: number;
   persisted?: Promise<void>;
   pendingRecordData?: Record<string, unknown>;
   slot?: WorkerSlot;
   creation?: { abort: AbortController; waiters: Map<AbortSignal, ControllerAccess> };
   creationFailure?: unknown;
-  stopConfirmed?: boolean;
-  finalResult?: any;
   recoveryError?: string;
   recoveryAttempts?: number;
   recoveryRetryAt?: number;
@@ -173,19 +175,7 @@ export function validateControllerRecord(data: any) {
       data.recoveryAttempts > 3)
   )
     invalid();
-  if (
-    ![
-      "registered",
-      "starting",
-      "active",
-      "finalizing",
-      "cleanup-pending",
-      "recovery-required",
-      "recovery-blocked",
-      "finished",
-    ].includes(data.phase)
-  )
-    invalid();
+  if (!validPhase(data.phase)) invalid();
   for (const key of [
     "stopConfirmed",
     "cleanupUnconfirmed",
@@ -195,10 +185,7 @@ export function validateControllerRecord(data: any) {
     if (data[key] !== undefined && typeof data[key] !== "boolean") invalid();
   if (
     data.stopConfirmed &&
-    (!["finalizing", "cleanup-pending", "recovery-blocked", "finished"].includes(
-      data.phase,
-    ) ||
-      data.finalResult?.stopped !== true)
+    (!permitsStoppedWorker(data.phase) || data.finalResult?.stopped !== true)
   )
     invalid();
   if (

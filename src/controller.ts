@@ -3,13 +3,14 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   checkViewerRevision,
-  validViewerActor,
+  parseAccessRequest,
   validWorkerViewerToken,
-} from "./access-server.js";
+} from "./access-protocol.js";
 import { waitForControl } from "./automation-control.js";
 import { createHostForwarding } from "./controller-forwarding.js";
 import { createGrantRegistry } from "./controller-grants.js";
 import { createControllerIngress } from "./controller-ingress.js";
+import { confirmStop, transition } from "./controller-lifecycle.js";
 import {
   type ControllerAccess,
   createBindingPersistence,
@@ -35,6 +36,7 @@ import {
   createNetworkHostControl,
 } from "./network-control.js";
 import { normalizeAllowedDomains } from "./network-policy.js";
+import { createProfileLeases } from "./profile-leases.js";
 import { createSerialWork } from "./serial-work.js";
 import type { SessionStatus } from "./session.js";
 import type { ExecutionRecord, ExecutionStateStore, ProfileStore } from "./storage.js";
@@ -183,17 +185,7 @@ export async function createController(options: ControllerOptions) {
   for (const duration of [maxExecutionMs, idleRegistrationMs, reconciliationMs])
     if (!Number.isSafeInteger(duration) || duration < 1 || duration > 2147483647)
       throw Error("browser_controller_deadline_invalid");
-  const profileLeases = new Map<string, { executionId: string; incarnation: string }>();
-  const retiredVolumes = new Map<
-    string,
-    NonNullable<ExecutionBinding["volumeAdapter"]>
-  >();
-  function closeRetiredVolume(profileId: string) {
-    const adapter = retiredVolumes.get(profileId);
-    return adapter?.close().then(() => {
-      if (retiredVolumes.get(profileId) === adapter) retiredVolumes.delete(profileId);
-    });
-  }
+  const profileLeases = createProfileLeases(bindings);
   let origin = options.publicOrigin;
   if (
     origin &&
@@ -332,37 +324,6 @@ export async function createController(options: ControllerOptions) {
       },
     };
   }
-  function finalizationResult(binding: ExecutionBinding, result: any) {
-    if (binding.profileId && result.status === "absent") {
-      if (binding.confirmedCommit?.incarnation !== binding.incarnation) {
-        binding.recoveryError = "browser_profile_finalization_lost";
-        throw Error(binding.recoveryError);
-      }
-      result = { ...binding.confirmedCommit.result, stopped: true };
-    }
-    if (result.stopped !== true) throw Error("browser_worker_stop_unconfirmed");
-    return result;
-  }
-  function confirmTerminatedWorker(binding: ExecutionBinding) {
-    if (binding.stopConfirmed) {
-      binding.cleanupUnconfirmed = false;
-      return;
-    }
-    if (
-      binding.cleanupUnconfirmed ||
-      (!binding.endpoint && binding.reclaimReason !== "orphan")
-    ) {
-      binding.finalResult = { stopped: true, used: false };
-    } else if (binding.confirmedCommit?.incarnation === binding.incarnation) {
-      binding.finalResult = finalizationResult(binding, { status: "absent" });
-    } else {
-      binding.finalResult = { stopped: true, used: true, graceful: false };
-      if (binding.profileId)
-        binding.recoveryError = "browser_profile_finalization_lost";
-    }
-    binding.stopConfirmed = true;
-    binding.cleanupUnconfirmed = false;
-  }
   function automationCallbacks(binding: ExecutionBinding) {
     const invoke = async (
       operation: string,
@@ -454,7 +415,6 @@ export async function createController(options: ControllerOptions) {
     bindings,
     finished,
     profileLeases,
-    retiredVolumes,
     admission,
     idleRegistrationMs,
     reconciliationMs,
@@ -462,12 +422,10 @@ export async function createController(options: ControllerOptions) {
     expired,
     supportedProtocol,
     rememberFinished,
-    closeRetiredVolume,
     serializeExecution,
     persist,
     revokeExecution,
     issue,
-    confirmTerminatedWorker,
     automationCallbacks,
     bindStorage,
     attachWorkerStorage,
@@ -487,7 +445,7 @@ export async function createController(options: ControllerOptions) {
     ) {
       binding.recoveryError = "browser_session_lost";
       revokeExecution(binding);
-      binding.phase = "recovery-required";
+      transition(binding, "recovery-required");
       await persist(binding);
       throw Error("browser_session_lost");
     }
@@ -562,7 +520,7 @@ export async function createController(options: ControllerOptions) {
             throw Error("browser_execution_revoked");
           };
           checkCreation();
-          binding.phase = "starting";
+          transition(binding, "starting");
           const persistStartedAt = performance.now();
           await persist(binding);
           startingPersistMs = performance.now() - persistStartedAt;
@@ -624,9 +582,10 @@ export async function createController(options: ControllerOptions) {
           }
           binding.endpoint = undefined;
           binding.generation = undefined;
-          binding.phase = binding.cleanupUnconfirmed
-            ? "recovery-required"
-            : "registered";
+          transition(
+            binding,
+            binding.cleanupUnconfirmed ? "recovery-required" : "registered",
+          );
           if (binding.cleanupUnconfirmed) binding.slot?.retain();
           else {
             binding.slot?.release();
@@ -637,7 +596,7 @@ export async function createController(options: ControllerOptions) {
         }
         // The active write can commit even if its response is lost. Cancellation here
         // must leave the exact worker for a retry or the next controller.
-        binding.phase = "active";
+        transition(binding, "active");
         binding.lastActivityAt = Date.now();
         const publishStartedAt = performance.now();
         await persist(binding);
@@ -943,7 +902,7 @@ export async function createController(options: ControllerOptions) {
           throw Error("browser_profile_storage_unavailable");
         await recovery.recoverProfiles(request.profileId, request.executionId);
         if (ownership && !hostStorage) {
-          await closeRetiredVolume(request.profileId);
+          await profileLeases.closeRetired(request.profileId);
           if (!ownership.owns(id)) throw Error("browser_controller_fenced");
         }
         signal.throwIfAborted();
@@ -982,8 +941,7 @@ export async function createController(options: ControllerOptions) {
           revision: 0,
         };
         bindStorage(binding);
-        if (request.profileId && !ownership)
-          profileLeases.set(request.profileId, binding);
+        if (request.profileId && !ownership) profileLeases.reserve(binding);
         bindings.set(id, binding);
         createdBinding = true;
       }
@@ -995,7 +953,7 @@ export async function createController(options: ControllerOptions) {
         if (bindings.get(id) !== binding) throw Error("browser_controller_fenced");
         if (binding.storageMode === "volume" && !binding.storage) bindStorage(binding);
         binding.profileAcquired = true;
-        profileLeases.set(binding.profileId, binding);
+        profileLeases.reserve(binding);
       }
       if (
         hostStorage &&
@@ -1068,8 +1026,7 @@ export async function createController(options: ControllerOptions) {
         ) {
           grants.revokeBinding(binding);
           bindings.delete(id);
-          if (profileLeases.get(binding.profileId) === binding)
-            profileLeases.delete(binding.profileId);
+          profileLeases.release(binding);
           await binding.volumeAdapter?.close().catch(() => {});
         }
         throw error;
@@ -1092,10 +1049,10 @@ export async function createController(options: ControllerOptions) {
         options.backend.list
       ) {
         const worker = await recovery.refreshRecoveredWorker(binding, signal);
-        if (!worker) confirmTerminatedWorker(binding);
+        if (!worker) confirmStop(binding, { kind: "exited" });
       }
       if (binding.worker?.stopped || binding.worker?.infrastructureOnly)
-        confirmTerminatedWorker(binding);
+        confirmStop(binding, { kind: "exited" });
       if (
         binding.recoveryError === "browser_profile_finalization_lost" &&
         !binding.stopConfirmed &&
@@ -1128,7 +1085,7 @@ export async function createController(options: ControllerOptions) {
       }
       if (request.ifIdle && binding.worker && !binding.stopConfirmed) {
         try {
-          binding.finalResult = await binding.worker.runtime.request(
+          const result = await binding.worker.runtime.request(
             {
               op: "finalize",
               executionId: id,
@@ -1137,8 +1094,7 @@ export async function createController(options: ControllerOptions) {
             },
             { signal },
           );
-          binding.finalResult = finalizationResult(binding, binding.finalResult);
-          binding.stopConfirmed = true;
+          confirmStop(binding, { kind: "reply", result });
         } catch (error) {
           if (
             !["browser_worker_not_idle", "browser_session_lost"].includes(
@@ -1146,7 +1102,7 @@ export async function createController(options: ControllerOptions) {
             )
           ) {
             revokeExecution(binding);
-            binding.phase = "finalizing";
+            transition(binding, "finalizing");
             binding.reclaimReason ??= "host-finish";
             await persist(binding).catch(() => {});
           }
@@ -1155,7 +1111,7 @@ export async function createController(options: ControllerOptions) {
       }
       binding.reclaimReason ??= "host-finish";
       revokeExecution(binding);
-      if (!blockedRetry) binding.phase = "finalizing";
+      if (!blockedRetry) transition(binding, "finalizing");
       await binding.starting?.catch(() => {});
       if (binding.cleanupUnconfirmed) {
         if (!binding.worker) {
@@ -1182,16 +1138,16 @@ export async function createController(options: ControllerOptions) {
       }
       if (!blockedRetry) await persist(binding);
       let finalizationError: Error | undefined;
-      let result = binding.finalResult ?? { used: false, stopped: true };
       if (binding.worker) {
         if (!binding.stopConfirmed) {
           if (binding.storage && !binding.storageConnection)
             await attachWorkerStorage(binding, signal);
           try {
-            result = await binding.worker.runtime.request(
+            const result = await binding.worker.runtime.request(
               { op: "finalize", executionId: id },
               { signal },
             );
+            confirmStop(binding, { kind: "reply", result });
           } catch (error) {
             if (
               binding.profileId ||
@@ -1208,30 +1164,22 @@ export async function createController(options: ControllerOptions) {
               throw new WorkerCleanupFailure(error, cleanup);
             }
             binding.worker = undefined;
-            result = { used: true, stopped: true, graceful: false };
+            confirmStop(binding, { kind: "temporary-removed" });
             finalizationError = Error("browser_worker_finalization_failed");
           }
-          result = finalizationResult(binding, result);
-          binding.stopConfirmed = true;
-          binding.finalResult = result;
-        }
-        binding.phase = "cleanup-pending";
+        } else transition(binding, "cleanup-pending");
         await persist(binding);
         if (binding.worker) {
           await recovery.removeWorker(binding.worker, signal);
         }
       }
-      binding.phase = "finished";
+      transition(binding, "finished");
       await persist(binding);
       if (ownership) await ownership.complete(id);
       binding.storageDisconnect?.();
       binding.storageConnection?.close();
       await binding.volumeAdapter?.close();
-      if (
-        binding.profileId &&
-        profileLeases.get(binding.profileId)?.incarnation === binding.incarnation
-      )
-        profileLeases.delete(binding.profileId);
+      profileLeases.finish(binding);
       event(binding, "removed", {
         reason: binding.reclaimReason,
         ...(binding.recoveryError === "browser_profile_finalization_lost"
@@ -1243,7 +1191,7 @@ export async function createController(options: ControllerOptions) {
       bindings.delete(id);
       rememberFinished(id);
       if (finalizationError) throw finalizationError;
-      return result;
+      return binding.finalResult ?? { used: false, stopped: true };
     }
     if (
       !binding ||
@@ -1263,16 +1211,7 @@ export async function createController(options: ControllerOptions) {
     }
     if (request.op === "access_create" || request.op === "access_create_cdp") {
       const viewerRequested = request.op === "access_create";
-      const durationMs = request.durationMs === undefined ? 600000 : request.durationMs;
-      if (
-        !Number.isInteger(durationMs) ||
-        durationMs < 1 ||
-        durationMs > 1800000 ||
-        (request.control !== undefined && typeof request.control !== "boolean") ||
-        (request.resize !== undefined && typeof request.resize !== "boolean") ||
-        (request.actorId !== undefined && !validViewerActor(request.actorId))
-      )
-        throw Error("browser_access_request_invalid");
+      const { durationMs, control, resize, actorId } = parseAccessRequest(request);
       if (binding.worker && binding.generation) await checkGeneration(binding, signal);
       if (viewerRequested && binding.viewerReleasePending)
         await finishViewerRelease(binding, signal);
@@ -1289,14 +1228,7 @@ export async function createController(options: ControllerOptions) {
         requireLiveAccess(binding, agent);
         return cdp;
       }
-      const viewer = issue(
-        binding,
-        "view",
-        durationMs,
-        request.control === true,
-        request.resize === true,
-        request.actorId,
-      );
+      const viewer = issue(binding, "view", durationMs, control, resize, actorId);
       binding.viewerRevision = randomUUID();
       await persist(binding);
       requireLiveAccess(binding, agent);
@@ -1526,7 +1458,7 @@ export async function createController(options: ControllerOptions) {
     for (const worker of workers) recovery.closeWorkerChannel(worker);
     await Promise.allSettled([
       ...[...bindings.values()].map((binding) => binding.volumeAdapter?.close()),
-      ...[...retiredVolumes.keys()].map(closeRetiredVolume),
+      ...[...profileLeases.retiredIds()].map(profileLeases.closeRetired),
     ]);
     throw error;
   }
@@ -1637,7 +1569,7 @@ export async function createController(options: ControllerOptions) {
       await recovery.recoverProfiles();
       return options.profileStore.expire(
         signal,
-        (profileId) => profileLeases.has(profileId),
+        profileLeases.has,
         ownership?.withUnleasedProfile,
       );
     },
@@ -1721,9 +1653,9 @@ export async function createController(options: ControllerOptions) {
             await ownership.close();
           }
         }
-        for (const profileId of retiredVolumes.keys()) {
+        for (const profileId of profileLeases.retiredIds()) {
           try {
-            await closeRetiredVolume(profileId);
+            await profileLeases.closeRetired(profileId);
           } catch (error) {
             failure ??= error;
           }

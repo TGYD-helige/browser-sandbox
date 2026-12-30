@@ -856,6 +856,57 @@ test("finalization cancels storage attachment during creation", {
   assert.equal(removed, 1);
 });
 
+test("managed session counts bytes before decoding split UTF-8", async (t) => {
+  const f = await fixture(t, {
+    authorizeAccess(_id, req) {
+      // Split on the server so TCP coalescing cannot mask the boundary.
+      req[Symbol.asyncIterator] = async function* () {
+        for await (const chunk of this.iterator()) {
+          const offset = chunk.indexOf(0xe4);
+          if (offset < 0) yield chunk;
+          else {
+            yield chunk.subarray(0, offset + 1);
+            yield chunk.subarray(offset + 1);
+          }
+        }
+      };
+    },
+  });
+  const json = JSON.stringify({ action: "status", extra: "中" });
+  const body = json + " ".repeat(8192 - Buffer.byteLength(json));
+  const res = await fetch(f.wsEndpoint.replace("ws:", "http:") + "/session", {
+    method: "POST",
+    body,
+  });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).state, "unused");
+});
+
+test("revoking a grant interrupts an unfinished session POST", {
+  timeout: 5000,
+}, async (t) => {
+  const reading = barrier();
+  const f = await fixture(t, {
+    authorizeAccess(_id, req) {
+      req.once("data", () => reading.resolve());
+    },
+  });
+  const url = new URL(f.wsEndpoint);
+  const socket = connect(Number(url.port), "127.0.0.1");
+  try {
+    const closed = once(socket, "close");
+    await once(socket, "connect");
+    socket.write(
+      `POST ${url.pathname}/session HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\n\r\n{`,
+    );
+    await reading.promise;
+    await f.controller.command({ op: "access_revoke", executionId: f.executionId });
+    await closed;
+  } finally {
+    socket.destroy();
+  }
+});
+
 for (const op of ["access_revoke", "finalize"]) {
   for (const route of ["HTTP", "CDP"]) {
     test(`${op} during ${route} worker creation wait returns 403`, async (t) => {

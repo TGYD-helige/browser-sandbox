@@ -1,6 +1,7 @@
-import { validWorkerViewerToken } from "./access-server.js";
+import { validWorkerViewerToken } from "./access-protocol.js";
 import type { AutomationCoordinator } from "./automation-control.js";
 import { mapBounded } from "./concurrency.js";
+import { confirmStop, transition } from "./controller-lifecycle.js";
 import {
   type ExecutionBinding,
   errorCode,
@@ -10,12 +11,12 @@ import {
   validWorkerProtocol,
 } from "./controller-persistence.js";
 import { WorkerCleanupFailure } from "./lifecycle-errors.js";
-import { validProfileId } from "./local-profiles.js";
 import type {
   ExecutionOwnership,
   ManagedBackend,
   ManagedWorker,
 } from "./managed-backend.js";
+import type { createProfileLeases } from "./profile-leases.js";
 import type { ExecutionRecord, ProfileStore } from "./storage.js";
 import type { createWorkerAdmission } from "./worker-admission.js";
 import {
@@ -32,8 +33,7 @@ export interface ControllerRecoveryDeps {
   profileStore?: ProfileStore;
   bindings: Map<string, ExecutionBinding>;
   finished: Set<string>;
-  profileLeases: Map<string, { executionId: string; incarnation: string }>;
-  retiredVolumes: Map<string, NonNullable<ExecutionBinding["volumeAdapter"]>>;
+  profileLeases: ReturnType<typeof createProfileLeases>;
   admission: ReturnType<typeof createWorkerAdmission>;
   idleRegistrationMs: number;
   reconciliationMs: number;
@@ -41,7 +41,6 @@ export interface ControllerRecoveryDeps {
   expired(binding: ExecutionBinding): boolean;
   supportedProtocol(protocol: unknown): boolean;
   rememberFinished(id: string): void;
-  closeRetiredVolume(profileId: string): Promise<void> | undefined;
   serializeExecution<T>(id: string, work: () => Promise<T>): Promise<T>;
   persist(
     binding: ExecutionBinding,
@@ -57,7 +56,6 @@ export interface ControllerRecoveryDeps {
     actorId?: string,
     restored?: { token: string; expiresAt?: number },
   ): unknown;
-  confirmTerminatedWorker(binding: ExecutionBinding): void;
   automationCallbacks(binding: ExecutionBinding): AutomationCoordinator;
   bindStorage(binding: ExecutionBinding): void;
   attachWorkerStorage(binding: ExecutionBinding, signal?: AbortSignal): Promise<void>;
@@ -86,7 +84,6 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
     bindings,
     finished,
     profileLeases,
-    retiredVolumes,
     admission,
     idleRegistrationMs,
     reconciliationMs,
@@ -94,12 +91,10 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
     expired,
     supportedProtocol,
     rememberFinished,
-    closeRetiredVolume,
     serializeExecution,
     persist,
     revokeExecution,
     issue,
-    confirmTerminatedWorker,
     automationCallbacks,
     bindStorage,
     attachWorkerStorage,
@@ -251,21 +246,9 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
 
   let recoveredProfiles = false;
   let recovering: Promise<ManagedWorker[]> | undefined;
-  const localLease = (lease: { executionId: string; incarnation: string }) => {
-    const binding = bindings.get(lease.executionId);
-    return (
-      binding?.incarnation === lease.incarnation &&
-      (!binding.recovered || binding.phase === "registered")
-    );
-  };
-
   const recoverProfiles = async (profileId?: string, owningExecutionId?: string) => {
     if (ownership) return;
-    const leases = profileId
-      ? [profileLeases.get(profileId)].filter(Boolean)
-      : [...profileLeases.values()];
-    if (recoveredProfiles && !leases.some((lease) => !localLease(lease)))
-      return Promise.resolve();
+    if (recoveredProfiles && !profileLeases.needsDiscovery(profileId)) return;
     if (!backend.list) throw Error("browser_profile_leases_unavailable");
     // Share discovery, while finalization stays in each execution's own operation.
     const workers = await (recovering ??= backend
@@ -273,54 +256,24 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       .finally(() => {
         recovering = undefined;
       }));
-    const recovered = new Map<string, ManagedWorker>();
-    for (const worker of workers) {
-      if (
-        !worker.profileId ||
-        worker.infrastructureOnly ||
-        finished.has(worker.executionId)
-      )
-        continue;
-      if (!validProfileId(worker.profileId) || recovered.has(worker.profileId))
-        throw Error("browser_profile_lease_recovery_failed");
-      recovered.set(worker.profileId, worker);
-    }
-    for (const [id, worker] of recovered) {
-      const lease = profileLeases.get(id);
-      if (lease && localLease(lease) && lease.incarnation !== worker.incarnation)
-        throw Error("browser_profile_lease_recovery_failed");
-    }
-    for (const [id, lease] of profileLeases) {
-      if (profileId && id !== profileId) continue;
-      const binding = bindings.get(lease.executionId);
-      if (!localLease(lease) && binding?.recovered && !recovered.has(id)) {
-        const remainder = workers.find(
-          (worker) =>
-            worker.infrastructureOnly &&
-            worker.executionId === binding.executionId &&
-            worker.incarnation === binding.incarnation,
-        );
-        const finish = { op: "finalize", executionId: binding.executionId };
-        const cleanup = async () => {
-          const current = bindings.get(binding.executionId);
-          if (current !== binding) return;
-          adoptRecoveredWorker(binding, remainder);
-          confirmTerminatedWorker(binding);
-          binding.phase = "cleanup-pending";
-          await dispatch(finish);
-        };
-        if (binding.executionId === owningExecutionId) await cleanup();
-        else await serializeExecution(binding.executionId, cleanup);
-      }
-    }
-    // Only a successful authoritative read can release recovered occupancy.
-    for (const [id, lease] of profileLeases)
-      if ((!profileId || id === profileId) && !localLease(lease))
-        profileLeases.delete(id);
-    for (const [id, worker] of recovered) {
-      const lease = profileLeases.get(id);
-      if (!lease) profileLeases.set(id, worker);
-    }
+    await profileLeases.reconcile(workers, finished, profileId, async (binding) => {
+      const remainder = workers.find(
+        (worker) =>
+          worker.infrastructureOnly &&
+          worker.executionId === binding.executionId &&
+          worker.incarnation === binding.incarnation,
+      );
+      const finish = { op: "finalize", executionId: binding.executionId };
+      const cleanup = async () => {
+        const current = bindings.get(binding.executionId);
+        if (current !== binding) return;
+        adoptRecoveredWorker(binding, remainder);
+        confirmStop(binding, { kind: "exited" });
+        await dispatch(finish);
+      };
+      if (binding.executionId === owningExecutionId) await cleanup();
+      else await serializeExecution(binding.executionId, cleanup);
+    });
     recoveredProfiles = true;
   };
 
@@ -347,14 +300,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
     closeWorkerChannel(binding.worker);
     binding.slot?.release();
     bindings.delete(id);
-    if (profileLeases.get(binding.profileId) === binding)
-      profileLeases.delete(binding.profileId);
-    if (binding.volumeAdapter) {
-      retiredVolumes.set(binding.profileId, binding.volumeAdapter);
-      const cleanup = closeRetiredVolume(binding.profileId);
-      cleanup?.catch(() => {});
-      return cleanup;
-    }
+    return profileLeases.retire(binding);
   }
 
   async function restoreRecord(
@@ -420,9 +366,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
     if (worker?.infrastructureOnly && data.cleanupUnconfirmed) {
       // Creation never published an endpoint; discovery proves only its network remains.
       binding.infrastructureOnly = true;
-      binding.stopConfirmed = true;
-      binding.finalResult = { stopped: true, used: false };
-      binding.phase = "cleanup-pending";
+      confirmStop(binding, { kind: "exited" });
       binding.revoked = true;
     }
     bindings.set(id, binding);
@@ -432,12 +376,10 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       binding.profileAcquired !== false
     ) {
       try {
-        if (profileLeases.has(binding.profileId))
-          throw Error("browser_profile_lease_recovery_failed");
-        profileLeases.set(binding.profileId, binding);
+        profileLeases.reserve(binding);
         if (ownership) await ownership.acquireProfile(id, binding.profileId);
         if (binding.storageMode === "volume")
-          await closeRetiredVolume(binding.profileId);
+          await profileLeases.closeRetired(binding.profileId);
         if (binding.revoked) return;
         bindStorage(binding);
       } catch (error) {
@@ -459,12 +401,11 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
           (!supportedProtocol(binding.workerProtocol) ||
             binding.recoveryError === "browser_worker_protocol_unsupported")
         ) {
-          binding.phase = "recovery-required";
+          transition(binding, "recovery-required");
           binding.recoveryError = binding.statusError =
             "browser_worker_protocol_unsupported";
         } else {
-          confirmTerminatedWorker(binding);
-          binding.phase = "cleanup-pending";
+          confirmStop(binding, { kind: "exited" });
         }
         return;
       }
@@ -540,14 +481,20 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       } catch (error) {
         binding.revoked = true;
         const code = errorCode(error);
-        if (code === "browser_worker_protocol_unsupported") {
-          binding.phase =
+        if (binding.stopConfirmed) {
+          // A failed fence must not undo the durable stop or request another save.
+          transition(binding, "cleanup-pending");
+          if (ownership) binding.fencePending = true;
+        } else if (code === "browser_worker_protocol_unsupported") {
+          transition(
+            binding,
             data.phase === "recovery-blocked"
               ? "recovery-blocked"
-              : "recovery-required";
+              : "recovery-required",
+          );
           binding.recoveryError = code;
         } else if (["finalizing", "recovery-blocked"].includes(data.phase)) {
-          binding.phase = data.phase;
+          transition(binding, data.phase);
           if (ownership) binding.fencePending = true;
           if (code === "browser_worker_lost") binding.workerDisappearing = true;
           if (data.phase === "finalizing") {
@@ -557,7 +504,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                 : code;
           }
         } else {
-          binding.phase = "recovery-required";
+          transition(binding, "recovery-required");
           if (ownership) binding.fencePending = true;
           binding.recoveryError = code;
         }
@@ -565,15 +512,15 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       }
     } else if (data.phase !== "registered") {
       binding.revoked = true;
-      if (
+      if (binding.stopConfirmed) transition(binding, "cleanup-pending");
+      else if (
         data.phase === "recovery-blocked" &&
         !binding.cleanupUnconfirmed &&
         binding.recoveryError !== "browser_worker_protocol_unsupported"
       ) {
-        confirmTerminatedWorker(binding);
-        binding.phase = "cleanup-pending";
+        confirmStop(binding, { kind: "exited" });
       } else if (data.phase !== "recovery-blocked" || binding.cleanupUnconfirmed) {
-        binding.phase = "recovery-required";
+        transition(binding, "recovery-required");
       }
     }
     if (
@@ -609,14 +556,8 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
     if (!binding.profileId || binding.infrastructureOnly) return;
     const needsLease = Boolean(ownership && binding.profileAcquired === false);
     const needsVolume = binding.storageMode === "volume" && !binding.storage;
-    const needsLocalLease = profileLeases.get(binding.profileId) !== binding;
-    if (!needsLease && !needsVolume && !needsLocalLease) return;
-    if (
-      profileLeases.has(binding.profileId) &&
-      profileLeases.get(binding.profileId) !== binding
-    )
-      throw Error("browser_profile_lease_recovery_failed");
-    profileLeases.set(binding.profileId, binding);
+    if (!needsLease && !needsVolume && profileLeases.owns(binding)) return;
+    profileLeases.reserve(binding);
     try {
       if (needsLease) {
         // Persist the binding first so Kubernetes ownership can verify a non-finished record with profileId.
@@ -626,16 +567,12 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
         binding.profileAcquired = true;
       }
       if (needsVolume) {
-        await closeRetiredVolume(binding.profileId);
+        await profileLeases.closeRetired(binding.profileId);
         if (bindings.get(binding.executionId) !== binding) return;
         bindStorage(binding);
       }
     } catch (error) {
-      if (
-        binding.profileAcquired === false &&
-        profileLeases.get(binding.profileId) === binding
-      )
-        profileLeases.delete(binding.profileId);
+      if (binding.profileAcquired === false) profileLeases.release(binding);
       throw error;
     }
   }
@@ -658,11 +595,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       slot: admission.restore(),
       registeredAt: Date.now(),
       lastActivityAt: Date.now(),
-      phase: worker.infrastructureOnly ? "cleanup-pending" : "recovery-required",
-      stopConfirmed: worker.infrastructureOnly ? true : undefined,
-      finalResult: worker.infrastructureOnly
-        ? { stopped: true, used: false }
-        : undefined,
+      phase: "recovery-required",
       reclaimReason: "orphan",
       fencePending:
         ownership && !worker.infrastructureOnly && !worker.stopped ? true : undefined,
@@ -672,6 +605,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       life: new AbortController(),
       revoked: true,
     };
+    if (worker.infrastructureOnly) confirmStop(binding, { kind: "exited" });
     bindings.set(binding.executionId, binding);
     if (binding.profileId && !binding.infrastructureOnly) {
       if (profileLeases.has(binding.profileId))
@@ -707,7 +641,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
       if (!supportedProtocol(status.protocol))
         throw Error("browser_worker_protocol_unsupported");
       binding.protocolUnverified = false;
-      binding.phase = "finalizing";
+      transition(binding, "finalizing");
     } catch (error) {
       binding.recoveryError = errorCode(error);
     }
@@ -915,9 +849,10 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                     if (!backend.list || (!retryableBlocked && !discoveryOnlyBlocked))
                       return;
                   } else {
-                    binding.phase = binding.stopConfirmed
-                      ? "cleanup-pending"
-                      : "recovery-required";
+                    transition(
+                      binding,
+                      binding.stopConfirmed ? "cleanup-pending" : "recovery-required",
+                    );
                   }
                 }
                 if (
@@ -926,7 +861,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                   !binding.stopConfirmed
                 ) {
                   // Preserve the durable descriptor and grants so a compatible controller can roll back.
-                  binding.phase = "recovery-blocked";
+                  transition(binding, "recovery-blocked");
                   event(binding, "recovery-blocked", { error: binding.recoveryError });
                   return;
                 }
@@ -951,17 +886,13 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                       candidate.incarnation === binding.incarnation,
                   );
                   if (
-                    (worker?.stopped || worker?.infrastructureOnly) &&
-                    !binding.stopConfirmed &&
-                    binding.recoveryError !== "browser_worker_protocol_unsupported"
+                    !worker ||
+                    ((worker.stopped || worker.infrastructureOnly) &&
+                      !binding.stopConfirmed &&
+                      binding.recoveryError !== "browser_worker_protocol_unsupported")
                   ) {
                     adoptRecoveredWorker(binding, worker);
-                    confirmTerminatedWorker(binding);
-                    binding.phase = "cleanup-pending";
-                  } else if (!worker) {
-                    adoptRecoveredWorker(binding, undefined);
-                    confirmTerminatedWorker(binding);
-                    binding.phase = "cleanup-pending";
+                    confirmStop(binding, { kind: "exited" });
                   } else if (
                     binding.recoveryError === "browser_worker_protocol_unsupported" &&
                     !binding.stopConfirmed
@@ -1021,7 +952,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                         try {
                           if (ownership) {
                             // A successor must see the cleanup decision before Pod deletion.
-                            binding.phase = "finalizing";
+                            transition(binding, "finalizing");
                             await persist(binding);
                           }
                           await removeWorker(currentWorker, AbortSignal.timeout(30000));
@@ -1030,14 +961,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                         }
                         binding.worker = undefined;
                         binding.starting = undefined;
-                        binding.cleanupUnconfirmed = false;
-                        binding.stopConfirmed = true;
-                        binding.finalResult = {
-                          stopped: true,
-                          used: true,
-                          graceful: false,
-                        };
-                        binding.phase = "cleanup-pending";
+                        confirmStop(binding, { kind: "temporary-removed" });
                         await dispatch({
                           op: "finalize",
                           executionId: binding.executionId,
@@ -1112,7 +1036,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                 !binding.stopConfirmed &&
                 binding.statusError === "browser_worker_protocol_unsupported"
               ) {
-                binding.phase = "recovery-blocked";
+                transition(binding, "recovery-blocked");
                 binding.recoveryError = binding.statusError;
                 event(binding, "recovery-blocked", { error: binding.recoveryError });
               } else if (
@@ -1130,7 +1054,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                   binding.phase !== "recovery-blocked" ||
                   previousRecoveryError !== recoveryCode ||
                   binding.recoveryPersistPending === true;
-                binding.phase = "recovery-blocked";
+                transition(binding, "recovery-blocked");
                 binding.recoveryError = recoveryCode;
                 binding.recoveryRetryAt = binding.checkedAt + relistMs;
                 if (stateChanged && !failedPendingPersist) {

@@ -1,7 +1,13 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import {
+  checkViewerRevision,
+  parseAccessRequest,
+  validWorkerViewerToken,
+  viewerIdentity,
+} from "./access-protocol.js";
 import { type AutomationCoordinator, waitForControl } from "./automation-control.js";
 import { attachCdpProxy } from "./cdp-proxy.js";
 import { createHttpHandler } from "./http-routes.js";
@@ -41,37 +47,6 @@ interface Grant {
   cleanup(): void;
   browserEnded(): void;
 }
-export function validViewerActor(actorId: unknown): boolean {
-  return (
-    typeof actorId === "string" &&
-    actorId.length >= 1 &&
-    actorId.length <= 128 &&
-    !/[^!-~]/.test(actorId)
-  );
-}
-
-export function validWorkerViewerToken(token: unknown): boolean {
-  return typeof token === "string" && token.length === 64 && /^[a-f0-9]+$/.test(token);
-}
-
-export function checkViewerRevision(expected: unknown, current: string | undefined) {
-  if (!validViewerRevision(expected)) throw Error("browser_access_request_invalid");
-  if (expected !== current) throw Error("browser_viewer_revision_changed");
-}
-
-export function validViewerRevision(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)
-  );
-}
-
-export function viewerIdentity(token: string, actorId?: string): string {
-  return createHash("sha256")
-    .update(actorId === undefined ? `grant:${token}` : `actor:${actorId}`)
-    .digest("hex");
-}
-
 const errorCode = (error: any) =>
   /^browser_[a-z_]+$/.test(error?.message)
     ? error.message
@@ -998,27 +973,17 @@ export async function createAccessServer({
         const viewerRequested = request.op === "access_create";
         if (viewerRequested && releasingViewers.has(entry))
           throw Error("browser_control_busy");
-        const durationMs =
-          request.durationMs === undefined ? 600_000 : request.durationMs;
-        if (
-          !Number.isInteger(durationMs) ||
-          durationMs < 1 ||
-          durationMs > 1_800_000 ||
-          (request.control !== undefined && typeof request.control !== "boolean") ||
-          (request.resize !== undefined && typeof request.resize !== "boolean") ||
-          (request.actorId !== undefined && !validViewerActor(request.actorId))
-        )
-          throw Error("browser_access_request_invalid");
+        const { durationMs, control, resize, actorId } = parseAccessRequest(request);
         const viewport = viewportOwners.get(entry);
         if (
           viewerRequested &&
-          request.resize &&
+          resize &&
           viewport &&
           !(
-            request.control === true &&
-            request.actorId !== undefined &&
+            control &&
+            actorId !== undefined &&
             viewport.control &&
-            viewport.actorId === viewerIdentity("", request.actorId)
+            viewport.actorId === viewerIdentity("", actorId)
           )
         )
           throw Error("browser_viewport_busy");
@@ -1032,14 +997,7 @@ export async function createAccessServer({
           expiresAt,
         };
         if (!viewerRequested) return cdp;
-        const viewer = issue(
-          entry,
-          "view",
-          request.control === true,
-          expiresAt,
-          request.resize === true,
-          request.actorId,
-        );
+        const viewer = issue(entry, "view", control, expiresAt, resize, actorId);
         if (viewer.resize && !viewport) viewportOwners.set(entry, viewer);
         const viewerRevision = randomUUID();
         viewerRevisions.set(entry, viewerRevision);

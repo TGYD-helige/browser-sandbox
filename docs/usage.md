@@ -197,6 +197,8 @@ Run `VERIFY_EXTENSIONS=1 bash .github/scripts/verify-image.sh browser-sandbox:lo
 
 A live session keeps the original pages and their running JavaScript. A persistent Profile keeps login and site data across browser processes. Use session retention when waiting for a QR scan, MFA, or another agent; use a Profile when the browser may restart.
 
+To call the session endpoint directly, change the issued CDP URL scheme from `ws` to `http` or from `wss` to `https` and append `/session` to its path. Use GET for status or POST a JSON object. The request body limit is 8,192 bytes, counted before UTF-8 decoding. Oversized request bodies return HTTP 413 and malformed JSON returns HTTP 400.
+
 The execution process can call the session endpoint using its own CDP capability and Linux UID. It does not need the host control socket. The SDK exports `sessionRequest`, and the package installs the `browser-session` command, which reads `BROWSER_WS_ENDPOINT`:
 
 ```sh
