@@ -6,9 +6,12 @@ import {
 } from "./lifecycle-errors.js";
 
 /** Prove the target can run a sandboxed renderer before admitting executions. */
-export async function verifyTarget(gateway, WebSocket) {
+export async function verifyTarget(
+  gateway: { command(request: { op: string; executionId: string }): Promise<any> },
+  WebSocket: typeof import("ws").default,
+) {
   const executionId = randomUUID();
-  let socket: any;
+  let socket: import("ws").default | undefined;
   const started = performance.now();
   let rendererReady: number;
   try {
@@ -16,7 +19,7 @@ export async function verifyTarget(gateway, WebSocket) {
       op: "register",
       executionId,
     });
-    socket = new WebSocket(wsEndpoint);
+    const connection = (socket = new WebSocket(wsEndpoint));
     const pending = new Map();
     let id = 0;
     socket.on("message", (data) => {
@@ -41,24 +44,24 @@ export async function verifyTarget(gateway, WebSocket) {
       pending.clear();
     });
     await new Promise<void>((resolve, reject) => {
-      socket.once("open", resolve);
-      socket.once("error", reject);
+      connection.once("open", resolve);
+      connection.once("error", reject);
     });
-    const call = (method, params = {}, sessionId = undefined) =>
+    const call = (method: string, params = {}, sessionId?: string) =>
       new Promise<any>((resolve, reject) => {
         const key = ++id,
           timer = setTimeout(() => reject(Error("browser_probe_timeout")), 30000);
         pending.set(key, {
-          resolve: (value) => {
+          resolve: (value: unknown) => {
             clearTimeout(timer);
             resolve(value);
           },
-          reject: (error) => {
+          reject: (error: unknown) => {
             clearTimeout(timer);
             reject(error);
           },
         });
-        socket.send(
+        connection.send(
           JSON.stringify({
             id: key,
             method,

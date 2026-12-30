@@ -2,12 +2,13 @@
 
 Docker and default Kubernetes mode use one controller per installation. Kubernetes can use [shared-state active-active controllers](./kubernetes.md#active-active-controllers); the private-journal instructions below apply to single-controller mode. Keep its private `/controller-data` volume across container replacement and keep `BROWSER_INSTALLATION` stable. The Helm chart creates a retained ReadWriteOnce PVC by default, uses `Recreate`, and mounts the volume only into the controller. `controllerData.existingClaim` selects an existing volume. The execution journal lives under `/controller-data/executions`. The optional Profile store retains its separate volume at `/var/lib/browser-sandbox/profiles`, configured through `profileStore.existingClaim`. Journal-volume access includes execution capabilities; Profile-volume access includes archive encryption metadata.
 
-In private-journal mode, do not run multiple controllers against the same installation or journal: a shared volume does not provide ownership arbitration or fencing. Kubernetes shared-state mode is the supported exception; it uses Leases and Secrets instead of sharing a writable journal volume. Its ownership adapter renews leases from construction through migration, recovery and graceful cleanup, then conditionally releases them. Managed endpoints remain internal-only while authentication is deferred.
+In private-journal mode, do not run multiple controllers against the same installation or journal: a shared volume does not provide ownership arbitration or fencing. Kubernetes shared-state mode is the supported exception; it uses Leases and Secrets instead of sharing a writable journal volume. Its ownership adapter renews leases from construction through migration, recovery and graceful cleanup, then conditionally releases them. Keep managed endpoints internal. New workers require a per-incarnation credential for controller requests. The backend retrieves it from the private container or Pod configuration during recovery. Restrict access to those resources and their diagnostics. Drain authenticated workers before reverting to a controller that cannot supply their credentials.
 
 ## Configuration
 
 | Controller environment | Helm value | Default | Meaning |
 |---|---|---|---|
+| `BROWSER_CONTROLLER_METADATA` | `controller.metadata` | `json` | Use `sqlite` for a new single-controller installation with private storage. Shared Kubernetes ownership requires the default setting. |
 | `BROWSER_CONTROLLER_STATE` | Fixed mount path | `/controller-data/executions` | Private durable execution records |
 | `BROWSER_MAX_WORKERS` | `capacity.maxWorkers` | `8` | Maximum live or incompletely cleaned worker allocations |
 | `BROWSER_MAX_PENDING` | `capacity.maxPending` | `2` | Maximum concurrent worker creations |
@@ -15,6 +16,10 @@ In private-journal mode, do not run multiple controllers against the same instal
 | `BROWSER_WORKER_CREATION_TIMEOUT` | `capacity.creationTimeoutMs` | `90000` | End-to-end creation budget, including queue, scheduling, image pull and readiness |
 | `BROWSER_MAX_EXECUTION_MS` | `capacity.maxExecutionMs` | `3600000` | Maximum registration lifetime before normal finalization |
 | `BROWSER_IDLE_REGISTRATION_MS` | `capacity.idleRegistrationMs` | `900000` | Inactivity before an allocated worker becomes eligible for idle finalization |
+
+Select the metadata format before creating the installation. SQLite uses `executions.sqlite` in the journal directory and a separate database on the optional Profile volume. Use local locking-capable storage with WAL support. A format mismatch stops startup. There is no in-place conversion. Keep existing JSON volumes on the default setting. Stop the controller and back up the complete directories together before moving an installation.
+
+Backend adapters can return a passive worker descriptor with `connect()` and `closeChannel()`. Use `connectWorker(worker)` to obtain the channel. It also accepts adapters with an existing `runtime`. Closing a discovered worker channel never requires opening one.
 
 At maximum lifetime, the controller closes active grants and rejects new access and worker allocation even before the next reconciliation pass. Reconciliation finalizes expired executions through the normal save path. Checks for separate executions can run concurrently.
 
@@ -50,7 +55,7 @@ Docker has no equivalent independently enforced maximum container lifetime in th
 
 ## Worker upgrades
 
-The controller-to-worker protocol is `browser-sandbox.worker/v1`, independently of image version. A new controller can serve existing workers that report this protocol and retain the recorded generation. An incompatible worker is rejected with `browser_worker_protocol_unsupported` and retained for an explicit compatible-controller drain; it is not deleted or replaced as part of an upgrade. Drain persistent workers through their normal save path before an incompatible protocol change. Do not roll back a controller to a version that cannot read the journal's `browser-sandbox.execution/v1` format.
+The current controller-to-worker protocol is `browser-sandbox.worker/v2`. Controllers with private journals can also recover existing `browser-sandbox.worker/v1` workers. Shared-state controllers require v2. An incompatible worker is rejected with `browser_worker_protocol_unsupported` and retained for an explicit compatible-controller drain; it is not deleted or replaced as part of an upgrade. Drain persistent workers through their normal save path before an incompatible protocol change. Do not roll back a controller to a version that cannot read the journal's `browser-sandbox.execution/v1` format.
 
 An older worker that omits `controlPending` stays ineligible for idle reclamation and still counts toward `capacity.maxWorkers` (`BROWSER_MAX_WORKERS`). At capacity, new worker requests can queue and time out at `capacity.creationTimeoutMs`. Reaching `capacity.maxExecutionMs` starts finalization, and the allocation frees capacity only after successful finalization and cleanup. An unconfirmed Profile save can leave the worker recovery-blocked and still counted against capacity. Finish idle workers through their normal save path before rolling out the new controller, or temporarily raise `capacity.maxWorkers` if the deployment has spare capacity.
 

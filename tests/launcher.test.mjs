@@ -155,6 +155,11 @@ function fixture(
   extensionsDir = undefined,
   workerExecutionId = undefined,
   verifyRenderer = undefined,
+  connectDownloads = async () => ({
+    call: async () => {},
+    close() {},
+    closed: Promise.resolve(),
+  }),
 ) {
   const sockets = [],
     requests = [];
@@ -189,6 +194,7 @@ function fixture(
       async after() {}
     },
     WebSocket: Socket,
+    connectDownloads,
     base: "http://localhost",
     token: "test",
     privacyArgs: [],
@@ -206,14 +212,6 @@ function fixture(
       throw Error("unexpected fallback kill");
     };
     return Object.assign(new EventEmitter(), {
-      browser: {
-        target: () => ({
-          createCDPSession: async () => ({
-            send: async () => {},
-            detach: async () => {},
-          }),
-        }),
-      },
       process: () => child,
       wsEndpoint: () => endpoint,
       async close() {
@@ -228,6 +226,7 @@ function fixture(
   const start = (signal) =>
     runtime.launch({
       executionId: "same-workspace",
+      root: extensionsDir,
       profileDir: "/workspace/browser-data",
       fingerprint: "1",
       signal,
@@ -411,10 +410,11 @@ test("launcher enables configured extensions without bypassing other Chrome defa
     await f.socketCreated;
     const options = JSON.parse(f.sockets[0].url.searchParams.get("launch"));
     assert.deepEqual(options.ignoreDefaultArgs, ["--disable-extensions"]);
-    assert(options.args.includes(`--load-extension=${join(root, "example")}`));
-    assert(
-      options.args.includes(`--disable-extensions-except=${join(root, "example")}`),
+    assert.deepEqual(
+      JSON.parse(await fs.readFile(join(root, "owner.json"), "utf8")).extensions,
+      [join(root, "example")],
     );
+    assert(!options.args.some((arg) => arg.startsWith("--load-extension")));
     assert.equal(options.headless, true);
     const starting = f.browserManager.getBrowserForRequest(f.req(0));
     const browser = f.browser();
@@ -510,7 +510,7 @@ test("a stalled extension scan does not block gateway finish or publish a late b
   }
 });
 
-test("oversized encoded extension launch options fail before opening a WebSocket", async () => {
+test("long extension paths stay out of the Browserless request", async () => {
   const root = await mkdtemp(join(tmpdir(), "browser-long-extensions-"));
   try {
     for (let i = 0; i < 32; i++) {
@@ -519,16 +519,19 @@ test("oversized encoded extension launch options fail before opening a WebSocket
       await writeFile(join(path, "manifest.json"), "{}");
     }
     const f = fixture(undefined, root);
-    await assert.rejects(
-      Promise.race([
-        f.start(new AbortController().signal),
-        delay(250).then(() => {
-          throw Error("oversized launch reached the socket");
-        }),
-      ]),
-      /browser_extensions_launch_request_too_large/,
-    );
-    assert.equal(f.sockets.length, 0);
+    const pending = f.start(new AbortController().signal);
+    await Promise.race([pending, f.socketCreated]);
+    assert(f.sockets[0].url.href.length < 4096);
+    const owner = JSON.parse(await fs.readFile(join(root, "owner.json"), "utf8"));
+    assert.equal(owner.extensions.length, 32);
+    const starting = f.browserManager.getBrowserForRequest(f.req(0));
+    const browser = f.browser();
+    f.requests[0].resolve(browser);
+    await starting;
+    f.sockets[0].emit("open");
+    const handle = await pending;
+    browser.exit();
+    await handle.close();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1120,39 +1123,47 @@ for (const clean of [true, false])
     assert.equal(disposed, 1);
   });
 
-test("download configuration stays attached until its browser generation has stopped", async () => {
-  const f = fixture();
-  let detached = 0;
+test("download configuration stays attached until its browser generation has stopped", {
+  timeout: 5000,
+}, async (t) => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  t.after(async () => {
+    for (const socket of server.clients) socket.terminate();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  await once(server, "listening");
+  let command;
+  const closed = Promise.withResolvers();
+  server.on("connection", (socket) => {
+    socket.once("close", closed.resolve);
+    socket.on("message", (data) => {
+      command = JSON.parse(String(data));
+      socket.send(JSON.stringify({ id: command.id, result: {} }));
+    });
+  });
+  const { connectCdp } = await import("../dist/cdp.js");
+  const f = fixture(undefined, undefined, undefined, undefined, connectCdp);
   const pending = f.launch({
     executionId: "download",
     profileDir: "/profile",
     fingerprint: "1",
     filesDir: "/files",
-    signal: new AbortController().signal,
+    signal: AbortSignal.timeout(4000),
   });
   const starting = f.browserManager.getBrowserForRequest(f.req(0));
-  const browser = f.browser();
-  browser.browser.target = () => ({
-    createCDPSession: async () => ({
-      async send(method, params) {
-        assert.equal(method, "Browser.setDownloadBehavior");
-        assert.equal(params.downloadPath, "/files");
-      },
-      async detach() {
-        detached++;
-      },
-    }),
-  });
+  const browser = f.browser("ws://127.0.0.1:" + server.address().port);
   f.requests[0].resolve(browser);
-  let session;
+  await starting;
+  f.sockets[0].emit("open");
+  const handle = await pending;
   try {
-    await starting;
-    f.sockets[0].emit("open");
-    session = await pending;
-    assert.equal(detached, 0, "detaching resets Chrome's download configuration");
+    assert.equal(command?.method, "Browser.setDownloadBehavior");
+    assert.equal(command.params.downloadPath, "/files");
+    assert.equal(server.clients.size, 1);
   } finally {
     browser.exit();
-    await session?.close();
+    await handle.close();
   }
-  assert.equal(detached, 1);
+  await closed.promise;
+  assert.equal(server.clients.size, 0);
 });

@@ -2507,3 +2507,21 @@ for (const managed of [false, true]) {
     await f.agent(original.cdpUrl);
   });
 }
+
+test("authenticated worker rotates viewer access in one request and retries a lost reply", {
+  timeout: 8000,
+}, async (t) => {
+  const f = await fixture(t, {}, { authenticatedWorker: true }, true);
+  const original = await f.issue();
+  await f.agent(original.cdpUrl);
+  const release = { op: "takeover_release", executionId: f.executionId };
+  f.loseNextViewerPrepareReply("before");
+  f.loseNextViewerReleaseReply();
+  await assert.rejects(f.host(release), /browser_control_disconnected/);
+  await f.restartController();
+  assert.deepEqual(await f.host(release), { state: "automation", revoked: true });
+  const next = await f.issue();
+  const view = await f.viewer(next.viewerUrl);
+  await view.wait((message) => message.type === "frame");
+  assert.equal(f.viewerPrepares(), 0);
+});

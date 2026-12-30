@@ -107,7 +107,7 @@ test("Docker discovery scopes installation and recovers exact worker/network own
   const f = await fixture(t);
   const workers = await f.backend.list(AbortSignal.timeout(5000));
   t.after(() => {
-    for (const worker of workers) worker.runtime.close();
+    for (const worker of workers) worker.closeChannel();
   });
   assert.equal(workers.length, 1);
   await f.backend.remove(workers[0], AbortSignal.timeout(5000));
@@ -128,7 +128,7 @@ test("Docker restart discovers and deletes an owned network after its container 
   const f = await fixture(t);
   const workers = await f.backend.list(AbortSignal.timeout(5000));
   t.after(() => {
-    for (const worker of workers) worker.runtime.close();
+    for (const worker of workers) worker.closeChannel();
   });
   f.network.failDelete = true;
   await assert.rejects(

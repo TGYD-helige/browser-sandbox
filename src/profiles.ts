@@ -13,6 +13,7 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { createZstdCompress, createZstdDecompress, constants as zlib } from "node:zlib";
 import { browserBinaries, resolveBrowserEngine } from "./launch-mode.js";
 import {
   clearWindowState,
@@ -26,10 +27,12 @@ import { isTransientProfilePath, validProfileTreeDepth } from "./profile-tree.js
 // Resolve the pinned archive dependency only when persistence is used.
 const require = createRequire(import.meta.url);
 // Resolve only when archiving: the existing minimal Linux isolation fixture has no archive dependency.
-const tar = () => require("tar-stream");
+const tar = (): typeof import("tar-stream") => require("tar-stream");
 export const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const MAX_PROFILE_BYTES = 512 * 1024 * 1024;
 const MAX_FILES = 100000;
+// Bound decompressed headers, extended names and padding as well as file payloads.
+const MAX_TAR_BYTES = MAX_PROFILE_BYTES + MAX_ARCHIVE_BYTES;
 const parseVersion = (value: string) =>
   /^(Google Chrome(?: for Testing)?|Chromium) (\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(value);
 const version = async (signal?: AbortSignal) => {
@@ -45,7 +48,8 @@ const version = async (signal?: AbortSignal) => {
     return value;
   } catch (error) {
     // Standalone installations may not have the image's build-time version.
-    if (error.code !== "ENOENT") throw error;
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT"))
+      throw error;
   }
   const value = await promisify(execFile)(binary.executable, ["--version"], {
     timeout: 10_000,
@@ -82,20 +86,20 @@ function restoreMode(
 }
 
 const transient = isTransientProfilePath;
-function measureArchive(limit: number) {
+function measureArchive(limit: number, digest = true) {
   let byteSize = 0;
-  const hash = createHash("sha256");
+  const hash = digest ? createHash("sha256") : undefined;
   const stream = new Transform({
     transform(chunk: Buffer, _, callback) {
       byteSize += chunk.length;
       if (byteSize > limit) return callback(Error("browser_profile_capacity_exceeded"));
-      hash.update(chunk);
+      hash?.update(chunk);
       callback(null, chunk);
     },
   });
-  return { stream, result: () => ({ byteSize, sha256: hash.digest("hex") }) };
+  return { stream, result: () => ({ byteSize, sha256: hash?.digest("hex") }) };
 }
-function safeName(name) {
+function safeName(name: string) {
   return (
     typeof name === "string" &&
     name.length < 4096 &&
@@ -106,8 +110,23 @@ function safeName(name) {
     (name === "profile" || name.startsWith("profile/") || name === "cookies.json")
   );
 }
+// Only inspect authenticated plaintext, before replacing the current Profile.
+async function isCompressed(plain: string) {
+  const file = await fs.open(plain, "r");
+  try {
+    const header = Buffer.alloc(512);
+    const { bytesRead } = await file.read(header, 0, header.length, 0);
+    if (bytesRead >= 4 && header.readUInt32LE() === 0xfd2fb528) return true;
+    if (bytesRead === 512 && header.toString("ascii", 257, 262) === "ustar")
+      return false;
+    throw Error("browser_profile_restore_failed");
+  } finally {
+    await file.close();
+  }
+}
 async function extract(
   plain: string,
+  compressed: boolean,
   root: string,
   uid: number,
   gid = uid,
@@ -124,7 +143,7 @@ async function extract(
   let bytes = 0,
     count = 0,
     cookiesExtracted = false;
-  let pending: Promise<void>;
+  let pending: Promise<void> | undefined;
   unpack.on("entry", (header, stream, next) => {
     pending = (async () => {
       signal?.throwIfAborted();
@@ -162,7 +181,15 @@ async function extract(
     })().catch((error) => unpack.destroy(error));
   });
   try {
-    await pipeline(createReadStream(plain), unpack, { signal });
+    if (compressed) {
+      await pipeline(
+        createReadStream(plain),
+        createZstdDecompress({ params: { [zlib.ZSTD_d_windowLogMax]: 23 } }),
+        measureArchive(MAX_TAR_BYTES, false).stream,
+        unpack,
+        { signal },
+      );
+    } else await pipeline(createReadStream(plain), unpack, { signal });
   } finally {
     // Drain an in-flight filesystem operation before releasing Profile ownership.
     await pending;
@@ -175,7 +202,7 @@ async function extract(
     return { cookiesExtracted };
   }
   // Keep the new Profile root private until all descendants have been processed.
-  async function own(dir) {
+  async function own(dir: string) {
     const entries = await fs.readdir(dir, { withFileTypes: true });
     await visitProfileFiles(entries, async (name) => {
       signal?.throwIfAborted();
@@ -200,16 +227,23 @@ async function pack(
   output: string,
   cipher: CipherGCM,
   measurement: Transform,
+  compression: string,
   signal?: AbortSignal,
 ) {
   const archive = tar().pack();
-  const writing = pipeline(
-    archive,
-    cipher,
-    measurement,
-    createWriteStream(output, { flags: "wx", mode: 0o600 }),
-    { signal },
-  );
+  const destination = createWriteStream(output, { flags: "wx", mode: 0o600 });
+  const writing =
+    compression === "tar"
+      ? pipeline(archive, cipher, measurement, destination, { signal })
+      : pipeline(
+          archive,
+          measureArchive(MAX_TAR_BYTES, false).stream,
+          createZstdCompress({ params: { [zlib.ZSTD_c_compressionLevel]: 1 } }),
+          cipher,
+          measurement,
+          destination,
+          { signal },
+        );
   writing.catch(() => {});
   let bytes = 0,
     count = 0;
@@ -267,7 +301,9 @@ async function pack(
     archive.finalize();
     await writing;
   } catch (error) {
-    archive.destroy(error);
+    archive.destroy(
+      error instanceof Error ? error : Error("browser_profile_archive_invalid"),
+    );
     await writing.catch(() => {});
     throw error;
   }
@@ -293,16 +329,46 @@ async function cancelBody(response: Response, signal: AbortSignal) {
   });
 }
 
+export interface ArchiveEntry {
+  profileId: string;
+  profileDir: string;
+  journalDir: string;
+  uid: number;
+  gid?: number;
+  previousSha256?: string | null;
+  profileVersion?: string;
+}
+export interface Transfer {
+  url: string;
+  key: string;
+  headers?: Record<string, string>;
+}
+export interface Seed extends Transfer {
+  schema: string;
+  browserVersion: string;
+  sha256: string;
+  byteSize: number;
+  iv: string;
+  tag: string;
+}
 /** Browser-owned archive lifecycle. Host only grants HTTP access and records the confirmed reference. */
 export function createProfileArchive({
   browserVersion = version,
   fetchImpl = fetch,
+  compression = process.env.BROWSER_PROFILE_COMPRESSION ?? "zstd",
 }: {
   browserVersion?: (signal?: AbortSignal) => Promise<string>;
+  compression?: string;
   fetchImpl?: (input: any, init?: any) => Promise<Response>;
 } = {}) {
+  if (compression !== "tar" && compression !== "zstd")
+    throw Error("browser_profile_compression_invalid");
   return {
-    async restore(entry, archive, signal) {
+    async restore(
+      entry: ArchiveEntry,
+      archive: { seed: Seed | null; error?: unknown },
+      signal?: AbortSignal,
+    ) {
       signal?.throwIfAborted();
       if (archive?.error) throw Error("browser_profile_source_unavailable");
       const seed = archive.seed,
@@ -369,12 +435,14 @@ export function createProfileArchive({
             throw Error("browser_profile_digest_mismatch");
         }
         signal?.throwIfAborted();
+        const compressed = seed ? await isCompressed(plain) : false;
         await removeTree(entry.profileDir, signal);
         await fs.rm(path.join(root, "cookies.json"), { force: true });
         let cookiesExtracted = false;
         if (seed) {
           ({ cookiesExtracted } = await extract(
             plain,
+            compressed,
             root,
             entry.uid,
             entry.gid ?? entry.uid,
@@ -399,7 +467,11 @@ export function createProfileArchive({
         await fs.rm(plain, { force: true });
       }
     },
-    async save(entry, archive, signal) {
+    async save(
+      entry: ArchiveEntry,
+      archive: { target: Transfer & { objectKey: string; keyMaterial?: unknown } },
+      signal?: AbortSignal,
+    ) {
       const target = archive?.target;
       if (!target || !/^[a-f0-9]{64}$/.test(target.key ?? ""))
         throw Error("browser_profile_source_unavailable");
@@ -415,7 +487,7 @@ export function createProfileArchive({
           cipher = createCipheriv("aes-256-gcm", Buffer.from(target.key, "hex"), iv);
         cipher.setAAD(Buffer.from(entry.profileId + "\n" + entry.profileVersion));
         const measurement = measureArchive(MAX_ARCHIVE_BYTES);
-        await pack(root, encrypted, cipher, measurement.stream, signal);
+        await pack(root, encrypted, cipher, measurement.stream, compression, signal);
         const { byteSize, sha256 } = measurement.result();
         signal?.throwIfAborted();
         const uploadSignal = AbortSignal.any([

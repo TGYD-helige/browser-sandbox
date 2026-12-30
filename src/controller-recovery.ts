@@ -16,6 +16,7 @@ import type {
   ManagedBackend,
   ManagedWorker,
 } from "./managed-backend.js";
+import { connectWorker } from "./managed-backend.js";
 import type { createProfileLeases } from "./profile-leases.js";
 import type { ExecutionRecord, ProfileStore } from "./storage.js";
 import type { createWorkerAdmission } from "./worker-admission.js";
@@ -120,7 +121,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
 
   function adoptRecoveredWorker(binding: ExecutionBinding, worker?: ManagedWorker) {
     if (worker && ownership && !worker.stopped && !worker.infrastructureOnly)
-      worker.runtime.setEpoch?.(
+      connectWorker(worker).setEpoch?.(
         ownership.epoch(binding.executionId),
         ownership.lookup(binding.executionId)?.uid,
       );
@@ -165,7 +166,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
     signal?: AbortSignal,
     releaseViewerToken?: string,
   ) => {
-    const status = await worker.runtime.request<WorkerStatus>(
+    const status = await connectWorker(worker).request<WorkerStatus>(
       { op: "worker_status", executionId: worker.executionId, releaseViewerToken },
       { signal, timeoutMs: 10000 },
     );
@@ -417,7 +418,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
           worker,
           ["finalizing", "recovery-blocked"].includes(data.phase),
         );
-        worker.runtime.setAutomation?.(automationCallbacks(binding));
+        connectWorker(worker).setAutomation?.(automationCallbacks(binding));
         if (!binding.stopConfirmed && data.phase !== "recovery-blocked")
           await attachWorkerStorage(binding, AbortSignal.timeout(10000));
         if (
@@ -429,6 +430,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
             undefined,
             binding.endpoint?.viewerToken,
           );
+          binding.directViewerRelease = status.directViewerRelease === true;
           binding.viewerReplacementSupported =
             status.viewerReplacementSupported === true;
           if (
@@ -915,7 +917,7 @@ export function createControllerRecovery(deps: ControllerRecoveryDeps) {
                       adoptRecoveredWorker(binding, worker);
                     const currentWorker = binding.worker;
                     try {
-                      currentWorker.runtime.setAutomation?.(
+                      connectWorker(currentWorker).setAutomation?.(
                         automationCallbacks(binding),
                       );
                       if (binding.fencePending)

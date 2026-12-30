@@ -1,4 +1,8 @@
 import { randomBytes } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { BrowserLaunchSpec } from "./browser-driver.js";
+import { connectCdp } from "./cdp.js";
 import { createCookieStore } from "./cookies.js";
 import { createExtensionReader } from "./extensions.js";
 import {
@@ -22,7 +26,10 @@ import {
 } from "./virtual-display.js";
 import { logWorkerLifecycle } from "./worker-lifecycle.js";
 
-async function requestNativeClose(WebSocket, endpoint) {
+async function requestNativeClose(
+  WebSocket: typeof import("ws").default,
+  endpoint: string,
+) {
   return new Promise<void>((resolve) => {
     const socket = new WebSocket(endpoint);
     let settled = false;
@@ -53,23 +60,41 @@ export function createBrowserLauncher({
   base,
   token,
   privacyArgs,
-  extensionsDir = undefined as string | undefined,
+  extensionsDir,
+  connectDownloads = connectCdp,
   cookieStore = createCookieStore,
-  workerExecutionId = undefined as string | undefined,
-  engine = "cloakbrowser" as BrowserEngine,
-  launchMode = "headless" as BrowserLaunchMode,
-  startDisplay = startVirtualDisplay as (
-    options: VirtualDisplayOptions,
-  ) => Promise<VirtualDisplayHandle>,
-  verifyRenderer = undefined as
-    | ((endpoint: string, signal: AbortSignal) => Promise<void>)
-    | undefined,
+  workerExecutionId,
+  engine = "cloakbrowser",
+  launchMode = "headless",
+  startDisplay = startVirtualDisplay,
+  verifyRenderer,
+}: {
+  BrowserManager: new (
+    ...args: any[]
+  ) => {
+    getBrowserForRequest(req: { parsed: URL }, ...args: unknown[]): Promise<unknown>;
+  };
+  Hooks: new () => { after(args: unknown): unknown };
+  config: unknown;
+  fileSystem: unknown;
+  WebSocket: typeof import("ws").default;
+  base: string;
+  token: string;
+  privacyArgs: string[];
+  extensionsDir?: string;
+  connectDownloads?: typeof connectCdp;
+  cookieStore?: typeof createCookieStore;
+  workerExecutionId?: string;
+  engine?: BrowserEngine;
+  launchMode?: BrowserLaunchMode;
+  startDisplay?: (options: VirtualDisplayOptions) => Promise<VirtualDisplayHandle>;
+  verifyRenderer?: (endpoint: string, signal: AbortSignal) => Promise<void>;
 }) {
   const launches = new Map();
   const readExtensions =
     extensionsDir === undefined ? undefined : createExtensionReader(extensionsDir);
   class ExecutionHooks extends Hooks {
-    after(args) {
+    after(args: { status: string; req: { parsed: URL } }) {
       if (args.status === "timedout") {
         const entry = launches.get(args.req.parsed.searchParams.get("trackingId"));
         if (entry) entry.closeRequested = true;
@@ -77,7 +102,7 @@ export function createBrowserLauncher({
       return super.after(args);
     }
 
-    async browser({ browser, req }) {
+    async browser({ browser, req }: { browser: any; req: { parsed: URL } }) {
       const entry = launches.get(req.parsed.searchParams.get("trackingId"));
       if (!entry) {
         browser.process()?.kill("SIGKILL");
@@ -92,20 +117,26 @@ export function createBrowserLauncher({
           // Browserless can react to a native CDP disconnect before the child emits exit.
           entry.unexpectedDisconnect ||= !entry.closeRequested && !entry.cancelled;
         });
-      entry.child?.once("exit", (exitCode, signal) => {
-        if (
-          entry.managed &&
-          entry.ready &&
-          (entry.unexpectedDisconnect || (!entry.closeRequested && !entry.cancelled))
-        )
-          logWorkerLifecycle("browser_unexpected_exit", { exitCode, signal }, true);
-        entry.exited.resolve();
-        entry.disconnected.resolve();
-      });
+      entry.child?.once(
+        "exit",
+        (exitCode: number | null, signal: NodeJS.Signals | null) => {
+          if (
+            entry.managed &&
+            entry.ready &&
+            (entry.unexpectedDisconnect || (!entry.closeRequested && !entry.cancelled))
+          )
+            logWorkerLifecycle("browser_unexpected_exit", { exitCode, signal }, true);
+          entry.exited.resolve();
+          entry.disconnected.resolve();
+        },
+      );
       if (entry.filesDir) {
         // Chrome resets this setting when its owning CDP session detaches.
-        entry.downloadSession = await browser.browser.target().createCDPSession();
-        await entry.downloadSession.send("Browser.setDownloadBehavior", {
+        entry.downloadSession = await connectDownloads(
+          browser.wsEndpoint(),
+          entry.signal,
+        );
+        await entry.downloadSession.call("Browser.setDownloadBehavior", {
           behavior: "allow",
           downloadPath: entry.filesDir,
         });
@@ -206,7 +237,7 @@ export function createBrowserLauncher({
     constructor(...args: any[]) {
       super(...args);
     }
-    getBrowserForRequest(req, ...args) {
+    getBrowserForRequest(req: { parsed: URL }, ...args: unknown[]) {
       const entry = launches.get(req.parsed.searchParams.get("trackingId"));
       if (!entry || entry.cancelled) throw Error("browser_launch_cancelled");
       entry.browserlessStarted = performance.now();
@@ -221,7 +252,7 @@ export function createBrowserLauncher({
     browserManager,
     async launch({
       executionId,
-      root = undefined as string | undefined,
+      root,
       uid = 20001,
       debugPort = DEBUG_PORT_BASE,
       profileDir,
@@ -232,7 +263,7 @@ export function createBrowserLauncher({
       isDiscarding = () => false,
       filesDir = undefined,
       allowedDomains = [],
-    }) {
+    }: BrowserLaunchSpec) {
       const extensions = readExtensions ? await readExtensions(signal) : [];
       signal.throwIfAborted();
       let display: VirtualDisplayHandle | undefined;
@@ -245,7 +276,7 @@ export function createBrowserLauncher({
           signal,
         });
       }
-      let trackingId: string;
+      let trackingId = "";
       let entry: any;
       let held: any;
       try {
@@ -295,26 +326,18 @@ export function createBrowserLauncher({
                 : []),
               ...(engine === "cloakbrowser" ? [`--fingerprint=${fingerprint}`] : []),
               ...privacyArgs,
-              ...(extensions.length
-                ? [
-                    `--disable-extensions-except=${extensions.join(",")}`,
-                    `--load-extension=${extensions.join(",")}`,
-                  ]
-                : []),
-              ...(allowedDomains.length
-                ? [
-                    `--host-resolver-rules=MAP * ~NOTFOUND, ${allowedDomains.map((domain) => `EXCLUDE ${domain}`).join(", ")}`,
-                  ]
-                : []),
             ],
           }),
         );
-        // Leave 4 KiB for the request line and headers under Browserless's 16 KiB parser limit.
-        if (
-          extensions.length &&
-          Buffer.byteLength(url.pathname + url.search) > 12 * 1024
-        )
-          throw Error("browser_extensions_launch_request_too_large");
+        // Keep variable-length arguments in the root-owned execution descriptor.
+        if (extensionsDir || allowedDomains.length) {
+          await writeFile(
+            join(root, "owner.json"),
+            JSON.stringify({ uid, profileDir, debugPort, extensions, allowedDomains }),
+            { mode: 0o600, signal },
+          );
+          signal.throwIfAborted();
+        }
         launches.set(trackingId, entry);
         entry.socketStarted = performance.now();
         held = new WebSocket(url, { handshakeTimeout: 1800000 });
@@ -390,7 +413,17 @@ export function createBrowserLauncher({
             }
             if (child.exitCode === null && child.signalCode === null) {
               entry.forcedStop = true;
-              child.kill("SIGKILL");
+              // Puppeteer starts a detached process group on Linux. Fall back for non-group leaders.
+              try {
+                if (!child.pid || process.platform !== "linux") child.kill("SIGKILL");
+                else process.kill(-child.pid, "SIGKILL");
+              } catch (error) {
+                if (
+                  !(error instanceof Error && "code" in error && error.code === "ESRCH")
+                )
+                  throw error;
+                child.kill("SIGKILL");
+              }
             }
             const confirmed = await waitForExit(exited, 5000);
             if (!confirmed) throw Error("browser_process_exit_unconfirmed");
@@ -458,7 +491,8 @@ export function createBrowserLauncher({
           .finally(async () => {
             if (entry.child?.exitCode === null && entry.child?.signalCode === null)
               return;
-            await entry.downloadSession?.detach().catch(() => {});
+            entry.downloadSession?.close();
+            await entry.downloadSession?.closed;
             entry.downloadSession = null;
           }));
       signal.addEventListener("abort", abort, { once: true });

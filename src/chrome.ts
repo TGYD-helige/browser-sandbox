@@ -26,9 +26,13 @@ const launchMode = resolveBrowserLaunchMode(
 if (!/^[0-9a-f-]{36}$/.test(executionId ?? "") || process.getuid() !== 0)
   throw Error("browser_identity_invalid");
 const root = "/browser-data/" + executionId;
-const { uid, profileDir, debugPort } = JSON.parse(
-  readFileSync(join(root, "owner.json"), "utf8"),
-);
+const {
+  uid,
+  profileDir,
+  debugPort,
+  extensions = [],
+  allowedDomains = [],
+} = JSON.parse(readFileSync(join(root, "owner.json"), "utf8"));
 let displayEnv: { DISPLAY: string; XAUTHORITY: string } | undefined;
 if (launchMode === "headed") {
   let displayConfig: { display?: unknown; xauthority?: unknown };
@@ -84,6 +88,17 @@ const baseArgs: string[] =
       );
 const args = [
   ...baseArgs,
+  ...(extensions.length
+    ? [
+        `--disable-extensions-except=${extensions.join(",")}`,
+        `--load-extension=${extensions.join(",")}`,
+      ]
+    : []),
+  ...(allowedDomains.length
+    ? [
+        `--host-resolver-rules=MAP * ~NOTFOUND, ${allowedDomains.map((domain: string) => `EXCLUDE ${domain}`).join(", ")}`,
+      ]
+    : []),
   ...supplied.filter(
     (arg) =>
       ![

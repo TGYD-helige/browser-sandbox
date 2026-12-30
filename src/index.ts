@@ -32,7 +32,12 @@ export {
   WorkerCleanupFailure,
 } from "./lifecycle-errors.js";
 export { createLocalProfiles, validProfileId } from "./local-profiles.js";
-export type { ManagedBackend, ManagedWorker } from "./managed-backend.js";
+export type {
+  ManagedBackend,
+  ManagedWorker,
+  WorkerChannel,
+} from "./managed-backend.js";
+export { connectWorker } from "./managed-backend.js";
 export type { ControllerRuntime, ControlPeer } from "./network-control.js";
 export {
   createControllerRuntime,
@@ -55,6 +60,7 @@ export {
 } from "./runtime-provider.js";
 export type { SessionAction, SessionState, SessionStatus } from "./session.js";
 export { sessionRequest } from "./session.js";
+export { createSqliteStateStore } from "./sqlite-store.js";
 export type {
   ExecutionRecord,
   ExecutionStateStore,

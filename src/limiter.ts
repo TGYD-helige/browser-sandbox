@@ -1,11 +1,21 @@
-export function createBrowserLimiter(Limiter, ...args) {
+type JobArgs = [{ parsed?: URL }, import("node:net").Socket, ...unknown[]];
+interface Job {
+  args: JobArgs;
+}
+type Queue = Array<Job> & {
+  limit(...options: unknown[]): (...args: JobArgs) => Promise<unknown>;
+};
+export function createBrowserLimiter(
+  Limiter: new (...args: any[]) => Queue,
+  ...args: unknown[]
+) {
   const requests = new WeakMap();
-  const tracked = (req) => req?.parsed?.searchParams.has("trackingId");
+  const tracked = (req: JobArgs[0]) => req?.parsed?.searchParams.has("trackingId");
   return new (class extends Limiter {
     constructor(...options: any[]) {
       super(...options);
     }
-    push(job) {
+    push(job: Job) {
       const [req, socket] = job.args;
       if (tracked(req)) {
         // Admission may yield to health checks after the client has disconnected.
@@ -15,9 +25,9 @@ export function createBrowserLimiter(Limiter, ...args) {
       }
       return super.push(job);
     }
-    limit(...options) {
+    limit(...options: unknown[]) {
       const limited = super.limit(...options);
-      return (...args) => {
+      return (...args: JobArgs) => {
         const [req, socket] = args;
         if (!tracked(req)) return limited(...args);
         const aborted = Promise.withResolvers();

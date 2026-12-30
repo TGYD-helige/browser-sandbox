@@ -2320,9 +2320,12 @@ for (const cancel of [false, true])
       releaseUpload();
       raw?.destroy();
       storage?.close();
-      await f.stop();
-      upload.closeAllConnections();
-      await new Promise((resolve) => upload.close(resolve));
+      try {
+        await f.stop();
+      } finally {
+        upload.closeAllConnections();
+        await new Promise((resolve) => upload.close(resolve));
+      }
     }
   });
 

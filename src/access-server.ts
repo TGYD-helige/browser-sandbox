@@ -1038,6 +1038,23 @@ export async function createAccessServer({
             request.expectedViewerRevision,
             viewerRevisions.get(entry),
           );
+        // The signed operation ID doubles as the next private token. Retried
+        // operations still pass through the completed and busy checks below.
+        if (
+          worker &&
+          request.directViewerRelease === true &&
+          !pendingViewerToken &&
+          request.viewerToken !== rejectedViewerRelease?.token &&
+          validViewerReleaseIntent(
+            request.viewerToken,
+            references.get("view").token,
+            references.get("cdp").token,
+          )
+        ) {
+          signal.throwIfAborted();
+          pendingViewerToken = request.viewerToken;
+          pendingViewerIntent = request.viewerToken;
+        }
         return releaseViewers(
           entry,
           request.viewerToken,

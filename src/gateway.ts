@@ -32,6 +32,7 @@ export async function createGateway({
   startupTimeoutMs = 45000,
   maxSessionMs = 1800000,
   access = undefined as AccessOptions | undefined,
+  authenticatedWorker = false,
   workerExecutionId = undefined as string | undefined,
   launchMode = undefined as BrowserLaunchMode | undefined,
 }) {
@@ -147,6 +148,8 @@ export async function createGateway({
     async workerCommand(request, signal?: AbortSignal) {
       if (!workerExecutionId || request.executionId !== workerExecutionId)
         throw Error("browser_identity_mismatch");
+      if (!authenticatedWorker && request.directViewerRelease === true)
+        throw Error("browser_identity_mismatch");
       if (request.op === "worker_metrics") return { preparation };
       const commandStartedAt = performance.now();
       if (accessOperation(request.op)) return remote.command(request, signal);
@@ -160,11 +163,13 @@ export async function createGateway({
           ...result,
           ...remote.bindWorker(executions.get(workerExecutionId)),
           viewerReplacementSupported: true,
+          ...(authenticatedWorker ? { directViewerRelease: true } : {}),
         };
       if (request.op === "worker_status" && remote)
         return {
           ...result,
           viewerReplacementSupported: true,
+          ...(authenticatedWorker ? { directViewerRelease: true } : {}),
           ...remote.viewerReleaseRecovery(request.releaseViewerToken),
         };
       return request.op === "finalize"

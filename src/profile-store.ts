@@ -9,6 +9,7 @@ import { mapBounded } from "./concurrency.js";
 import type { StorageAdapter } from "./host-client.js";
 import { validProfileId } from "./local-profiles.js";
 import { MAX_ARCHIVE_BYTES } from "./profiles.js";
+import { openMetadata } from "./sqlite-store.js";
 import type { ProfileStore } from "./storage.js";
 
 export type { ProfileStore } from "./storage.js";
@@ -29,6 +30,7 @@ interface Grant {
   uploaded?: { sha256: string; byteSize: number };
 }
 export interface ProfileStoreOptions {
+  metadata?: "json" | "sqlite";
   root: string;
   /** Private worker-reachable origin. Never mount the store into a worker. */
   baseUrl: string;
@@ -40,13 +42,13 @@ export interface ProfileStoreOptions {
   idleTtlMs?: number;
   now?: () => number;
 }
-const hex = (value, length) =>
+const hex = (value: unknown, length: number) =>
   typeof value === "string" && new RegExp(`^[a-f0-9]{${length}}$`).test(value);
 const profileKey = (profileId: string) =>
   createHash("sha256").update(profileId).digest("hex");
 const schema = "browser-sandbox.profile-store/v1";
 const invalid = () => Error("browser_profile_store_invalid");
-function validArchive(archive, allowEmptyVersion = false) {
+function validArchive(archive: StoredProfile["archive"], allowEmptyVersion = false) {
   return (
     archive?.schema === "browser-sandbox.profile/v1" &&
     typeof archive.browserVersion === "string" &&
@@ -63,17 +65,42 @@ function validArchive(archive, allowEmptyVersion = false) {
 }
 
 /** Single-controller volume adapter; worker archive format and host adapter stay unchanged. */
-export async function createProfileStore({
-  root,
-  baseUrl,
-  maxProfiles = 10000,
-  maxBytes = 10 * 1024 ** 3,
-  maxStagedBytes = MAX_ARCHIVE_BYTES * 4,
-  maxTransfers = 4,
-  maxGrants = 1024,
-  idleTtlMs,
-  now = Date.now,
-}: ProfileStoreOptions): Promise<
+export async function createProfileStore(options: ProfileStoreOptions) {
+  const { root, metadata = "json" } = options;
+  if (!path.isAbsolute(root) || !["json", "sqlite"].includes(metadata))
+    throw Error("browser_profile_store_config_invalid");
+  let db: Awaited<ReturnType<typeof openMetadata>> | undefined;
+  try {
+    return await openStore(options, async () => {
+      if (metadata === "sqlite")
+        return (db = await openMetadata(
+          root,
+          "profiles",
+          schema,
+          options.maxProfiles ?? 10000,
+        ));
+      if ((await fs.readdir(root)).some((name) => name.startsWith("profiles.sqlite")))
+        throw invalid();
+    });
+  } catch (error) {
+    await db?.close();
+    throw error;
+  }
+}
+async function openStore(
+  {
+    root,
+    baseUrl,
+    maxProfiles = 10000,
+    maxBytes = 10 * 1024 ** 3,
+    maxStagedBytes = MAX_ARCHIVE_BYTES * 4,
+    maxTransfers = 4,
+    maxGrants = 1024,
+    idleTtlMs,
+    now = Date.now,
+  }: ProfileStoreOptions,
+  openIndex: () => Promise<Awaited<ReturnType<typeof openMetadata>> | undefined>,
+): Promise<
   ProfileStore & {
     handle(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
   }
@@ -98,26 +125,34 @@ export async function createProfileStore({
   const stat = await fs.lstat(root);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o077)
     throw Error("browser_profile_store_permissions");
+  const db = await openIndex();
   const indexFile = path.join(root, "index.json");
   let profiles: Record<string, StoredProfile> = {};
   let initialized = false;
   const referenced = new Map<string, number>();
   try {
-    const handle = await fs.open(indexFile, constants.O_RDONLY | constants.O_NOFOLLOW);
     let data: any;
-    try {
-      const metadata = await handle.stat();
-      if (
-        !metadata.isFile() ||
-        metadata.nlink !== 1 ||
-        metadata.uid !== process.getuid?.() ||
-        metadata.mode & 0o077 ||
-        metadata.size > 16 * 1024 * 1024
-      )
-        throw invalid();
-      data = JSON.parse(await handle.readFile("utf8"));
-    } finally {
-      await handle.close();
+    if (db) data = { schema, profiles: await db.call("heads") };
+    else {
+      const handle = await fs.open(
+        indexFile,
+        constants.O_RDONLY | constants.O_NOFOLLOW,
+      );
+
+      try {
+        const metadata = await handle.stat();
+        if (
+          !metadata.isFile() ||
+          metadata.nlink !== 1 ||
+          metadata.uid !== process.getuid?.() ||
+          metadata.mode & 0o077 ||
+          metadata.size > 16 * 1024 * 1024
+        )
+          throw invalid();
+        data = JSON.parse(await handle.readFile("utf8"));
+      } finally {
+        await handle.close();
+      }
     }
     if (
       data?.schema !== schema ||
@@ -155,7 +190,9 @@ export async function createProfileStore({
     profiles = data.profiles;
     initialized = true;
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+    if (db) throw invalid();
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT"))
+      throw error;
     // A missing referenced object is corruption, never an empty store.
     if (
       await fs.lstat(indexFile).catch((failure) => {
@@ -224,8 +261,65 @@ export async function createProfileStore({
       await directory.close();
     }
   }
-  async function publish(next: Record<string, StoredProfile>, signal?: AbortSignal) {
+  type Change = [id: string, value: StoredProfile | null];
+  let count = Object.keys(profiles).length;
+  let confirmedBytes = diskBytes;
+  async function publish(changes: Change[], signal?: AbortSignal) {
     check(signal);
+    let nextCount = count,
+      nextBytes = confirmedBytes;
+    for (const [id, value] of changes) {
+      nextCount += Number(!!value) - Number(!!profiles[id]);
+      nextBytes +=
+        (value?.archive.byteSize ?? 0) - (profiles[id]?.archive.byteSize ?? 0);
+    }
+    if (
+      (nextCount > count && nextCount > maxProfiles) ||
+      (nextBytes > confirmedBytes && nextBytes > maxBytes)
+    )
+      throw Error("browser_profile_capacity_exceeded");
+    if (db) {
+      const rows = changes.map<[string, string | null, string | null]>(
+        ([id, value]) => [
+          id,
+          profiles[id] ? JSON.stringify(profiles[id]) : null,
+          value ? JSON.stringify(value) : null,
+        ],
+      );
+      // Sync newly renamed archives before committing their encryption keys.
+      if (
+        changes.some(
+          ([id, value]) =>
+            value && value.archive.objectKey !== profiles[id]?.archive.objectKey,
+        )
+      )
+        await syncDirectory();
+      check(signal);
+      try {
+        await db.call("publish", rows);
+      } catch (error) {
+        poisoned = true;
+        throw error;
+      }
+      for (const [id, value] of changes) {
+        if (value) profiles[id] = value;
+        else delete profiles[id];
+      }
+    } else {
+      const next = { ...profiles };
+      for (const [id, value] of changes) {
+        if (value) next[id] = value;
+        else delete next[id];
+      }
+      await publishJson(next, signal);
+    }
+    count = nextCount;
+    confirmedBytes = nextBytes;
+  }
+  async function publishJson(
+    next: Record<string, StoredProfile>,
+    signal?: AbortSignal,
+  ) {
     const temporary = path.join(root, `${randomBytes(32).toString("hex")}.index`);
     try {
       const handle = await fs.open(temporary, "wx", 0o600);
@@ -263,7 +357,7 @@ export async function createProfileStore({
     grants.set(token, { ...value, expiresAt: now() + 300000 });
     return `${origin.origin}/profile-store/${token}`;
   };
-  if (!initialized) await publish(profiles);
+  if (!initialized) await publishJson(profiles);
   return {
     open(profileId: string): StorageAdapter & { close(): Promise<void> } {
       check();
@@ -328,10 +422,7 @@ export async function createProfileStore({
               throw invalid();
             const current = profiles[id];
             if (current?.archive.sha256 === archive.sha256) {
-              await publish(
-                { ...profiles, [id]: { ...current, lastUsed: now() } },
-                signal,
-              );
+              await publish([[id, { ...current, lastUsed: now() }]], signal);
               return { confirmedSha: archive.sha256 };
             }
             const upload = [...grants.values()].find(
@@ -342,39 +433,35 @@ export async function createProfileStore({
                 item.uploaded,
             );
             if (
-              !upload ||
+              !upload?.uploaded ||
               upload.uploaded.sha256 !== archive.sha256 ||
               upload.uploaded.byteSize !== archive.byteSize
             )
               throw invalid();
             if ((current?.archive.sha256 ?? null) !== result.previousSha256)
               throw Error("browser_profile_commit_conflict");
-            const next = {
-              ...profiles,
-              [id]: {
-                profileId,
-                archive: {
-                  schema: archive.schema,
-                  browserVersion: archive.browserVersion,
-                  iv: archive.iv,
-                  tag: archive.tag,
-                  sha256: archive.sha256,
-                  byteSize: archive.byteSize,
-                  objectKey: archive.objectKey,
-                },
-                key: upload.key,
-                lastUsed: now(),
-              },
-            };
-            if (
-              Object.keys(next).length > maxProfiles ||
-              Object.values(next).reduce(
-                (sum, record) => sum + record.archive.byteSize,
-                0,
-              ) > maxBytes
-            )
-              throw Error("browser_profile_capacity_exceeded");
-            await publish(next, signal);
+            await publish(
+              [
+                [
+                  id,
+                  {
+                    profileId,
+                    archive: {
+                      schema: archive.schema,
+                      browserVersion: archive.browserVersion,
+                      iv: archive.iv,
+                      tag: archive.tag,
+                      sha256: archive.sha256,
+                      byteSize: archive.byteSize,
+                      objectKey: archive.objectKey,
+                    },
+                    key: upload.key,
+                    lastUsed: now(),
+                  },
+                ],
+              ],
+              signal,
+            );
             if (current && current.archive.objectKey !== archive.objectKey)
               objects.add(current.archive.objectKey);
             return { confirmedSha: archive.sha256 };
@@ -541,9 +628,7 @@ export async function createProfileStore({
         if (!record) return false;
         deleting.add(profileId);
         try {
-          const next = { ...profiles };
-          delete next[id];
-          await publish(next, signal);
+          await publish([[id, null]], signal);
           await removeObject(record.archive.objectKey);
           return true;
         } finally {
@@ -571,20 +656,20 @@ export async function createProfileStore({
         const expiredKeys: string[] = [];
         await serial(async () => {
           check(signal);
-          const next = { ...profiles };
+          const changes: Change[] = [];
           const marked: string[] = [];
           for (const record of candidates) {
             const id = profileKey(record.profileId),
-              current = next[id];
+              current = profiles[id];
             if (!current || !isExpired(current)) continue;
             deleting.add(record.profileId);
             marked.push(record.profileId);
-            delete next[id];
+            changes.push([id, null]);
             expiredKeys.push(current.archive.objectKey);
           }
           if (!expiredKeys.length) return;
           try {
-            await publish(next, signal);
+            await publish(changes, signal);
             let removeError: unknown;
             for (const objectKey of expiredKeys)
               try {
@@ -610,9 +695,7 @@ export async function createProfileStore({
             if (!current || !isExpired(current)) return;
             deleting.add(record.profileId);
             try {
-              const next = { ...profiles };
-              delete next[id];
-              await publish(next, signal);
+              await publish([[id, null]], signal);
               await removeObject(current.archive.objectKey);
               count++;
             } finally {
@@ -630,6 +713,7 @@ export async function createProfileStore({
       sessions.clear();
       await Promise.allSettled([...transfers.keys()]);
       await queue;
+      await db?.close();
     },
   };
 }

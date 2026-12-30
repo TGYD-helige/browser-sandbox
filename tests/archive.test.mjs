@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { zstdDecompressSync } from "node:zlib";
 import tar from "tar-stream";
 import { createProfileArchive } from "../dist/profiles.js";
 
@@ -163,6 +164,7 @@ test("runtime stages at most one archive copy and cold restores only the same Pr
     assert.equal(result.previousSha256, null);
     const encrypted = objects.get("object-a");
     assert.equal(result.archive.byteSize, encrypted.length);
+    assert(encrypted.length < 1024, "small Profile should compress below tar padding");
     assert.equal(
       result.archive.sha256,
       createHash("sha256").update(encrypted).digest("hex"),
@@ -219,11 +221,27 @@ test("runtime stages at most one archive copy and cold restores only the same Pr
     await fs.writeFile(journal, "existing journal");
     const wrongDigest = "0".repeat(64);
     const wrongTag = (seed.tag[0] === "0" ? "1" : "0") + seed.tag.slice(1);
+    const cipher = createCipheriv(
+      "aes-256-gcm",
+      Buffer.from(target.key, "hex"),
+      Buffer.alloc(12, 3),
+    );
+    cipher.setAAD(Buffer.from(b.profileId + "\n" + seed.browserVersion));
+    const unknown = Buffer.concat([cipher.update("unknown format"), cipher.final()]);
+    objects.set("future", unknown);
     for (const alteredSeed of [
       { ...seed, byteSize: seed.byteSize - 1 },
       { ...seed, byteSize: seed.byteSize + 1 },
       { ...seed, sha256: wrongDigest },
       { ...seed, tag: wrongTag },
+      {
+        ...seed,
+        url: "future",
+        iv: Buffer.alloc(12, 3).toString("hex"),
+        tag: cipher.getAuthTag().toString("hex"),
+        sha256: createHash("sha256").update(unknown).digest("hex"),
+        byteSize: unknown.length,
+      },
     ]) {
       await assert.rejects(archive.restore(b, { seed: alteredSeed }), /restore_failed/);
       assert.equal(
@@ -359,7 +377,9 @@ test("save never follows a Profile entry the execution swaps for a link after in
     );
     decipher.setAAD(Buffer.from(entry.profileId + "\n" + entry.profileVersion));
     decipher.setAuthTag(Buffer.from(result.archive.tag, "hex"));
-    const plain = Buffer.concat([decipher.update(uploaded), decipher.final()]);
+    const plain = zstdDecompressSync(
+      Buffer.concat([decipher.update(uploaded), decipher.final()]),
+    );
     assert(
       !plain.includes(Buffer.from("SECRET!!")),
       "archived a file outside the Profile",

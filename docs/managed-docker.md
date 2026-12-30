@@ -22,6 +22,8 @@ Keep the private `browser-controller-data` volume and `BROWSER_INSTALLATION` val
 
 The startup command selects `local` (default), `controller`, or `worker`. Controller startup does not load Browserless, start Chrome, install a browser firewall, or require worker capabilities. The controller creates workers from its own immutable Docker image ID. An explicit `BROWSER_IMAGE` override must be an image digest or immutable image ID. This Docker adapter supports a containerized controller, which resolves worker names on the private Docker networks. Set `BROWSER_CONTROLLER_CONTAINER` to its Docker ID or name if the container hostname does not identify it.
 
+The controller authenticates to each new worker with a distinct credential. Treat Docker inspect output as sensitive. Drain these workers before rolling back to a controller without worker authentication.
+
 The controller creates a private bridge per worker, connecting only that worker and the controller. Workers have no published ports, Docker socket, host credentials, or shared Profile volume. Their Chromium runs as the existing internal UID with Chrome sandboxing, Browserless concurrency one, and the bundled seccomp configuration. Worker egress rejects private IPv4 networks, link-local/cloud metadata, IPv6 local networks, and IPv4-mapped IPv6; this also blocks other workers and controller management ports. Reply traffic for controller-initiated connections remains allowed. Docker administrators and the host kernel remain trusted: private networking is not protection from a host administrator. Use separate Docker networks for agents, allow agents to reach only the controller, and do not grant agents Docker access or place them in worker networks.
 
 ## Connect a host and agent

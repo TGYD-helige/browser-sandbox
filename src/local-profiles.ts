@@ -73,7 +73,10 @@ export async function removeTree(
           },
         );
       }
-      while (depth === 0 && spilled.length) await remove(spilled.pop(), 1);
+      while (depth === 0 && spilled.length) {
+        const target = spilled.pop();
+        if (target !== undefined) await remove(target, 1);
+      }
     } finally {
       await directory.close();
     }
@@ -87,14 +90,14 @@ export async function removeTree(
   };
   await remove(name);
 }
-export async function clearWindowState(profileDir, signal?: AbortSignal) {
+export async function clearWindowState(profileDir: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const profile = await fs.open(profileDir, directoryFlags).catch((error) => {
     if (error.code !== "ENOENT") throw error;
     return null;
   });
   if (!profile) return;
-  let defaults: Awaited<ReturnType<typeof fs.open>>;
+  let defaults: Awaited<ReturnType<typeof fs.open>> | null = null;
   try {
     // Linux isolation pins both ancestors across concurrent execution renames.
     const root = pinnedPath(profile, profileDir);
@@ -131,9 +134,9 @@ export async function visitProfileFiles(
 
 // Every ancestor is runtime-owned. Pin each node before changing UID; never follow
 // browser-controlled symlinks or transfer a hardlinked file outside this tree.
-async function ownTree(directory, uid, signal?: AbortSignal) {
+async function ownTree(directory: string, uid: number, signal?: AbortSignal) {
   let count = 0;
-  const visit = async (name, depth = 0, parallel = true) => {
+  const visit = async (name: string, depth = 0, parallel = true) => {
     signal?.throwIfAborted();
     if (++count > 100_000 || depth > MAX_TREE_DEPTH)
       throw Error("browser_profile_capacity_exceeded");
@@ -191,7 +194,7 @@ async function ownTree(directory, uid, signal?: AbortSignal) {
   };
   await visit(directory);
 }
-async function fileLock(filename, signal?: AbortSignal) {
+async function fileLock(filename: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const fd = await fs.open(
     filename,
@@ -235,12 +238,12 @@ async function fileLock(filename, signal?: AbortSignal) {
         child.stdout.removeListener("data", ready);
         deadline.removeEventListener("abort", cancelled);
       };
-      const done = (error?) => {
+      const done = (error?: unknown) => {
         cleanup();
         error ? reject(error) : resolve();
       };
       const failed = () => done(Error("browser_profile_lock_unavailable"));
-      const stopped = (code) =>
+      const stopped = (code: number | null) =>
         done(
           Error(
             code === 73 ? "browser_profile_busy" : "browser_profile_lock_unavailable",
@@ -270,13 +273,13 @@ async function fileLock(filename, signal?: AbortSignal) {
   };
 }
 /** Local private data only. No archive, database, credentials or remote transport. */
-export function createLocalProfiles({ root }) {
+export function createLocalProfiles({ root }: { root: string }) {
   if (!path.isAbsolute(root ?? "")) throw Error("browser_profile_root_invalid");
   return {
     async acquire(
-      profileId,
-      executionId,
-      uid,
+      profileId: string,
+      executionId: string,
+      uid: number,
       signal?: AbortSignal,
       options?: { skipOwnTree?: boolean },
     ) {

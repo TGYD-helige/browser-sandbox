@@ -3,6 +3,17 @@ import { createController, validateControllerRecord } from "./controller.js";
 import { buildControllerWorkerEnvironment } from "./launch-mode.js";
 import { createProfileStore } from "./profile-store.js";
 
+import { createSqliteStateStore } from "./sqlite-store.js";
+
+const metadata = process.env.BROWSER_CONTROLLER_METADATA ?? "json";
+if (metadata !== "sqlite" && metadata !== "json")
+  throw Error("browser_controller_configuration_invalid");
+if (
+  metadata === "sqlite" &&
+  (process.env.BROWSER_SHARED_STATE === "true" ||
+    Number(process.env.BROWSER_CONTROLLER_REPLICAS ?? 1) > 1)
+)
+  throw Error("browser_controller_configuration_invalid");
 const root = process.env.BROWSER_PROFILE_STORE_ROOT;
 const replicas = Number(process.env.BROWSER_CONTROLLER_REPLICAS ?? 1);
 if (!Number.isSafeInteger(replicas) || replicas < 1 || replicas > 100)
@@ -91,6 +102,7 @@ if (backendName === "kubernetes") {
 const store = root
   ? await createProfileStore({
       root,
+      metadata,
       baseUrl: process.env.BROWSER_PROFILE_STORE_ORIGIN,
       maxProfiles: Number(process.env.BROWSER_PROFILE_MAX_COUNT ?? 10000),
       maxBytes: Number(process.env.BROWSER_PROFILE_MAX_BYTES ?? 10 * 1024 ** 3),
@@ -116,6 +128,12 @@ if (storageServer)
     storageServer.once("error", reject);
     storageServer.listen(8083, "0.0.0.0", resolve);
   });
+const directory = process.env.BROWSER_CONTROLLER_STATE ?? "/controller-data/executions";
+const installationId = process.env.BROWSER_INSTALLATION ?? "default";
+const stateStore =
+  metadata === "sqlite"
+    ? await createSqliteStateStore({ directory, installationId })
+    : undefined;
 const logControllerEvent = (event: object) => console.log(JSON.stringify(event));
 const controller = await createController({
   launchMode,
@@ -126,8 +144,9 @@ const controller = await createController({
   onWorkerEvent: logControllerEvent,
   onConnectionEvent: logControllerEvent,
   backend,
-  installationId: process.env.BROWSER_INSTALLATION ?? "default",
-  stateDirectory: process.env.BROWSER_CONTROLLER_STATE ?? "/controller-data/executions",
+  installationId,
+  stateStore,
+  stateDirectory: stateStore ? undefined : directory,
   maxWorkers: Number(process.env.BROWSER_MAX_WORKERS ?? 8),
   maxPending: Number(process.env.BROWSER_MAX_PENDING ?? 2),
   maxQueued: Number(process.env.BROWSER_MAX_QUEUED ?? 32),
@@ -159,7 +178,7 @@ for (const signal of ["SIGINT", "SIGTERM"])
       try {
         await controller.stop();
       } finally {
-        await store?.close();
+        await Promise.all([store?.close(), stateStore?.close()]);
         if (storageServer) {
           storageServer.closeAllConnections();
           await new Promise<void>((resolve) => storageServer.close(() => resolve()));

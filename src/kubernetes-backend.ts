@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -16,7 +16,7 @@ import { resolveBrowserEngine, resolveBrowserLaunchMode } from "./launch-mode.js
 import { WorkerCleanupFailure } from "./lifecycle-errors.js";
 import { validProfileId } from "./local-profiles.js";
 import type { ManagedBackend, ManagedWorker } from "./managed-backend.js";
-import { WORKER_ENVIRONMENT } from "./managed-backend.js";
+import { connectWorker, WORKER_ENVIRONMENT } from "./managed-backend.js";
 import { CONTROL_TIMEOUT_MS, createControllerRuntime } from "./network-control.js";
 
 export interface KubernetesWorkerTemplate {
@@ -254,7 +254,9 @@ export async function createKubernetesBackend(
           WORKER_ENVIRONMENT.filter(
             (key) => options.environment?.[key] !== undefined,
           ).map((key) => ({ name: key, value: options.environment[key] }));
+        const controlToken = randomBytes(32).toString("hex");
         environment.push(
+          { name: "BROWSER_WORKER_CONTROL_TOKEN", value: controlToken },
           { name: "BROWSER_LAUNCH_MODE", value: launchMode },
           { name: "BROWSER_ENGINE", value: engine },
           { name: "CONCURRENT", value: "1" },
@@ -426,6 +428,7 @@ export async function createKubernetesBackend(
             );
             await assertSameOwner();
             const runtime = createControllerRuntime(origin, {
+              controlToken,
               automation: placement.automation,
               epoch,
               ownerUid: fence?.uid,
@@ -541,8 +544,13 @@ export async function createKubernetesBackend(
             get origin() {
               return origin();
             },
-            get runtime() {
-              return (runtime ??= createControllerRuntime(origin()));
+            connect() {
+              if (stopped) throw Error("browser_worker_unavailable");
+              return (runtime ??= createControllerRuntime(origin(), {
+                controlToken: pod.spec?.containers
+                  ?.find((c) => c.name === "worker")
+                  ?.env?.find((e) => e.name === "BROWSER_WORKER_CONTROL_TOKEN")?.value,
+              }));
             },
           });
         }
@@ -591,8 +599,8 @@ export async function createKubernetesBackend(
       }
       worker.epoch = epoch;
       if (stopped) return;
-      worker.runtime.setEpoch?.(epoch, before.uid);
-      await worker.runtime.request(
+      connectWorker(worker).setEpoch?.(epoch, before.uid);
+      await connectWorker(worker).request(
         { op: "worker_status", executionId: worker.executionId },
         { signal, timeoutMs: 10000 },
       );

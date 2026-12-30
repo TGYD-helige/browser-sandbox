@@ -4,18 +4,24 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { domainToASCII } from "node:url";
 
-function cdp(WebSocket, endpoint, method, params = {}) {
+type SocketConstructor = typeof import("ws").default;
+function cdp(
+  WebSocket: SocketConstructor,
+  endpoint: string,
+  method: string,
+  params = {},
+) {
   return new Promise<{ cookies: any[] }>((resolve, reject) => {
     const socket = new WebSocket(endpoint);
     let settled = false;
-    const finish = (error, result = undefined) => {
+    const finish = (error: string | null, result?: { cookies: any[] }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       socket.terminate();
-      error
-        ? reject(Error("browser_cookie_protocol_failed_" + error))
-        : resolve(result);
+      if (error || !result)
+        reject(Error("browser_cookie_protocol_failed_" + (error ?? "json")));
+      else resolve(result);
     };
     const timer = setTimeout(() => finish("timeout"), 5000);
     socket.on("error", () => finish("socket"));
@@ -41,7 +47,7 @@ function validHost(host: string) {
 }
 
 // Validate before filtering: a malformed expiry must not become a deletion.
-function validCookie(cookie) {
+function validCookie(cookie: Record<string, any>) {
   return (
     typeof cookie?.name === "string" &&
     !/[;=\p{Cc}]/u.test(cookie.name) &&
@@ -79,13 +85,19 @@ function validCookie(cookie) {
 
 // Chrome can exit before its delayed Cookie DB commit. Journal persistent cookies across managed closes.
 export function createCookieStore(
-  WebSocket,
+  WebSocket: SocketConstructor,
   {
     executionId,
     profileDir,
     journalDir,
     dataRoot = "/browser-data",
     sessionBoundary = false,
+  }: {
+    executionId: string;
+    profileDir: string;
+    journalDir?: string;
+    dataRoot?: string;
+    sessionBoundary?: boolean;
   },
 ) {
   const directory =
@@ -99,7 +111,7 @@ export function createCookieStore(
         ));
   const path = join(directory, "cookies.json");
   const profileExisted = existsSync(profileDir);
-  const persistent = (cookies) => {
+  const persistent = (cookies: unknown) => {
     if (!Array.isArray(cookies) || !cookies.every(validCookie))
       throw Error("browser_cookie_invalid");
     const result = cookies.filter(
@@ -110,7 +122,7 @@ export function createCookieStore(
     return result.filter((cookie) => !cookie.partitionKeyOpaque);
   };
   return {
-    async restore(endpoint) {
+    async restore(endpoint: string) {
       if (!profileExisted) {
         await rm(path, { force: true });
         return;
@@ -119,7 +131,8 @@ export function createCookieStore(
       try {
         source = await readFile(path, "utf8");
       } catch (error) {
-        if (error.code !== "ENOENT") throw Error("browser_cookie_restore_failed");
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT"))
+          throw Error("browser_cookie_restore_failed");
         if (!sessionBoundary) return;
         // A new Chrome process is a new browser session, including after an unclean exit.
         const { cookies } = await cdp(WebSocket, endpoint, "Storage.getCookies");
@@ -148,7 +161,7 @@ export function createCookieStore(
         throw Error("browser_cookie_restore_failed");
       }
     },
-    async save(endpoint) {
+    async save(endpoint: string) {
       const temporary = join(
         directory,
         `cookies-${randomBytes(16).toString("hex")}.tmp`,
@@ -164,7 +177,8 @@ export function createCookieStore(
         await writeFile(temporary, snapshot, { mode: 0o600, flag: "wx" });
         stage = "rename";
         await rename(temporary, path);
-      } catch (error) {
+      } catch (cause) {
+        const error: NodeJS.ErrnoException = cause instanceof Error ? cause : Error();
         throw Error(
           error.message === "browser_cookie_partition_unsupported"
             ? error.message
@@ -174,7 +188,7 @@ export function createCookieStore(
               : "browser_cookie_save_failed_" +
                 stage +
                 "_" +
-                (/^[A-Z_0-9]+$/.test(error.code ?? "")
+                (error.code && /^[A-Z_0-9]+$/.test(error.code)
                   ? error.code.toLowerCase()
                   : "error"),
         );

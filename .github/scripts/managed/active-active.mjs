@@ -496,12 +496,12 @@ export async function activeActive({
     stage = "worker execution identity";
     await kubectl(
       "exec",
-      current.pod.metadata.name,
+      worker.metadata.name,
       "--",
       "node",
       "--input-type=module",
       "-e",
-      `import{createControllerRuntime}from'/opt/browser-sandbox/dist/network-control.js';const r=createControllerRuntime('http://${worker.status.podIP}:8081',{epoch:${Number(current.lease.metadata.annotations[prefix + "epoch"]) + 1000}});try{await r.request({op:'worker_status',executionId:'${randomUUID()}'});throw Error('misroute_accepted')}catch(e){if(e.message!=='browser_identity_mismatch')throw e}finally{r.close()}`,
+      `import{createControllerRuntime}from'/opt/browser-sandbox/dist/network-control.js';const r=createControllerRuntime('http://127.0.0.1:8081',{controlToken:process.env.BROWSER_WORKER_CONTROL_TOKEN,epoch:${Number(current.lease.metadata.annotations[prefix + "epoch"]) + 1000}});try{await r.request({op:'worker_status',executionId:'${randomUUID()}'});throw Error('misroute_accepted')}catch(e){if(e.message!=='browser_identity_mismatch')throw e}finally{r.close()}`,
     );
     await client("verify", id, current.other);
     report.misroutedEpochDoesNotFenceAnotherExecution = true;
@@ -651,12 +651,12 @@ export async function activeActive({
     assertFencedOwner((await readEvents(current.pod)).slice(beforePauseEvents), id);
     await kubectl(
       "exec",
-      current.pod.metadata.name,
+      worker.metadata.name,
       "--",
       "node",
       "--input-type=module",
       "-e",
-      `import{createControllerRuntime}from'/opt/browser-sandbox/dist/network-control.js';const old=createControllerRuntime('http://${worker.status.podIP}:8081',{epoch:${oldEpoch},ownerUid:${JSON.stringify(current.lease.metadata.uid)}});const next=createControllerRuntime('http://${worker.status.podIP}:8081',{epoch:${Number(next.lease.metadata.annotations[prefix + "epoch"])},ownerUid:${JSON.stringify(next.lease.metadata.uid)}});try{try{await old.request({op:'finalize',executionId:'${id}'});throw Error('old_epoch_accepted')}catch(e){if(e.message!=='browser_controller_fenced')throw e}const status=await next.request({op:'worker_status',executionId:'${id}'});if(status.protocol!=='browser-sandbox.worker/v2')throw Error('worker_epoch_regressed')}finally{old.close();next.close()}`,
+      `import{createControllerRuntime}from'/opt/browser-sandbox/dist/network-control.js';const old=createControllerRuntime('http://127.0.0.1:8081',{controlToken:process.env.BROWSER_WORKER_CONTROL_TOKEN,epoch:${oldEpoch},ownerUid:${JSON.stringify(current.lease.metadata.uid)}});const next=createControllerRuntime('http://127.0.0.1:8081',{controlToken:process.env.BROWSER_WORKER_CONTROL_TOKEN,epoch:${Number(next.lease.metadata.annotations[prefix + "epoch"])},ownerUid:${JSON.stringify(next.lease.metadata.uid)}});try{try{await old.request({op:'finalize',executionId:'${id}'});throw Error('old_epoch_accepted')}catch(e){if(e.message!=='browser_controller_fenced')throw e}const status=await next.request({op:'worker_status',executionId:'${id}'});if(status.protocol!=='browser-sandbox.worker/v2')throw Error('worker_epoch_regressed')}finally{old.close();next.close()}`,
     );
     report.resumedOldControllerReportedFencingWithoutRemoval = true;
     report.workerEpochDidNotRegressAfterResume = true;
