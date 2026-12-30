@@ -17,6 +17,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { createZstdDecompress } from "node:zlib";
 import { archiveFixture } from "/opt/browser-sandbox/.github/scripts/benchmark-storage.mjs";
 import { connectCdp } from "/opt/browser-sandbox/dist/cdp.js";
 import { attachStorage, hostRequest } from "/opt/browser-sandbox/dist/host-client.js";
@@ -88,7 +89,10 @@ async function stripCookiesJournal(storeDir, nativeDir, savedMeta, profileId) {
     const entry = pack.entry(header, next);
     stream.pipe(entry);
   });
-  await pipeline(Readable.from([plain]), extract);
+  const source = Readable.from([plain]);
+  if (plain.readUInt32LE() === 0xfd2fb528)
+    await pipeline(source, createZstdDecompress(), extract);
+  else await pipeline(source, extract);
   pack.finalize();
   await collecting;
   assert(sawNativeCookiesDb, "Seed archive missing persisted native SQLite Cookies DB");
