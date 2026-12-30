@@ -99,6 +99,36 @@ function measureArchive(limit: number, digest = true) {
   });
   return { stream, result: () => ({ byteSize, sha256: hash?.digest("hex") }) };
 }
+// Tar emits separate headers, bodies and padding. Feed the asynchronous compressor
+// bounded blocks instead of scheduling one worker-pool operation per fragment.
+function tarBlocks() {
+  const blockSize = 64 * 1024;
+  let block = Buffer.allocUnsafe(blockSize),
+    used = 0,
+    bytes = 0;
+  return new Transform({
+    transform(chunk: Buffer, _, done) {
+      bytes += chunk.length;
+      if (bytes > MAX_TAR_BYTES)
+        return done(Error("browser_profile_capacity_exceeded"));
+      let offset = 0;
+      while (offset < chunk.length) {
+        const n = chunk.copy(block, used, offset);
+        used += n;
+        offset += n;
+        if (used === blockSize) {
+          this.push(block);
+          block = Buffer.allocUnsafe(blockSize);
+          used = 0;
+        }
+      }
+      done();
+    },
+    flush(done) {
+      done(null, block.subarray(0, used));
+    },
+  });
+}
 function safeName(name: string) {
   return (
     typeof name === "string" &&
@@ -237,7 +267,7 @@ async function pack(
       ? pipeline(archive, cipher, measurement, destination, { signal })
       : pipeline(
           archive,
-          measureArchive(MAX_TAR_BYTES, false).stream,
+          tarBlocks(),
           createZstdCompress({ params: { [zlib.ZSTD_c_compressionLevel]: 1 } }),
           cipher,
           measurement,
@@ -281,11 +311,32 @@ async function pack(
       } else {
         if ((bytes += stat.size) > MAX_PROFILE_BYTES)
           throw Error("browser_profile_capacity_exceeded");
-        const entry = archive.entry({
-          name: relative,
-          size: stat.size,
-          mode: 0o600,
-        });
+        const header = { name: relative, size: stat.size, mode: 0o600 };
+        if (stat.size <= 64 * 1024) {
+          // Read from the pinned descriptor. One extra byte detects growth without unbounded buffering.
+          const data = Buffer.allocUnsafe(stat.size + 1);
+          let offset = 0;
+          while (offset < data.length) {
+            signal?.throwIfAborted();
+            const { bytesRead } = await file.read(
+              data,
+              offset,
+              data.length - offset,
+              offset,
+            );
+            if (!bytesRead) break;
+            offset += bytesRead;
+          }
+          if (offset !== stat.size) throw Error("browser_profile_entry_unsafe");
+          signal?.throwIfAborted();
+          await new Promise<void>((resolve, reject) =>
+            archive.entry(header, data.subarray(0, offset), (error) =>
+              error ? reject(error) : resolve(),
+            ),
+          );
+          return;
+        }
+        const entry = archive.entry(header);
         await pipeline(file.createReadStream({ autoClose: false, start: 0 }), entry, {
           signal,
         });

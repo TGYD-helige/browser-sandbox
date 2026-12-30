@@ -222,6 +222,7 @@ if (process.argv[2] === "worker") {
           const key = randomBytes(32).toString("hex");
           let latest;
           let storageCalls = 0;
+          const checkpoints = [];
           const results = {
             register: [],
             profileAcquire: [],
@@ -243,7 +244,7 @@ if (process.argv[2] === "worker") {
                 : 100091,
               ...(profileId ? { profileId, ...(remote ? { storage: true } : {}) } : {}),
             };
-            let storage, child;
+            let storage, child, saveStarted, commitStarted;
             let finalized = false;
             try {
               let start = performance.now();
@@ -263,12 +264,14 @@ if (process.argv[2] === "worker") {
                     };
                   },
                   async save() {
+                    saveStarted = performance.now();
                     storageCalls++;
                     return {
                       target: { key, url: origin + "/archive", objectKey: "benchmark" },
                     };
                   },
                   async commit(result) {
+                    commitStarted = performance.now();
                     storageCalls++;
                     assert.equal(result.previousSha256, latest?.sha256 ?? null);
                     latest = result.archive;
@@ -373,7 +376,15 @@ if (process.argv[2] === "worker") {
                     results.browserLaunch.push(preparation.browserLaunchMs);
                   }
                 }
-                results.finalize.push(performance.now() - start);
+                const finished = performance.now();
+                results.finalize.push(finished - start);
+                if (expectedTransfers)
+                  checkpoints.push({
+                    beforeSaveMs: saveStarted - start,
+                    saveToCommitMs: commitStarted - saveStarted,
+                    afterCommitMs: finished - commitStarted,
+                    archiveBytes: latest.byteSize,
+                  });
                 results.archiveDownload.push(...transfers.download);
                 results.archiveUpload.push(...transfers.upload);
               }
@@ -388,6 +399,7 @@ if (process.argv[2] === "worker") {
             assert.equal(storageCalls, 0, "Unused execution contacted storage");
           cases.push({
             storageCalls,
+            ...(checkpoints.length ? { checkpoints } : {}),
             measurements: results,
             name,
             payloadBytes: Math.max(0, bytes ?? 0),
